@@ -13,6 +13,7 @@
 
 mod backend;
 mod config;
+mod dbus;
 mod focus;
 mod input;
 mod process;
@@ -92,6 +93,11 @@ smithay::backend::allocator=warn";
             },
         )
         .map_err(|e| anyhow::anyhow!("failed to insert display source: {e}"))?;
+
+    // The interface the shell drives the compositor through. Started after
+    // the Wayland socket, so a session bus that is slow to answer delays the
+    // shell rather than every client.
+    state.dbus = dbus::start(&event_loop.handle());
 
     tracing::info!("listening on WAYLAND_DISPLAY={socket_name}");
 

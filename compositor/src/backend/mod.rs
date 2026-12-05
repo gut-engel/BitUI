@@ -18,3 +18,4 @@
 pub mod capture;
 pub mod nested;
 pub mod render;
+pub mod rounded;

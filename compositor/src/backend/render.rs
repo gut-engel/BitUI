@@ -21,6 +21,7 @@ use smithay::output::Output;
 use smithay::utils::Scale;
 use smithay::wayland::shell::wlr_layer::Layer;
 
+use super::rounded;
 use crate::state::{window_data, BitUiState};
 
 smithay::backend::renderer::element::render_elements! {
@@ -29,7 +30,10 @@ smithay::backend::renderer::element::render_elements! {
     pub BitUiRenderElement<=GlesRenderer>;
     /// A client's surface, or one of its subsurfaces or popups.
     Surface=WaylandSurfaceRenderElement<GlesRenderer>,
-    /// A titlebar or the force-kill dialog: painted on the CPU, uploaded once.
+    /// The same, with the window's corners cut in the shader.
+    Rounded=rounded::RoundedWindow,
+    /// The window controls, the pointer or the force-kill dialog: painted on
+    /// the CPU, uploaded once.
     Painted=MemoryRenderBufferRenderElement<GlesRenderer>,
 }
 
@@ -50,8 +54,18 @@ pub fn output_elements(
     };
     let mut elements: Vec<BitUiRenderElement> = Vec::new();
 
-    // 1. The confirmation dialog, above everything. It is modal, and it is the
-    //    compositor's own: no client may cover it or imitate it.
+    // 0. The pointer, in front of absolutely everything — including the modal
+    //    dialog, because a pointer that can go behind something is a pointer
+    //    the user loses.
+    if let Some(element) = state
+        .cursor
+        .element(renderer, state.pointer_location.to_physical(scale))
+    {
+        elements.push(BitUiRenderElement::Painted(element));
+    }
+
+    // 1. The confirmation dialog, above everything else. It is modal, and it
+    //    is the compositor's own: no client may cover it or imitate it.
     if let Some(dialog) = state.confirm.as_ref() {
         if let Some(element) = dialog
             .surface
@@ -110,15 +124,37 @@ pub fn output_elements(
         }
 
         let render_location = location - window.geometry().loc;
-        elements.extend(
-            AsRenderElements::<GlesRenderer>::render_elements::<BitUiRenderElement>(
+        let surfaces: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+            AsRenderElements::<GlesRenderer>::render_elements(
                 window,
                 renderer,
                 render_location.to_physical_precise_round(scale),
                 Scale::from(scale),
                 1.0,
-            ),
-        );
+            );
+
+        // Cut the window's own corners, unless it is fullscreen — a
+        // fullscreen window owns the whole output, and a rounded corner there
+        // is just a hole in the picture.
+        let radius = state.corner_radius(window) * scale as f32;
+        match (state.corner_shader.as_ref(), radius > 0.0) {
+            (Some(program), true) => {
+                let geometry = state
+                    .space
+                    .element_geometry(window)
+                    .map(|rect| rect.to_physical_precise_round(scale))
+                    .unwrap_or_default();
+                elements.extend(surfaces.into_iter().map(|surface| {
+                    BitUiRenderElement::Rounded(rounded::RoundedWindow::new(
+                        surface,
+                        program.clone(),
+                        geometry,
+                        radius,
+                    ))
+                }));
+            }
+            _ => elements.extend(surfaces.into_iter().map(BitUiRenderElement::Surface)),
+        }
     }
 
     // 4. The bottom and background layers: the Dock and the wallpaper.

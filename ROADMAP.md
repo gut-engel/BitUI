@@ -51,7 +51,9 @@ The window management substrate everything else sits on.
 - ✅ Zoom, minimize and close window operations
 - ✅ Integration test harness (`bitui-probe` + `scripts/integration-test.sh`)
 - ⬜ Multi-output: hotplug, per-output scale, cursor crossing boundaries
-- ⬜ Pointer: cursor themes, surface-local coordinates
+- ⬜ Pointer: client-set cursors (`wl_pointer.set_cursor`) and cursor themes.
+  BitUI draws its own pointer today and uses it everywhere, so an I-beam over
+  a text field is still an arrow
 - ⬜ Touchpad gestures (scroll, pinch, swipe)
 - ⬜ D-Bus window-management interface (activate/close/minimize + focus signal)
 - ⬜ DRM/KMS backend, so BitUI runs on real hardware, not only nested
@@ -136,7 +138,12 @@ The defining feature. Earns its own milestone.
 - ⬜ Fixed arrangement: app icon + name, File, Edit, View, Go, Window, Help
 - ⬜ Transparent, no panel background, compact, exclusive zone reserved
 - ⬜ Keyboard navigation and accelerator handling
-- ⬜ Fallback: synthesised identity menu for apps that export nothing
+- ⬜ Forced export: `gtk-shell-shows-menubar` and `gtk-shell-shows-app-menu`
+  served to GTK applications through the Settings portal, and
+  `_KDE_NET_WM_APPMENU_*` set on XWayland windows, so no application draws its
+  own menu bar if BitUI can prevent it
+- ⬜ Fallback: synthesised identity menu for apps that export nothing, and for
+  the ones that pack a menu bar by hand and cannot be forced
 - ⬜ GMenu → dbusmenu bridge for GTK applications
 - ⬜ Right side: clock, system indicators, StatusNotifierItem host
 
@@ -211,7 +218,11 @@ applications for a day's real use.
 - ⬜ Original design language in the modern idiom: flat matte surfaces, hairline
   separations, generous corner radii, one accent colour, soft contact shadows —
   explicitly *not* gloss, spheres, bevels or pinstripes
-- ⬜ Original icon set and cursor theme
+- ✅ Original pointer, drawn by the compositor (rounded joints, outline,
+  shadow; inverts in dark mode)
+- ✅ Rounded window corners, cut in the shader
+- ⬜ Original icon set, and the rest of the cursor set (I-beam, resize,
+  grab, wait) including client-set cursors
 - ⬜ Original wallpapers
 - ⬜ Window drop shadows. With no frame around a window, this is the only
   thing left that separates one window from another, or from the wallpaper —

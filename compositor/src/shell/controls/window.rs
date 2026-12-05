@@ -38,6 +38,26 @@ impl BitUiState {
         self.draws_decorations(window)
     }
 
+    /// How much to round this window's corners, in logical pixels.
+    ///
+    /// Zero for a fullscreen window: it owns the whole output, so a cut
+    /// corner there shows the desktop through a hole rather than reading as a
+    /// rounded window.
+    pub fn corner_radius(&self, window: &Window) -> f32 {
+        let fullscreen = window
+            .toplevel()
+            .map(|toplevel| {
+                toplevel.current_state().states.contains(
+                    smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State::Fullscreen,
+                )
+            })
+            .unwrap_or(false);
+        if fullscreen {
+            return 0.0;
+        }
+        self.config.appearance.window_corner_radius.max(0) as f32
+    }
+
     /// Where this window's controls are drawn, in global coordinates.
     pub fn controls_rect(&self, window: &Window) -> Option<Rectangle<i32, Logical>> {
         if !self.is_decorated(window) {

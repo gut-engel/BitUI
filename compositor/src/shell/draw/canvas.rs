@@ -285,6 +285,55 @@ impl<'a> Canvas<'a> {
     /// The zoom control's two outward-pointing arrowheads are these. Coverage
     /// comes from the distance to the nearest edge, which gives a one-pixel
     /// antialiased band in the same style as every other shape here.
+    /// Fill an arbitrary closed polygon, antialiased.
+    ///
+    /// Supersampled rather than analytic: for each pixel the polygon is
+    /// sampled on a 4×4 grid and the hits become coverage. That is 16 crossing
+    /// tests per pixel, which would be far too slow per frame — and is never
+    /// done per frame. The one polygon BitUI fills is the pointer, painted
+    /// once into a cached buffer.
+    ///
+    /// Uses the even-odd rule, so a shape that crosses itself has holes where
+    /// it overlaps, which is what makes a self-intersecting polygon obvious
+    /// rather than silently filled.
+    pub fn fill_polygon(&mut self, points: &[(f32, f32)], colour: Rgba) {
+        if points.len() < 3 {
+            return;
+        }
+
+        let min_x = points.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+        let max_x = points.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
+        let min_y = points.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+        let max_y = points.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+
+        let x0 = (min_x.floor() as i32).max(0);
+        let x1 = (max_x.ceil() as i32).min(self.width - 1);
+        let y0 = (min_y.floor() as i32).max(0);
+        let y1 = (max_y.ceil() as i32).min(self.height - 1);
+
+        const SAMPLES: i32 = 4;
+        let step = 1.0 / SAMPLES as f32;
+        let total = (SAMPLES * SAMPLES) as f32;
+
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let mut inside = 0;
+                for sy in 0..SAMPLES {
+                    for sx in 0..SAMPLES {
+                        let px = x as f32 + (sx as f32 + 0.5) * step;
+                        let py = y as f32 + (sy as f32 + 0.5) * step;
+                        if point_in_polygon(points, px, py) {
+                            inside += 1;
+                        }
+                    }
+                }
+                if inside > 0 {
+                    self.blend_with_coverage(x, y, colour, inside as f32 / total);
+                }
+            }
+        }
+    }
+
     pub fn fill_triangle(
         &mut self,
         a: (f32, f32),
@@ -551,6 +600,24 @@ pub fn dump_reference_image(name: &str, data: &[u8], width: i32, height: i32) {
         out.extend_from_slice(&[over(r), over(g), over(b)]);
     }
     let _ = std::fs::write(dir.join(format!("{name}.ppm")), out);
+}
+
+/// Even-odd crossing test: is this point inside the polygon?
+fn point_in_polygon(points: &[(f32, f32)], x: f32, y: f32) -> bool {
+    let mut inside = false;
+    let mut j = points.len() - 1;
+    for i in 0..points.len() {
+        let (xi, yi) = points[i];
+        let (xj, yj) = points[j];
+        if (yi > y) != (yj > y) {
+            let crossing = xi + (y - yi) / (yj - yi) * (xj - xi);
+            if x < crossing {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
 }
 
 #[cfg(test)]

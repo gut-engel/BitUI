@@ -13,12 +13,12 @@ if [[ -z "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" ]]; then
   exit 1
 fi
 
-cargo build --release --manifest-path compositor/Cargo.toml
+cargo build --release
 
 LOG=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/bitui-dev.XXXXXX.log")
 echo "compositor log: $LOG"
 
-BITUI_LOG="${BITUI_LOG:-info}" ./compositor/target/release/bitui-compositor >"$LOG" 2>&1 &
+BITUI_LOG="${BITUI_LOG:-info}" ./target/release/bitui-compositor >"$LOG" 2>&1 &
 COMPOSITOR_PID=$!
 trap 'kill $COMPOSITOR_PID 2>/dev/null || true' EXIT
 

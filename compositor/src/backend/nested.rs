@@ -34,6 +34,14 @@ pub fn run(event_loop: &mut EventLoop<'static, BitUiState>, state: &mut BitUiSta
     let (mut graphics, mut winit_events) =
         winit::init::<GlesRenderer>().map_err(|e| anyhow!("winit backend init failed: {e}"))?;
 
+    // BitUI draws its own pointer, so the host's must go: otherwise two
+    // pointers follow the mouse around the nested window.
+    graphics.window().set_cursor_visible(false);
+
+    // Compiled here because it needs a live GL context, which only exists
+    // once the backend is up.
+    state.corner_shader = super::rounded::compile(graphics.renderer());
+
     let size = graphics.window_size();
     let mode = Mode {
         size,
@@ -91,6 +99,7 @@ pub fn run(event_loop: &mut EventLoop<'static, BitUiState>, state: &mut BitUiSta
             // elements. Both of these return immediately when nothing about
             // their appearance has changed, which is the usual case.
             state.refresh_controls();
+            state.refresh_cursor();
             state.refresh_confirmation();
 
             if let Err(err) = render(

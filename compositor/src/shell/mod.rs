@@ -17,6 +17,7 @@
 
 pub mod confirm;
 pub mod controls;
+pub mod cursor;
 pub mod decoration;
 pub mod draw;
 pub mod foreign;

@@ -36,7 +36,8 @@ cleanup() {
   fi
   # Belt and braces: anything of ours still alive, whatever started it.
   ./scripts/stop-all.sh >/dev/null 2>&1
-  rm -rf "$RUNDIR"
+  [[ -n "${BITUI_KEEP_RUNDIR:-}" ]] || rm -rf "$RUNDIR"
+  [[ -z "${BITUI_KEEP_RUNDIR:-}" ]] || echo "run dir kept at $RUNDIR"
 }
 trap cleanup EXIT INT TERM
 
@@ -270,7 +271,87 @@ else
   fi
 fi
 
-# --- 7. the compositor survived it all -----------------------------------
+# --- 7. the interface the shell drives the compositor through --------------
+#
+# This is also how a window control gets activated without a human: the D-Bus
+# call goes through `activate_control`, the same function a release over a
+# control calls. What is still not covered is the pointer path itself, which
+# needs synthetic input (ROADMAP M1).
+
+echo
+echo "D-Bus: the window list and actions the shell needs"
+
+BUS=(busctl --user call org.bitui.Compositor1 /org/bitui/Compositor1 org.bitui.Compositor1)
+
+if ! command -v busctl >/dev/null || [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
+  say "SKIP  no session bus, so the shell interface cannot be exercised"
+elif ! bus_error=$("${BUS[@]}" ListWindows 2>&1); then
+  bad "the compositor did not claim org.bitui.Compositor1: $bus_error"
+else
+  ok "the compositor serves org.bitui.Compositor1"
+
+  WAYLAND_DISPLAY="$SOCKET" "$PROBE" toplevel timeout=25000 hold=22000 \
+    >"$RUNDIR/dbus-probe.log" 2>&1 &
+  DBUS_PID=$!
+  sleep 1.5
+
+  listed=$("${BUS[@]}" ListWindows 2>/dev/null || true)
+  assert_contains "an open window is listed with its app-id" 'org.bitui.Probe' "$listed"
+  id=$(grep -oP 'a\(ussubbb\) 1 \K[0-9]+' <<<"$listed" || true)
+
+  if [[ -z "$id" ]]; then
+    bad "no window id in the list: $listed"
+  else
+    ok "it has an id the shell can act on ($id)"
+
+    # Each control, driven the same way a click drives it.
+    "${BUS[@]}" ActivateControl us "$id" zoom >/dev/null 2>&1
+    sleep 0.6
+    if [[ $("${BUS[@]}" ListWindows 2>/dev/null) == *"true false true"* ]]; then
+      ok "GREEN zooms the window"
+    else
+      bad "GREEN did not zoom it: $("${BUS[@]}" ListWindows 2>/dev/null)"
+    fi
+
+    "${BUS[@]}" ActivateControl us "$id" minimize >/dev/null 2>&1
+    sleep 0.6
+    if [[ $("${BUS[@]}" ListWindows 2>/dev/null) == *"false true true"* ]]; then
+      ok "YELLOW minimizes it, and it stays in the list for the Dock"
+    else
+      bad "YELLOW did not minimize it: $("${BUS[@]}" ListWindows 2>/dev/null)"
+    fi
+
+    "${BUS[@]}" ActivateWindow u "$id" >/dev/null 2>&1
+    sleep 0.6
+    if [[ $("${BUS[@]}" ListWindows 2>/dev/null) == *"true false true"* ]]; then
+      ok "and the Dock can bring it back"
+    else
+      bad "a minimized window could not be reactivated"
+    fi
+
+    "${BUS[@]}" ActivateControl us "$id" close >/dev/null 2>&1
+    sleep 1
+    if [[ $("${BUS[@]}" ListWindows 2>/dev/null) == *"a(ussubbb) 0"* ]]; then
+      ok "GREY closes it"
+    else
+      bad "GREY did not close it: $("${BUS[@]}" ListWindows 2>/dev/null)"
+    fi
+
+    # A typo in a shell must never be guessed at, least of all into a kill.
+    # (Captured rather than piped: `pipefail` would make busctl's non-zero
+    # exit — which is the point of the test — fail the pipeline.)
+    refusal=$("${BUS[@]}" ActivateControl us "$id" explode 2>&1 || true)
+    if [[ "$refusal" == *"unknown control"* ]]; then
+      ok "an unknown control name is refused rather than guessed at"
+    else
+      bad "an unknown control name was not refused: $refusal"
+    fi
+  fi
+
+  kill "$DBUS_PID" 2>/dev/null; wait "$DBUS_PID" 2>/dev/null
+fi
+
+# --- 8. the compositor survived it all -----------------------------------
 
 echo
 echo "stability"

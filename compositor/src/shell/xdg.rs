@@ -247,6 +247,15 @@ impl XdgShellHandler for BitUiState {
         let window = self
             .space
             .elements()
+            .chain(self.minimized.iter())
+            .find(|w| w.toplevel() == Some(&surface))
+            .cloned();
+        if let Some(window) = &window {
+            self.announce_window_removed(self.window_id(window));
+        }
+        let window = self
+            .space
+            .elements()
             .find(|w| w.toplevel() == Some(&surface))
             .cloned();
         if let Some(window) = window {
@@ -467,12 +476,14 @@ pub fn handle_commit(state: &mut BitUiState, surface: &WlSurface) {
             state.space.map_element(window.clone(), location, true);
         }
         state.announce_toplevel(&window);
+        state.announce_window_added(&window);
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         state.focus_window(&window, serial);
         tracing::debug!(windows = state.space.elements().count(), "toplevel mapped");
     } else if already_placed {
         // Title and app-id usually arrive after the first map.
         state.refresh_toplevel_identity(&window);
+        state.announce_window_changed(&window);
     }
 
     // A window that has moved — or that just gained a titlebar — may now have

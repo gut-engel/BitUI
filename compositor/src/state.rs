@@ -46,6 +46,7 @@ use crate::shell::confirm::ConfirmDialog;
 use crate::shell::painted::Painted;
 use crate::shell::controls::geometry::{Control, Metrics};
 use crate::shell::controls::paint::{ControlsState, Palette};
+use crate::shell::cursor::Cursor;
 use crate::shell::draw::text::Font;
 
 /// Per-client state. Smithay stores this against the `wl_client`, so it is
@@ -79,6 +80,9 @@ pub struct WindowData {
     /// Handle for `ext-foreign-toplevel-list-v1`, so external tools can see
     /// this window. `None` until the window is mapped.
     pub foreign_handle: Option<ForeignToplevelHandle>,
+    /// The id the shell refers to this window by, assigned on first use and
+    /// never reused.
+    pub id: Option<u32>,
     /// True once the window has been given its initial position. Placement
     /// waits for the first committed buffer, because only then is the
     /// window's real size known.
@@ -152,11 +156,26 @@ pub struct BitUiState {
     pub placement_counter: usize,
     /// Counter for unique systemd scope names.
     pub launch_counter: u64,
+    /// Next id to hand out for a window on the D-Bus interface. A `Cell`
+    /// because ids are assigned lazily from `&self`.
+    pub next_window_id: std::cell::Cell<u32>,
+    /// The session bus connection, when there is one. Used to emit signals;
+    /// requests arrive through a calloop channel instead. `None` when no
+    /// session bus was reachable, which is normal in a test harness.
+    pub dbus: Option<zbus::blocking::Connection>,
 
     /// Control proportions, derived once from the configured band height.
     pub controls_metrics: Metrics,
     /// Control and dialog colours.
     pub palette: Palette,
+    /// The shader that cuts window corners, compiled once the renderer
+    /// exists. `None` if it would not compile, in which case windows keep
+    /// square corners rather than not being drawn.
+    pub corner_shader: Option<smithay::backend::renderer::gles::GlesTexProgram>,
+    /// The pointer BitUI draws. The compositor draws its own rather than
+    /// relying on a cursor theme, so the desktop looks like itself before any
+    /// application has started. See `shell::cursor`.
+    pub cursor: Cursor,
     /// The font the compositor draws body text with.
     /// `None` when no font could be found, in which case BitUI draws its
     /// frames without text rather than refusing to start.
@@ -275,8 +294,13 @@ impl BitUiState {
             pointer_location: (0.0, 0.0).into(),
             placement_counter: 0,
             launch_counter: 0,
+            // 1 rather than 0, so an uninitialised id in a caller is obvious.
+            next_window_id: std::cell::Cell::new(1),
+            dbus: None,
             controls_metrics,
             palette,
+            corner_shader: None,
+            cursor: Cursor::default(),
             font,
             font_strong,
             confirm: None,
@@ -373,6 +397,7 @@ impl BitUiState {
 
     /// Give keyboard focus to a window and raise it.
     pub fn focus_window(&mut self, window: &Window, serial: Serial) {
+        let already = self.focused_window().as_ref() == Some(window);
         self.space.raise_element(window, true);
         if let Some(keyboard) = self.seat.get_keyboard() {
             let target = window
@@ -380,12 +405,22 @@ impl BitUiState {
                 .map(|s| FocusTarget::window(s.into_owned()));
             keyboard.set_focus(self, target, serial);
         }
+        // The menu bar swaps on this, so it is sent only on a real change:
+        // re-announcing the same window would make the bar rebuild itself
+        // every time a window is raised.
+        if !already {
+            self.announce_focus();
+        }
     }
 
     /// Drop keyboard focus entirely.
     pub fn clear_focus(&mut self, serial: Serial) {
+        let had_focus = self.focused_window().is_some();
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.set_focus(self, None, serial);
+        }
+        if had_focus {
+            self.announce_focus();
         }
     }
 

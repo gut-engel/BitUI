@@ -154,17 +154,33 @@ below for why this is not `wlr-foreign-toplevel-management-v1`.
 | XWayland legacy | `_KDE_NET_WM_APPMENU_*` window properties | native |
 | Everything else | **fallback, below** | — |
 
-### Fallback for applications with no exported menu
+### The menu bar is forced, not offered
 
-Never show an empty menu bar. In order of preference:
+No application draws a menu bar inside its own window if BitUI can prevent it.
+A global menu bar that only some applications use is worse than none: the bar
+changes shape as focus moves, and the desktop stops reading as one system.
 
-1. **Synthesised menu.** The shell builds a minimal, *real* menu from what it
-   knows: the app identity (name, icon, Quit, About, Preferences if the
-   `.desktop` file declares an action), plus Window and Help. These items work —
-   Quit goes through the compositor's process-scope tracking.
-2. **In-window menu passthrough.** If the app insists on drawing its own menu
-   bar, it does; the global bar then shows only the app identity menu plus
-   Window and Help. No duplicated, non-functional entries.
+BitUI forces export by every mechanism the platform actually provides:
+
+| Toolkit | How it is forced |
+|---|---|
+| Qt 5/6, Electron, Chromium | They export automatically **when a registrar is on the bus**. Being the registrar is the whole of it. |
+| GTK 3/4 | `gtk-shell-shows-menubar` and `gtk-shell-shows-app-menu` set to 1. GTK then hides its own menu bar and exports the model instead. On Wayland these reach the application through the Settings portal, which is why `xdg-desktop-portal-bitui` is not optional. |
+| XWayland legacy | `_KDE_NET_WM_APPMENU_SERVICE_NAME` and `_KDE_NET_WM_APPMENU_OBJECT_PATH` set on the window. |
+
+**Where it cannot be forced, and what happens then.** An application that packs
+a menu bar widget by hand — rather than declaring a menu model the toolkit owns
+— cannot be made to give it up from outside the process. GIMP and Inkscape are
+the usual examples. For those, and for applications with no menus at all, the
+shell shows a **synthesised menu** built from what it does know: the app
+identity (name, icon, About, Preferences and any action the `.desktop` file
+declares), plus Window and Help. Those entries are real and work — Quit goes
+through the compositor's process-scope tracking. The bar is never empty and
+never shows a greyed-out entry that does nothing.
+
+This is stated plainly rather than promised away: "forced" means every
+mechanism the toolkit exposes is used, not that a hostile application can be
+compelled.
 
 The arrangement is fixed: **app icon + name**, then File, Edit, View, Go,
 Window, Help. Menus the application does not provide are not shown rather than
@@ -243,6 +259,35 @@ What follows from that, all of it deliberate:
 
 Clients that refuse server-side decorations keep their own frame, and the
 compositor does not draw a second one on top of it.
+
+### Rounded corners
+
+With no frame, the only thing left to round is the application's own surface,
+so the corners are cut **in the fragment shader as the window is composited**:
+the window's rectangle and a radius go in as uniforms, and the sampled alpha is
+multiplied by the coverage of a rounded rectangle, antialiased from a signed
+distance. No offscreen pass, no second texture, no copy — the cost is a few
+instructions per fragment and nothing at all in memory.
+
+A window cut this way is no longer opaque, so it stops claiming an opaque
+region; otherwise the damage tracker would skip drawing what is behind the
+corners and leave stale pixels there. For the same reason the window is never
+offered for direct scanout: a buffer handed straight to a hardware plane would
+reach the screen with square corners. Fullscreen windows are not rounded, since
+a cut corner on a window that owns the whole output is a hole in the picture.
+
+### The pointer
+
+The compositor draws its own pointer rather than loading a cursor theme, for
+the same reason it draws the controls: it must look like BitUI before any
+application has started, and on the login screen, where no theme is loaded. It
+is BitUI's own artwork — a polygon defined in `shell/cursor.rs`, with rounded
+joints, a definite outline and a soft close shadow, in the current idiom rather
+than the hard-edged arrow of twenty years ago. It inverts in dark mode, because
+a dark pointer on a dark window is as invisible as a white one on a page.
+
+Cursor themes and client-set pointers (the I-beam over text, the resize arrow
+over a split view) are M1's remaining pointer work.
 
 ---
 

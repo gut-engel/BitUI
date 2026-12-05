@@ -41,6 +41,13 @@ pub struct Appearance {
     pub liquid_glass: bool,
     /// Desktop background, until the wallpaper engine lands (M6).
     pub background_color: [f32; 4],
+    /// Radius of a window's rounded corners, in logical pixels. 0 squares
+    /// them off.
+    pub window_corner_radius: i32,
+    /// Height of the pointer, in pixels. 19 is the size a 24px cursor theme
+    /// draws its arrow at, which is what the rest of the desktop will look
+    /// like next to it.
+    pub cursor_height: i32,
     /// Height of the band at the top of a window that the four controls are
     /// centred in. Nothing is painted across it — BitUI draws no titlebar —
     /// so this sets the controls' size and spacing, not a strip's height.
@@ -60,6 +67,8 @@ impl Default for Appearance {
             theme: Theme::Light,
             liquid_glass: false,
             background_color: [0.10, 0.11, 0.13, 1.0],
+            window_corner_radius: 10,
+            cursor_height: 19,
             controls_height: 28,
             font: None,
             font_strong: None,
