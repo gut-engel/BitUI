@@ -1,0 +1,14 @@
+# BitUI workspace.
+#
+# The compositor and the development tools share a lockfile and a target
+# directory, so a probe build does not recompile Smithay from scratch.
+[workspace]
+resolver = "2"
+members = ["compositor", "tools/probe"]
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+opt-level = 3

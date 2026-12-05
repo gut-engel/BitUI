@@ -1,0 +1,12 @@
+[package]
+name = "bitui-probe"
+version = "0.1.0"
+edition = "2021"
+description = "Development client that exercises BitUI's Wayland protocols and reports what it observes"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+smithay-client-toolkit = "0.21"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
+anyhow = "1"

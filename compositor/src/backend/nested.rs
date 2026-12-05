@@ -12,6 +12,7 @@ use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::winit::{self, WinitEvent};
+use smithay::desktop::layer_map_for_output;
 use smithay::desktop::space::render_output;
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
@@ -88,15 +89,26 @@ pub fn run(event_loop: &mut EventLoop<'static, BitUiState>, state: &mut BitUiSta
                 tracing::error!("render failed: {err}");
             }
 
-            // Tell clients their frame was presented, so they draw the next one.
+            // Tell clients their frame was presented, so they draw the next
+            // one. This must include layer surfaces: a surface that never
+            // gets a frame callback draws once and then freezes, which for
+            // the Dock or the menu bar means an animation that stops dead.
+            let now = state.start_time.elapsed();
             state.space.elements().for_each(|window| {
-                window.send_frame(
-                    &output,
-                    state.start_time.elapsed(),
-                    Some(Duration::ZERO),
-                    |_, _| Some(output.clone()),
-                );
+                window.send_frame(&output, now, Some(Duration::ZERO), |_, _| {
+                    Some(output.clone())
+                });
             });
+            {
+                let mut layers = layer_map_for_output(&output);
+                layers.cleanup();
+                for layer in layers.layers() {
+                    layer.send_frame(&output, now, Some(Duration::ZERO), |_, _| {
+                        Some(output.clone())
+                    });
+                }
+            }
+            state.popups.cleanup();
             state.space.refresh();
 
             TimeoutAction::ToDuration(FRAME_INTERVAL)

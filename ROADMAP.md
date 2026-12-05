@@ -35,28 +35,32 @@ better.
 
 ---
 
-## M1 — Compositor core ⬜
+## M1 — Compositor core 🔨
 
 The window management substrate everything else sits on.
 
-- ⬜ `xdg-shell`: toplevels, popups, correct configure/ack sequencing
-- ⬜ Floating window layout with sane initial placement
-- ⬜ Focus policy: click-to-focus, focus-follows-new-window, Alt+Tab ordering
-- ⬜ Interactive move and resize, edge and corner grabs
+- ✅ `xdg-shell`: toplevels, popups, correct configure/ack sequencing
+- ✅ Floating window layout with sane initial placement (tested cascade policy)
+- ✅ Focus policy: click-to-focus, focus-follows-new-window, Alt+Tab ordering
+- ✅ Interactive move and resize, edge and corner grabs (tested arithmetic)
+- ✅ Keyboard: xkb layouts, repeat, modifier state, configurable bindings
+- ✅ `wlr-layer-shell-v1` with working exclusive zones ← *shell depends on this*
+- ✅ `xdg-decoration-v1` negotiation (server-side preferred)
+- ✅ `ext-foreign-toplevel-list-v1` ← *the window list the Dock reads*
+- ✅ Clipboard and primary selection
+- ✅ Zoom, minimize and close window operations
+- ✅ Integration test harness (`bitui-probe` + `scripts/integration-test.sh`)
 - ⬜ Multi-output: hotplug, per-output scale, cursor crossing boundaries
-- ⬜ Keyboard: xkb layouts, repeat, modifier state, configurable bindings
-- ⬜ Pointer: cursor themes, surface-local coordinates, scroll
+- ⬜ Pointer: cursor themes, surface-local coordinates
 - ⬜ Touchpad gestures (scroll, pinch, swipe)
-- ⬜ `wlr-layer-shell-v1` with working exclusive zones ← *shell depends on this*
-- ⬜ `xdg-decoration-v1` negotiation
-- ⬜ `wlr-foreign-toplevel-management-v1` ← *dock and menu bar depend on this*
+- ⬜ D-Bus window-management interface (activate/close/minimize + focus signal)
 - ⬜ DRM/KMS backend, so BitUI runs on real hardware, not only nested
 - ⬜ GPU device selection — pin the compositor to one render node rather than
   letting the EGL loader initialise every vendor's stack. Measured on the
   development machine (dual GPU): Mesa's `libLLVM` + `libgallium` add ~80 MB
   of driver mappings alongside NVIDIA's EGL stack. See ARCHITECTURE.md §11.
 - ⬜ XWayland, rootless
-- ⬜ Headless backend + integration test harness
+- ⬜ Headless backend, so the integration tests run in CI without a GPU
 
 **Exit criterion:** usable as a plain floating window manager on bare metal.
 Open, move, resize, focus and close real applications, including X11 ones.

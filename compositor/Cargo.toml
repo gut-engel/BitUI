@@ -13,11 +13,6 @@ smithay = { version = "0.7", default-features = false, features = [
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
-
-# Memory- and size-tuned release profile (ARCHITECTURE.md §11).
-[profile.release]
-lto = "fat"
-codegen-units = 1
-panic = "abort"
-strip = true
-opt-level = 3
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+xkbcommon = "0.8"

@@ -12,7 +12,10 @@
 //! it from the log and launches clients against it.
 
 mod backend;
+mod config;
+mod focus;
 mod input;
+mod shell;
 mod state;
 
 use std::sync::Arc;
@@ -54,7 +57,13 @@ smithay::backend::allocator=warn";
         ListeningSocketSource::new_auto().context("failed to bind a Wayland socket")?;
     let socket_name = listening_socket.socket_name().to_string_lossy().to_string();
 
-    let mut state = BitUiState::new(&display_handle, event_loop.get_signal(), socket_name.clone());
+    let config = crate::config::Config::load();
+    let mut state = BitUiState::new(
+        &display_handle,
+        event_loop.get_signal(),
+        socket_name.clone(),
+        config,
+    );
 
     event_loop
         .handle()

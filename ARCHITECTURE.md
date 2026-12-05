@@ -80,12 +80,23 @@ session.
 | Shell UI | **Qt 6.12 / QML** | GPU-accelerated scene graph, declarative animation (needed for Dock magnification and Aqua motion), mature Wayland client support, `QtWaylandClient` gives us layer-shell access. |
 | IPC | **D-Bus** | Already the Linux standard. Session bus for shell↔compositor↔apps. |
 | Global menu transport | **`com.canonical.AppMenu.Registrar` + `com.canonical.dbusmenu`** | *Existing* infrastructure, already supported by Qt, GTK (via exporter) and Electron. Reinventing it would mean no application ever supports BitUI's menu bar. |
+| Window list | **`ext-foreign-toplevel-list-v1`** + BitUI D-Bus for actions | The standardised list protocol, so third-party tools can enumerate BitUI's windows. It is read-only by design, so activate/close/minimize travel over BitUI's own D-Bus instead. See below. |
 | Window decoration | **`xdg-decoration-v1`, server-side mode** | The four controls are a BitUI identity feature. They must look and behave identically everywhere, which means the compositor draws them, not the client. |
 | Process tracking | **systemd transient scopes** | Reuses cgroup accounting rather than hand-rolling process trees. |
 | Legacy apps | **XWayland** | Rootless, on demand. |
 
 ### Dependencies evaluated and deliberately *not* taken
 
+- **`wlr-foreign-toplevel-management-v1`** — the obvious choice for the Dock,
+  and what this document originally specified. Dropped once implementation
+  began: Smithay 0.7 does not provide it, and it has been superseded by the
+  `ext-` protocol family. BitUI instead implements the standardised
+  `ext-foreign-toplevel-list-v1` (which third-party status bars and window
+  switchers can use) and carries the *actions* the Dock needs — activate,
+  close, minimize, and which window is focused — over its own D-Bus interface.
+  D-Bus was already the architecture's IPC choice and the Dock is a
+  first-party component, so this costs nothing the Dock cares about while
+  avoiding a from-scratch implementation of a deprecated protocol.
 - **wlroots** — a strong compositor library, but C, and its layout policy is
   more opinionated than we want. Smithay gives finer control over decoration
   and focus policy. (Reconsider only if Smithay's DRM backend proves unstable.)
@@ -121,9 +132,9 @@ app ──exports dbusmenu──┐
 compositor ──focus────> ┘
 ```
 
-Focus tracking uses `wlr-foreign-toplevel-management-v1` (and the compositor's
-own D-Bus signal), so the shell knows which toplevel is active and which PID
-owns it.
+Focus tracking uses the compositor's own D-Bus signal, so the shell knows which
+toplevel is active and which PID owns it. See *Window list and window actions*
+below for why this is not `wlr-foreign-toplevel-management-v1`.
 
 ### Per-toolkit support
 
@@ -299,6 +310,26 @@ fine" is not a test:
 3. **Nested interactive** — the compositor runs as a window inside the
    developer's existing Wayland session (`scripts/dev-run.sh`). This is the
    normal development loop: full compositor, real clients, no logout, no VM.
+
+### The probe, and why assertions must be about observed behaviour
+
+`bitui-probe` (`tools/probe`) is a real Wayland client that connects to a
+running BitUI, asks for real surfaces, and prints what the compositor told it.
+`scripts/integration-test.sh` drives it and asserts on that output.
+
+This exists because "it started and nothing crashed" is not evidence. During
+M1 the compositor was missing a call to Smithay's `on_commit_buffer_handler`,
+so no surface's buffer size was ever recorded: every window had a zero-sized
+bounding box, placement never ran, and the renderer had nothing to import.
+Clients still received frame callbacks, because those were being sent
+unconditionally — so a naive "did it get a frame?" check passed while nothing
+was being drawn at all. The tests now assert on the configured size and on the
+window actually reaching the toplevel list, which is what caught it.
+
+**Always run the compositor through `scripts/with-compositor.sh`.** It puts the
+compositor in its own process group and kills the group on exit, so a nested
+compositor window is never left behind in the developer's live session.
+`scripts/stop-all.sh` cleans up after a session that went wrong.
 
 A milestone is not complete until it builds clean and has been run.
 Static mockups are never presented as working features.
