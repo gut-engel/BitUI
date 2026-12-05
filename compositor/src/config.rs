@@ -21,23 +21,48 @@ pub struct Config {
     pub keybindings: BTreeMap<String, String>,
 }
 
+/// Light or dark appearance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Light,
+    Dark,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Appearance {
-    /// Optional translucency. Classic Aqua is the default, so this is off.
+    /// Light or dark. Light is the default, as on the desktop BitUI's look is
+    /// drawn from.
+    pub theme: Theme,
+    /// Optional translucency — the Liquid Glass material. Off by default: the
+    /// default BitUI appearance is the flat, matte one.
     pub liquid_glass: bool,
     /// Desktop background, until the wallpaper engine lands (M6).
     pub background_color: [f32; 4],
-    /// Height of the server-side titlebar that carries the four controls.
-    pub titlebar_height: i32,
+    /// Height of the band at the top of a window that the four controls are
+    /// centred in. Nothing is painted across it — BitUI draws no titlebar —
+    /// so this sets the controls' size and spacing, not a strip's height.
+    pub controls_height: i32,
+    /// Path to a font file for window titles and the force-kill dialog.
+    /// Empty or unset means BitUI finds one itself.
+    pub font: Option<String>,
+    /// Path to a heavier font file, for window titles and dialog headings.
+    /// Empty or unset means BitUI finds one itself, and falls back to the
+    /// regular face if there is no heavier one.
+    pub font_strong: Option<String>,
 }
 
 impl Default for Appearance {
     fn default() -> Self {
         Self {
+            theme: Theme::Light,
             liquid_glass: false,
             background_color: [0.10, 0.11, 0.13, 1.0],
-            titlebar_height: 28,
+            controls_height: 28,
+            font: None,
+            font_strong: None,
         }
     }
 }
@@ -202,7 +227,7 @@ mod tests {
     fn partial_config_keeps_defaults_for_the_rest() {
         let c: Config = toml::from_str("[appearance]\nliquid_glass = true\n").unwrap();
         assert!(c.appearance.liquid_glass);
-        assert_eq!(c.appearance.titlebar_height, 28, "unset values keep defaults");
+        assert_eq!(c.appearance.controls_height, 28, "unset values keep defaults");
         assert!(c.window_controls.confirm_force_kill);
     }
 

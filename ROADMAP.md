@@ -61,28 +61,66 @@ The window management substrate everything else sits on.
   of driver mappings alongside NVIDIA's EGL stack. See ARCHITECTURE.md §11.
 - ⬜ XWayland, rootless
 - ⬜ Headless backend, so the integration tests run in CI without a GPU
+- ⬜ Synthetic input in tests, on top of the headless backend or the D-Bus
+  interface above — the missing piece that stops M2 from clicking its own
+  window controls end-to-end
+- ⬜ Carried from M2: verify RED against a multi-process browser, with no
+  surviving renderer processes
 
 **Exit criterion:** usable as a plain floating window manager on bare metal.
 Open, move, resize, focus and close real applications, including X11 ones.
 
 ---
 
-## M2 — Window controls ⬜
+## M2 — Window controls ✅
 
-- ⬜ Compositor-drawn titlebar, server-side decoration mode
-- ⬜ Four controls, RED → GREY → YELLOW → GREEN, with hover and press states
-- ⬜ GREY: normal close request
-- ⬜ YELLOW: minimize, with Dock handoff reserved
-- ⬜ GREEN: zoom / restore, remembering the pre-zoom geometry
-- ⬜ Transient-scope launcher (`systemd-run --scope`) and PID→cgroup resolution
-- ⬜ RED: force-kill the scope — SIGTERM, timeout, SIGKILL
-- ⬜ Confirmation dialog, on by default, configurable
-- ⬜ Tests: hit-testing, zoom geometry round-trip, scope resolution,
+- ✅ Seamless frame: no titlebar, server-side decoration mode, controls
+  composited onto the window's own top-left corner
+- ✅ Four controls, RED → GREY → YELLOW → GREEN, with hover and press states
+- ✅ GREY: normal close request
+- ✅ YELLOW: minimize, with Dock handoff reserved
+- ✅ GREEN: zoom / restore, remembering the pre-zoom geometry
+- ✅ Transient-scope launcher (`systemd-run --scope`) and PID→cgroup resolution
+- ✅ RED: force-kill the scope — SIGTERM, timeout, SIGKILL
+- ✅ Confirmation dialog, on by default, configurable
+- ✅ Tests: hit-testing, zoom geometry round-trip, scope resolution,
   and the fallback path when no scope exists
+- ⬜ Verified against a multi-process browser — **deferred**, see below
 
 **Exit criterion:** all four controls do exactly what §4 of ARCHITECTURE.md
 says, verified against a multi-process application (a browser) where RED
 leaves no surviving renderer processes.
+
+### Notes
+
+**The frame.** Built first as a conventional titlebar, then rebuilt: the
+window has no chrome at all, and the controls float on the application's own
+pixels. See ARCHITECTURE.md §4. The rebuild removed a class of bug along with
+the strip — there is no inset to add in one code path and forget in another,
+which is exactly what had gone wrong between `zoom_window` and `reflow_output`.
+
+**What is proven.** 176 unit tests and 37 integration assertions, including a
+rendered frame read back off the GPU and sampled at the four controls'
+positions — so the geometry, the painting, the texture upload and the
+compositing are all checked together, not just the arithmetic. The kill
+vetting has its own tests for every refusal path, including one that would
+fail (rather than kill the test runner) if BitUI ever decided its own process
+group was a valid target.
+
+**What is deferred and why.** No multi-process browser is installed on the
+development machine, and activating a control end-to-end needs synthetic
+pointer input, which needs either the headless backend (M1) or the D-Bus
+window-management interface (M1). The force-kill *path* is covered by unit
+tests on real process scopes; what is not yet covered is a human-free click on
+RED. It is carried into M1 rather than quietly dropped.
+
+**Memory, measured.** `bitui-compositor` nested with one mapped client,
+including two loaded font faces: **OWN 19 MB** against a 25 MB ceiling.
+Loading a font was the one real regression this milestone: a rasteriser that
+expands every glyph at load time cost 11 MB *per face*, which alone would have
+broken the budget. Switching to a lazily-parsing rasteriser brought it to
+1.6 MB per face, and a test now re-runs itself in a clean child process to
+measure that number honestly and fail if it climbs back.
 
 ---
 
@@ -170,9 +208,14 @@ applications for a day's real use.
 
 ## M8 — Visual identity ⬜
 
-- ⬜ Original Aqua-inspired design language: pinstripes, gloss, depth, shadows
+- ⬜ Original design language in the modern idiom: flat matte surfaces, hairline
+  separations, generous corner radii, one accent colour, soft contact shadows —
+  explicitly *not* gloss, spheres, bevels or pinstripes
 - ⬜ Original icon set and cursor theme
 - ⬜ Original wallpapers
+- ⬜ Window drop shadows. With no frame around a window, this is the only
+  thing left that separates one window from another, or from the wallpaper —
+  so it is a correctness requirement in M8, not decoration
 - ⬜ Motion design: spring curves, minimize animation, window open and close
 - ⬜ Optional translucency; Liquid Glass remains off by default
 - ⬜ Light and dark appearance
@@ -181,10 +224,46 @@ applications for a day's real use.
 
 ---
 
-## M9 — Ship ⬜
+## M9 — Login screen ⬜
+
+Not a separate product. The same compositor and the same shell, started in
+greeter mode, themed from the same configuration the desktop uses — see
+ARCHITECTURE.md §8. A greeter with its own look or its own theming system
+would reintroduce exactly the seam BitUI exists to remove.
+
+- ⬜ `bitui-compositor --greeter`: single output, no window management, no
+  XWayland, no app launching
+- ⬜ `bitui-shell --greeter`: user list, password field, session picker, power
+  menu, accessibility entry — the same QML components and the same theme
+  engine as the desktop shell
+- ⬜ greetd integration: the JSON protocol over `$GREETD_SOCK`, the
+  `bitui-greeter` system user, the greetd config fragment
+- ⬜ Shared appearance: `/etc/bitui/appearance.toml` as the system default,
+  per-user appearance applied once a user is selected
+- ⬜ System Settings pane: "Login screen" — wallpaper, theme, accent, user list
+  visibility — writing the system file through a polkit-authorised helper
+- ⬜ Session hand-off: the greeter exits before the session compositor starts;
+  no two compositors on one VT
+- ⬜ Failure behaviour: a wrong password, a missing config, an unreadable
+  wallpaper and a crashed shell each leave a usable login screen
+- ⬜ Tests: protocol exchange against a fake greetd, appearance round-trip
+  (set a theme in Settings → greeter renders it), rendered-frame assertions as
+  in M2
+
+**Exit criterion:** a machine boots to the BitUI login screen, a user logs in,
+and changing the desktop's appearance changes what that screen looks like next
+boot — with no file edited by hand and no second theme to configure.
+
+**Memory:** budgeted at 50 MB OWN, ceiling 80 MB (ARCHITECTURE.md §11). The
+login screen must not cost more than the desktop it leads to.
+
+---
+
+## M10 — Ship ⬜
 
 - ⬜ Arch `PKGBUILD`, Debian packaging, Fedora spec
-- ⬜ Display-manager session entry, tested with GDM, SDDM and greetd
+- ⬜ Session entry at `/usr/share/wayland-sessions/bitui.desktop`, working with
+  BitUI's own login screen and with GDM, SDDM and plain greetd
 - ⬜ CI: build, clippy, test, headless integration run
 - ⬜ aarch64 support
 - ⬜ User and contributor documentation
@@ -198,11 +277,15 @@ installs a package and logs into BitUI.
 ## Order and dependencies
 
 ```
-M0 ──> M1 ──┬──> M2 (controls)
+M0 ──> M1 ──┬──> M2 (controls) ✅
             ├──> M3 (menu bar) ──┐
-            ├──> M4 (dock) ──────┼──> M6 ──> M7 ──> M8 ──> M9
+            ├──> M4 (dock) ──────┼──> M6 ──> M7 ──> M8 ──> M9 ──> M10
             └──> M5 (search) ────┘
 ```
+
+M9 (the login screen) sits after M8 because it reuses the shell's components
+and the finished design language; building it earlier would mean building the
+same screen twice.
 
 M1 is the gate: layer-shell and foreign-toplevel must work before any shell
 component is real. M2, M3, M4 and M5 are then largely independent.

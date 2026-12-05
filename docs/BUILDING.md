@@ -87,9 +87,40 @@ any total and is not BitUI's to control.
 ## Tests
 
 ```sh
-cargo test --manifest-path compositor/Cargo.toml
-cargo clippy --manifest-path compositor/Cargo.toml -- -D warnings
+cargo test                              # unit tests, every crate
+cargo clippy --all-targets -- -D warnings
+./scripts/integration-test.sh           # starts a real compositor, drives it
 ```
+
+`scripts/integration-test.sh` needs a running Wayland or X11 session, because
+the compositor currently only has a nested backend; it skips cleanly with exit
+status 0 when there is no display. It ends by running
+`scripts/measure-memory.sh` and fails if anything is over its budget.
+
+### Looking at what BitUI draws
+
+Two ways, both of which render with the real painting code rather than a mockup.
+
+**A frame from the running compositor.** The compositor can read its own
+framebuffer back:
+
+```sh
+./scripts/capture-frame.sh /tmp/frame.png -- ./target/release/bitui-probe toplevel hold=20000
+```
+
+It starts a compositor with `BITUI_CAPTURE=<file>,<frame>`, runs the client,
+waits for the frame and converts it to PNG. This is a developer tool, not the
+screenshot feature — that is M7.
+
+**Surfaces, without starting anything.** Setting `BITUI_REFERENCE_IMAGES` while
+running the tests drops each painted surface there as a PPM:
+
+```sh
+BITUI_REFERENCE_IMAGES=/tmp/bitui-ref cargo test
+```
+
+Useful when working on the look of the window controls or a dialog, since it
+skips the compositor entirely.
 
 ## Building on a non-Linux host
 

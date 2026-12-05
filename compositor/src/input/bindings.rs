@@ -231,8 +231,10 @@ mod tests {
             .collect(),
         );
 
-        let mut mods = ModifiersState::default();
-        mods.logo = true;
+        let mut mods = ModifiersState {
+            logo: true,
+            ..Default::default()
+        };
         assert_eq!(keymap.action_for(&mods, sym("q")), Some(&Action::CloseWindow));
 
         mods.shift = true;

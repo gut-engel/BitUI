@@ -162,7 +162,10 @@ impl PointerGrab<BitUiState> for MoveGrab {
             return;
         }
 
+        // Clamped, so a window can never be dragged to where its own
+        // titlebar is unreachable (`BitUiState::clamp_window_location`).
         let location = (event.location - self.offset).to_i32_round();
+        let location = data.clamp_window_location(&self.window, location);
         data.space.map_element(self.window.clone(), location, true);
     }
 
@@ -372,6 +375,11 @@ pub fn check_grab(
     Some(start_data)
 }
 
+// Keep the xdg_toplevel import used even if the enum path changes upstream.
+const _: fn() = || {
+    let _ = xdg_toplevel::ResizeEdge::None;
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,8 +561,3 @@ mod tests {
         );
     }
 }
-
-// Keep the xdg_toplevel import used even if the enum path changes upstream.
-const _: fn() = || {
-    let _ = xdg_toplevel::ResizeEdge::None;
-};

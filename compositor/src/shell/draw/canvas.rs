@@ -1,0 +1,860 @@
+//! A small software canvas, for the surfaces BitUI draws itself.
+//!
+//! The titlebar and the force-kill dialog are painted on the CPU into a
+//! `MemoryRenderBuffer`, which Smithay uploads once and then leaves on the GPU
+//! until the pixels actually change. That is the cheapest possible way to draw
+//! something that is static most of the time: no shader, no per-frame upload,
+//! and the whole thing is testable without a GPU — which is why it is here as
+//! plain arithmetic rather than as GLES calls.
+//!
+//! # Pixel format
+//!
+//! `Fourcc::Argb8888` is a little-endian 32-bit word `0xAARRGGBB`, so the
+//! bytes in memory are **B, G, R, A** — and, as everywhere in Wayland, the
+//! colour channels are **premultiplied** by alpha. [`Canvas`] takes
+//! straight-alpha [`Rgba`] values and premultiplies on the way in, because
+//! getting that backwards produces dark fringes around every rounded corner.
+
+use smithay::utils::{Logical, Point, Rectangle, Size};
+
+/// A straight-alpha colour, each channel in `0.0..=1.0`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rgba {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+impl Rgba {
+    pub const fn new(r: f32, g: f32, b: f32, a: f32) -> Self {
+        Self { r, g, b, a }
+    }
+
+    /// Opaque grey.
+    pub const fn grey(v: f32) -> Self {
+        Self::new(v, v, v, 1.0)
+    }
+
+    /// Mix towards white. `amount` of 1.0 is white.
+    /// The same colour at a different opacity.
+    pub fn with_alpha(self, a: f32) -> Self {
+        Self {
+            a: a.clamp(0.0, 1.0),
+            ..self
+        }
+    }
+
+    pub fn lighten(self, amount: f32) -> Self {
+        self.mix(Rgba::new(1.0, 1.0, 1.0, self.a), amount)
+    }
+
+    /// Mix towards black.
+    pub fn darken(self, amount: f32) -> Self {
+        self.mix(Rgba::new(0.0, 0.0, 0.0, self.a), amount)
+    }
+
+    /// Linear interpolation towards `other`, alpha included.
+    pub fn mix(self, other: Rgba, amount: f32) -> Self {
+        let t = amount.clamp(0.0, 1.0);
+        Self {
+            r: self.r + (other.r - self.r) * t,
+            g: self.g + (other.g - self.g) * t,
+            b: self.b + (other.b - self.b) * t,
+            a: self.a + (other.a - self.a) * t,
+        }
+    }
+
+}
+
+/// Bytes per pixel in `Argb8888`.
+pub const BYTES_PER_PIXEL: usize = 4;
+
+/// A mutable view over an `Argb8888` pixel buffer.
+#[derive(Debug)]
+pub struct Canvas<'a> {
+    data: &'a mut [u8],
+    width: i32,
+    height: i32,
+}
+
+impl<'a> Canvas<'a> {
+    /// Wrap a buffer. Returns `None` if the buffer is too small for the size
+    /// claimed, rather than risking a panic deep inside a paint routine.
+    pub fn new(data: &'a mut [u8], width: i32, height: i32) -> Option<Self> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let needed = width as usize * height as usize * BYTES_PER_PIXEL;
+        if data.len() < needed {
+            return None;
+        }
+        Some(Self {
+            data,
+            width,
+            height,
+        })
+    }
+
+    pub fn width(&self) -> i32 {
+        self.width
+    }
+
+    pub fn height(&self) -> i32 {
+        self.height
+    }
+
+    /// Every pixel fully transparent.
+    pub fn clear(&mut self) {
+        let used = self.width as usize * self.height as usize * BYTES_PER_PIXEL;
+        self.data[..used].fill(0);
+    }
+
+    /// Read a pixel back as straight alpha.
+    ///
+    /// Only the tests need this — the paint routines write and never read —
+    /// and the tests need it a great deal: asserting on the pixels is what
+    /// makes "RED is the leftmost control" a check rather than a claim.
+    #[cfg(test)]
+    pub fn pixel(&self, x: i32, y: i32) -> Option<Rgba> {
+        let offset = self.offset(x, y)?;
+        let b = self.data[offset] as f32 / 255.0;
+        let g = self.data[offset + 1] as f32 / 255.0;
+        let r = self.data[offset + 2] as f32 / 255.0;
+        let a = self.data[offset + 3] as f32 / 255.0;
+        if a <= f32::EPSILON {
+            return Some(Rgba::new(0.0, 0.0, 0.0, 0.0));
+        }
+        Some(Rgba::new(r / a, g / a, b / a, a))
+    }
+
+    fn offset(&self, x: i32, y: i32) -> Option<usize> {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+            return None;
+        }
+        Some((y as usize * self.width as usize + x as usize) * BYTES_PER_PIXEL)
+    }
+
+    /// Source-over blend of one pixel. Out-of-bounds coordinates are dropped,
+    /// so paint routines can be written without clipping every shape by hand.
+    pub fn blend(&mut self, x: i32, y: i32, colour: Rgba) {
+        self.blend_with_coverage(x, y, colour, 1.0);
+    }
+
+    /// Source-over blend, with the source's alpha scaled by `coverage`. This
+    /// is how every edge in BitUI's own drawing is antialiased: a shape works
+    /// out how much of each pixel it covers and the canvas does the rest.
+    pub fn blend_with_coverage(&mut self, x: i32, y: i32, colour: Rgba, coverage: f32) {
+        let coverage = coverage.clamp(0.0, 1.0);
+        let src_a = (colour.a * coverage).clamp(0.0, 1.0);
+        if src_a <= 0.0 {
+            return;
+        }
+        let Some(offset) = self.offset(x, y) else {
+            return;
+        };
+
+        // Premultiplied source over premultiplied destination.
+        let src = [
+            colour.b.clamp(0.0, 1.0) * src_a,
+            colour.g.clamp(0.0, 1.0) * src_a,
+            colour.r.clamp(0.0, 1.0) * src_a,
+            src_a,
+        ];
+        let inv = 1.0 - src_a;
+        for (channel, value) in src.iter().enumerate() {
+            let dst = self.data[offset + channel] as f32 / 255.0;
+            let out = value + dst * inv;
+            self.data[offset + channel] = (out.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        }
+    }
+
+    /// Fill an axis-aligned rectangle.
+    pub fn fill_rect(&mut self, rect: Rectangle<i32, Logical>, colour: Rgba) {
+        for y in rect.loc.y..rect.loc.y + rect.size.h {
+            for x in rect.loc.x..rect.loc.x + rect.size.w {
+                self.blend(x, y, colour);
+            }
+        }
+    }
+
+
+    /// Fill a rounded rectangle with a vertical gradient.
+    pub fn rounded_rect_gradient(
+        &mut self,
+        rect: Rectangle<i32, Logical>,
+        radius: i32,
+        corners: Corners,
+        top: Rgba,
+        bottom: Rgba,
+    ) {
+        let last = (rect.size.h - 1).max(1) as f32;
+        let origin_y = rect.loc.y;
+        self.rounded_rect_with(rect, radius, corners, |_, y| {
+            top.mix(bottom, (y - origin_y) as f32 / last)
+        });
+    }
+
+    /// Shared body of the rounded-rectangle fills: work out antialiased
+    /// coverage per pixel, then ask `colour_at` what to put there.
+    fn rounded_rect_with<F>(
+        &mut self,
+        rect: Rectangle<i32, Logical>,
+        radius: i32,
+        corners: Corners,
+        colour_at: F,
+    ) where
+        F: Fn(i32, i32) -> Rgba,
+    {
+        if rect.size.w <= 0 || rect.size.h <= 0 {
+            return;
+        }
+        let radius = radius.clamp(0, rect.size.w.min(rect.size.h) / 2) as f32;
+
+        for y in rect.loc.y..rect.loc.y + rect.size.h {
+            for x in rect.loc.x..rect.loc.x + rect.size.w {
+                let coverage = if radius <= 0.0 {
+                    1.0
+                } else {
+                    corner_coverage(rect, radius, corners, x, y)
+                };
+                if coverage > 0.0 {
+                    self.blend_with_coverage(x, y, colour_at(x, y), coverage);
+                }
+            }
+        }
+    }
+
+    /// An antialiased outline just inside a rounded rectangle, `thickness`
+    /// pixels wide. The border around the force-kill dialog's sheet.
+    pub fn rounded_rect_stroke(
+        &mut self,
+        rect: Rectangle<i32, Logical>,
+        radius: i32,
+        corners: Corners,
+        thickness: f32,
+        colour: Rgba,
+    ) {
+        if rect.size.w <= 0 || rect.size.h <= 0 || thickness <= 0.0 {
+            return;
+        }
+        let radius = radius.clamp(0, rect.size.w.min(rect.size.h) / 2) as f32;
+        let inset = thickness.ceil() as i32;
+        let inner = Rectangle::new(
+            Point::from((rect.loc.x + inset, rect.loc.y + inset)),
+            Size::from((
+                (rect.size.w - 2 * inset).max(0),
+                (rect.size.h - 2 * inset).max(0),
+            )),
+        );
+        let inner_radius = (radius - thickness).max(0.0);
+
+        for y in rect.loc.y..rect.loc.y + rect.size.h {
+            for x in rect.loc.x..rect.loc.x + rect.size.w {
+                let outside = if radius <= 0.0 {
+                    1.0
+                } else {
+                    corner_coverage(rect, radius, corners, x, y)
+                };
+                let empty_inside = inner.size.w <= 0
+                    || inner.size.h <= 0
+                    || !inner.contains(Point::from((x, y)));
+                let inside = if empty_inside {
+                    0.0
+                } else if inner_radius <= 0.0 {
+                    1.0
+                } else {
+                    corner_coverage(inner, inner_radius, corners, x, y)
+                };
+                let coverage = (outside - inside).clamp(0.0, 1.0);
+                if coverage > 0.0 {
+                    self.blend_with_coverage(x, y, colour, coverage);
+                }
+            }
+        }
+    }
+
+    /// An antialiased filled circle in one flat colour. The modern
+    /// traffic-light controls are matte, so this is what draws them.
+    pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, colour: Rgba) {
+        self.circle_with(cx, cy, radius, |_| colour);
+    }
+
+    /// An antialiased filled triangle.
+    ///
+    /// The zoom control's two outward-pointing arrowheads are these. Coverage
+    /// comes from the distance to the nearest edge, which gives a one-pixel
+    /// antialiased band in the same style as every other shape here.
+    pub fn fill_triangle(
+        &mut self,
+        a: (f32, f32),
+        b: (f32, f32),
+        c: (f32, f32),
+        colour: Rgba,
+    ) {
+        let min_x = (a.0.min(b.0).min(c.0) - 1.0).floor() as i32;
+        let max_x = (a.0.max(b.0).max(c.0) + 1.0).ceil() as i32;
+        let min_y = (a.1.min(b.1).min(c.1) - 1.0).floor() as i32;
+        let max_y = (a.1.max(b.1).max(c.1) + 1.0).ceil() as i32;
+
+        // Orient the edges consistently so "inside" is the positive side of
+        // all three, whichever way round the points were given.
+        let area = edge(a, b, c);
+        if area.abs() < f32::EPSILON {
+            return;
+        }
+        let sign = area.signum();
+
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                let p = (x as f32 + 0.5, y as f32 + 0.5);
+                // Signed distance to each edge, in pixels.
+                let distances = [
+                    signed_distance(p, a, b, sign),
+                    signed_distance(p, b, c, sign),
+                    signed_distance(p, c, a, sign),
+                ];
+                let nearest = distances.iter().copied().fold(f32::INFINITY, f32::min);
+                let coverage = (nearest + 0.5).clamp(0.0, 1.0);
+                if coverage > 0.0 {
+                    self.blend_with_coverage(x, y, colour, coverage);
+                }
+            }
+        }
+    }
+
+    fn circle_with<F>(&mut self, cx: f32, cy: f32, radius: f32, colour_at: F)
+    where
+        F: Fn(i32) -> Rgba,
+    {
+        if radius <= 0.0 {
+            return;
+        }
+        let min_x = (cx - radius - 1.0).floor() as i32;
+        let max_x = (cx + radius + 1.0).ceil() as i32;
+        let min_y = (cy - radius - 1.0).floor() as i32;
+        let max_y = (cy + radius + 1.0).ceil() as i32;
+
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                let coverage = disc_coverage(cx, cy, radius, x, y);
+                if coverage > 0.0 {
+                    self.blend_with_coverage(x, y, colour_at(y), coverage);
+                }
+            }
+        }
+    }
+
+    /// An antialiased circular outline, `thickness` pixels wide, drawn inside
+    /// `radius`. Used for the rim that gives an Aqua control its depth.
+    pub fn stroke_circle(&mut self, cx: f32, cy: f32, radius: f32, thickness: f32, colour: Rgba) {
+        if radius <= 0.0 || thickness <= 0.0 {
+            return;
+        }
+        let inner = (radius - thickness).max(0.0);
+        let min_x = (cx - radius - 1.0).floor() as i32;
+        let max_x = (cx + radius + 1.0).ceil() as i32;
+        let min_y = (cy - radius - 1.0).floor() as i32;
+        let max_y = (cy + radius + 1.0).ceil() as i32;
+
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                let outside = disc_coverage(cx, cy, radius, x, y);
+                let inside = disc_coverage(cx, cy, inner, x, y);
+                let coverage = (outside - inside).clamp(0.0, 1.0);
+                if coverage > 0.0 {
+                    self.blend_with_coverage(x, y, colour, coverage);
+                }
+            }
+        }
+    }
+
+    /// An antialiased line of `thickness` pixels between two points. The
+    /// glyphs on the controls are built from these.
+    pub fn stroke_line(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        thickness: f32,
+        colour: Rgba,
+    ) {
+        let half = (thickness / 2.0).max(0.25);
+        let min_x = (x0.min(x1) - half - 1.0).floor() as i32;
+        let max_x = (x0.max(x1) + half + 1.0).ceil() as i32;
+        let min_y = (y0.min(y1) - half - 1.0).floor() as i32;
+        let max_y = (y0.max(y1) + half + 1.0).ceil() as i32;
+
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                let distance =
+                    distance_to_segment(x as f32 + 0.5, y as f32 + 0.5, x0, y0, x1, y1);
+                let coverage = (half + 0.5 - distance).clamp(0.0, 1.0);
+                if coverage > 0.0 {
+                    self.blend_with_coverage(x, y, colour, coverage);
+                }
+            }
+        }
+    }
+
+    /// Blend an 8-bit coverage mask — what a glyph rasteriser produces — at
+    /// `(x, y)`, in `colour`.
+    pub fn blend_mask(
+        &mut self,
+        x: i32,
+        y: i32,
+        mask: &[u8],
+        mask_width: usize,
+        mask_height: usize,
+        colour: Rgba,
+    ) {
+        for row in 0..mask_height {
+            for column in 0..mask_width {
+                let coverage = mask[row * mask_width + column] as f32 / 255.0;
+                if coverage > 0.0 {
+                    self.blend_with_coverage(
+                        x + column as i32,
+                        y + row as i32,
+                        colour,
+                        coverage,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Which corners of a rounded rectangle are actually rounded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Corners {
+    pub top_left: bool,
+    pub top_right: bool,
+    pub bottom_left: bool,
+    pub bottom_right: bool,
+}
+
+impl Corners {
+    pub const ALL: Corners = Corners {
+        top_left: true,
+        top_right: true,
+        bottom_left: true,
+        bottom_right: true,
+    };
+}
+
+/// How much of pixel `(x, y)` is inside a disc. A signed-distance band one
+/// pixel wide, which is enough antialiasing for shapes this small and costs
+/// one square root.
+fn disc_coverage(cx: f32, cy: f32, radius: f32, x: i32, y: i32) -> f32 {
+    if radius <= 0.0 {
+        return 0.0;
+    }
+    let dx = x as f32 + 0.5 - cx;
+    let dy = y as f32 + 0.5 - cy;
+    let distance = (dx * dx + dy * dy).sqrt();
+    (radius - distance + 0.5).clamp(0.0, 1.0)
+}
+
+/// Coverage for a pixel of a rounded rectangle: 1.0 away from the rounded
+/// corners, and the matching disc's coverage inside one.
+fn corner_coverage(
+    rect: Rectangle<i32, Logical>,
+    radius: f32,
+    corners: Corners,
+    x: i32,
+    y: i32,
+) -> f32 {
+    let left = rect.loc.x as f32;
+    let top = rect.loc.y as f32;
+    let right = (rect.loc.x + rect.size.w) as f32;
+    let bottom = (rect.loc.y + rect.size.h) as f32;
+    let px = x as f32 + 0.5;
+    let py = y as f32 + 0.5;
+
+    let in_left = px < left + radius;
+    let in_right = px > right - radius;
+    let in_top = py < top + radius;
+    let in_bottom = py > bottom - radius;
+
+    let centre = match (in_left, in_right, in_top, in_bottom) {
+        (true, _, true, _) if corners.top_left => Some((left + radius, top + radius)),
+        (_, true, true, _) if corners.top_right => Some((right - radius, top + radius)),
+        (true, _, _, true) if corners.bottom_left => Some((left + radius, bottom - radius)),
+        (_, true, _, true) if corners.bottom_right => Some((right - radius, bottom - radius)),
+        _ => None,
+    };
+
+    match centre {
+        None => 1.0,
+        Some((cx, cy)) => {
+            let dx = px - cx;
+            let dy = py - cy;
+            let distance = (dx * dx + dy * dy).sqrt();
+            (radius - distance + 0.5).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Twice the signed area of the triangle `(a, b, c)`; positive for one
+/// winding order and negative for the other.
+fn edge(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+/// Perpendicular distance from `p` to the line through `a` and `b`, positive
+/// on the side `sign` selects.
+fn signed_distance(p: (f32, f32), a: (f32, f32), b: (f32, f32), sign: f32) -> f32 {
+    let length = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+    if length < f32::EPSILON {
+        return f32::NEG_INFINITY;
+    }
+    edge(a, b, p) * sign / length
+}
+
+/// Distance from a point to a line segment.
+fn distance_to_segment(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let length_squared = dx * dx + dy * dy;
+    if length_squared <= f32::EPSILON {
+        return ((px - x0).powi(2) + (py - y0).powi(2)).sqrt();
+    }
+    let t = (((px - x0) * dx + (py - y0) * dy) / length_squared).clamp(0.0, 1.0);
+    let nearest_x = x0 + t * dx;
+    let nearest_y = y0 + t * dy;
+    ((px - nearest_x).powi(2) + (py - nearest_y).powi(2)).sqrt()
+}
+
+/// Write a painted buffer out as a PPM, for looking at with your own eyes.
+///
+/// Tests assert on pixels, which catches regressions but does not tell anyone
+/// whether the result looks *right*. Setting `BITUI_REFERENCE_IMAGES=<dir>`
+/// while running the tests drops the painted surfaces there as images, so the
+/// design can be reviewed without driving the whole compositor.
+#[cfg(test)]
+pub fn dump_reference_image(name: &str, data: &[u8], width: i32, height: i32) {
+    let Ok(dir) = std::env::var("BITUI_REFERENCE_IMAGES") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+
+    // Composited over a mid grey, so anything transparent reads as such.
+    let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
+    for pixel in data.as_chunks::<4>().0 {
+        let (b, g, r, a) = (pixel[0], pixel[1], pixel[2], pixel[3]);
+        // The buffer is premultiplied, so the source adds straight on.
+        let over = |channel: u8| (channel as u32 + 0x50 * (255 - a as u32) / 255).min(255) as u8;
+        out.extend_from_slice(&[over(r), over(g), over(b)]);
+    }
+    let _ = std::fs::write(dir.join(format!("{name}.ppm")), out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn buffer(w: i32, h: i32) -> Vec<u8> {
+        vec![0u8; w as usize * h as usize * BYTES_PER_PIXEL]
+    }
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+        Rectangle::new(Point::from((x, y)), Size::from((w, h)))
+    }
+
+    #[test]
+    fn a_canvas_refuses_a_buffer_that_is_too_small() {
+        let mut data = buffer(4, 4);
+        assert!(Canvas::new(&mut data, 4, 4).is_some());
+        assert!(Canvas::new(&mut data, 5, 5).is_none());
+        assert!(Canvas::new(&mut data, 0, 4).is_none());
+        assert!(Canvas::new(&mut data, -1, 4).is_none());
+    }
+
+    #[test]
+    fn an_opaque_fill_is_stored_premultiplied_in_bgra_order() {
+        // The format trap: Argb8888 is little-endian, so the bytes are
+        // B, G, R, A — and the colour channels are premultiplied.
+        let mut data = buffer(1, 1);
+        let mut canvas = Canvas::new(&mut data, 1, 1).unwrap();
+        canvas.blend(0, 0, Rgba::new(1.0, 0.0, 0.0, 1.0));
+        assert_eq!(data[0], 0, "blue");
+        assert_eq!(data[1], 0, "green");
+        assert_eq!(data[2], 255, "red");
+        assert_eq!(data[3], 255, "alpha");
+    }
+
+    #[test]
+    fn a_half_transparent_white_is_premultiplied() {
+        let mut data = buffer(1, 1);
+        let mut canvas = Canvas::new(&mut data, 1, 1).unwrap();
+        canvas.blend(0, 0, Rgba::new(1.0, 1.0, 1.0, 0.5));
+        for (channel, value) in data[..3].iter().enumerate() {
+            assert!(
+                (*value as i32 - 128).abs() <= 1,
+                "channel {channel} is {value} and should be about 128"
+            );
+        }
+        assert!((data[3] as i32 - 128).abs() <= 1);
+    }
+
+    #[test]
+    fn a_pixel_round_trips_through_straight_alpha() {
+        let mut data = buffer(1, 1);
+        let mut canvas = Canvas::new(&mut data, 1, 1).unwrap();
+        canvas.blend(0, 0, Rgba::new(0.2, 0.4, 0.6, 0.8));
+        let read = canvas.pixel(0, 0).unwrap();
+        for (got, want) in [(read.r, 0.2), (read.g, 0.4), (read.b, 0.6), (read.a, 0.8)] {
+            assert!((got - want).abs() < 0.02, "{got} should be about {want}");
+        }
+    }
+
+    #[test]
+    fn blending_opaque_over_opaque_replaces_it() {
+        let mut data = buffer(1, 1);
+        let mut canvas = Canvas::new(&mut data, 1, 1).unwrap();
+        canvas.blend(0, 0, Rgba::new(1.0, 0.0, 0.0, 1.0));
+        canvas.blend(0, 0, Rgba::new(0.0, 0.0, 1.0, 1.0));
+        let read = canvas.pixel(0, 0).unwrap();
+        assert!(read.b > 0.99 && read.r < 0.01);
+    }
+
+    #[test]
+    fn clear_makes_every_pixel_transparent() {
+        let mut data = buffer(3, 3);
+        let mut canvas = Canvas::new(&mut data, 3, 3).unwrap();
+        canvas.fill_rect(rect(0, 0, 3, 3), Rgba::grey(1.0));
+        canvas.clear();
+        assert!(data.iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn drawing_outside_the_canvas_is_dropped_rather_than_wrapping() {
+        // Without clipping, a negative x would wrap onto the previous row and
+        // paint a stripe down the other side of the titlebar.
+        let mut data = buffer(4, 4);
+        let mut canvas = Canvas::new(&mut data, 4, 4).unwrap();
+        canvas.blend(-1, 2, Rgba::grey(1.0));
+        canvas.blend(4, 2, Rgba::grey(1.0));
+        canvas.blend(2, -1, Rgba::grey(1.0));
+        canvas.blend(2, 4, Rgba::grey(1.0));
+        assert!(data.iter().all(|byte| *byte == 0), "something was painted");
+    }
+
+    #[test]
+    fn a_rect_is_clipped_to_the_canvas() {
+        let mut data = buffer(4, 4);
+        let mut canvas = Canvas::new(&mut data, 4, 4).unwrap();
+        canvas.fill_rect(rect(-2, -2, 8, 8), Rgba::grey(1.0));
+        for y in 0..4 {
+            for x in 0..4 {
+                assert_eq!(canvas.pixel(x, y).unwrap().a, 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_gradient_runs_from_the_top_colour_to_the_bottom_one() {
+        let mut data = buffer(1, 16);
+        let mut canvas = Canvas::new(&mut data, 1, 16).unwrap();
+        canvas.rounded_rect_gradient(
+            rect(0, 0, 1, 16),
+            0,
+            Corners::ALL,
+            Rgba::grey(1.0),
+            Rgba::grey(0.0),
+        );
+        let top = canvas.pixel(0, 0).unwrap();
+        let bottom = canvas.pixel(0, 15).unwrap();
+        let middle = canvas.pixel(0, 8).unwrap();
+        assert!(top.r > 0.99, "top is {}", top.r);
+        assert!(bottom.r < 0.01, "bottom is {}", bottom.r);
+        assert!(
+            middle.r > 0.3 && middle.r < 0.7,
+            "the middle should be halfway, not {}",
+            middle.r
+        );
+    }
+
+    #[test]
+    fn a_circle_fills_its_centre_and_leaves_the_corners_alone() {
+        let mut data = buffer(20, 20);
+        let mut canvas = Canvas::new(&mut data, 20, 20).unwrap();
+        canvas.fill_circle(10.0, 10.0, 8.0, Rgba::grey(1.0));
+        assert_eq!(canvas.pixel(10, 10).unwrap().a, 1.0, "centre");
+        assert_eq!(canvas.pixel(0, 0).unwrap().a, 0.0, "corner");
+        assert_eq!(canvas.pixel(19, 19).unwrap().a, 0.0, "corner");
+    }
+
+    #[test]
+    fn a_circles_edge_is_antialiased_rather_than_stepped() {
+        let mut data = buffer(20, 20);
+        let mut canvas = Canvas::new(&mut data, 20, 20).unwrap();
+        canvas.fill_circle(10.0, 10.0, 6.0, Rgba::grey(1.0));
+        // A hard-edged circle has only fully covered and empty pixels. An
+        // antialiased one has a band of partial coverage all the way round it,
+        // so count the partial pixels over the whole disc rather than along
+        // one row, where the arc can happen to pass near a pixel centre.
+        let partial = (0..20)
+            .flat_map(|y| (0..20).map(move |x| (x, y)))
+            .filter(|(x, y)| {
+                let a = canvas.pixel(*x, *y).unwrap().a;
+                a > 0.05 && a < 0.95
+            })
+            .count();
+        assert!(partial >= 8, "only {partial} partially covered pixels");
+    }
+
+    #[test]
+    fn rounding_only_the_top_corners_leaves_the_bottom_ones_square() {
+        let mut data = buffer(20, 20);
+        let mut canvas = Canvas::new(&mut data, 20, 20).unwrap();
+        canvas.rounded_rect_gradient(
+            rect(0, 0, 20, 20),
+            6,
+            Corners {
+                bottom_left: false,
+                bottom_right: false,
+                ..Corners::ALL
+            },
+            Rgba::grey(1.0),
+            Rgba::grey(1.0),
+        );
+        assert!(canvas.pixel(0, 0).unwrap().a < 0.5, "top-left should be cut");
+        assert!(canvas.pixel(19, 0).unwrap().a < 0.5, "top-right should be cut");
+        assert_eq!(canvas.pixel(0, 19).unwrap().a, 1.0, "bottom-left is square");
+        assert_eq!(canvas.pixel(19, 19).unwrap().a, 1.0, "bottom-right is square");
+    }
+
+    #[test]
+    fn a_radius_larger_than_the_rectangle_does_not_invert_it() {
+        let mut data = buffer(8, 8);
+        let mut canvas = Canvas::new(&mut data, 8, 8).unwrap();
+        canvas.rounded_rect_gradient(
+            rect(0, 0, 8, 8),
+            1000,
+            Corners::ALL,
+            Rgba::grey(1.0),
+            Rgba::grey(1.0),
+        );
+        assert_eq!(canvas.pixel(4, 4).unwrap().a, 1.0, "the middle must still fill");
+    }
+
+    #[test]
+    fn a_flat_circle_is_one_colour_throughout() {
+        // The modern controls are matte, not glossy: the middle and the
+        // near-edge of a control must be the same colour.
+        let mut data = buffer(20, 20);
+        let mut canvas = Canvas::new(&mut data, 20, 20).unwrap();
+        canvas.fill_circle(10.0, 10.0, 7.0, Rgba::new(0.9, 0.3, 0.3, 1.0));
+        let centre = canvas.pixel(10, 10).unwrap();
+        let near_top = canvas.pixel(10, 5).unwrap();
+        let near_bottom = canvas.pixel(10, 15).unwrap();
+        assert_eq!(centre, near_top);
+        assert_eq!(centre, near_bottom);
+    }
+
+    #[test]
+    fn a_triangle_covers_its_inside_and_not_its_outside() {
+        let mut data = buffer(20, 20);
+        let mut canvas = Canvas::new(&mut data, 20, 20).unwrap();
+        canvas.fill_triangle((2.0, 2.0), (18.0, 2.0), (2.0, 18.0), Rgba::grey(1.0));
+        assert!(canvas.pixel(4, 4).unwrap().a > 0.9, "inside the triangle");
+        assert_eq!(canvas.pixel(17, 17).unwrap().a, 0.0, "past the hypotenuse");
+        assert_eq!(canvas.pixel(0, 0).unwrap().a, 0.0, "outside altogether");
+    }
+
+    #[test]
+    fn a_triangle_is_drawn_whichever_way_round_its_points_are_given() {
+        let mut clockwise = buffer(20, 20);
+        {
+            let mut canvas = Canvas::new(&mut clockwise, 20, 20).unwrap();
+            canvas.fill_triangle((2.0, 2.0), (18.0, 2.0), (2.0, 18.0), Rgba::grey(1.0));
+        }
+        let mut anticlockwise = buffer(20, 20);
+        {
+            let mut canvas = Canvas::new(&mut anticlockwise, 20, 20).unwrap();
+            canvas.fill_triangle((2.0, 18.0), (18.0, 2.0), (2.0, 2.0), Rgba::grey(1.0));
+        }
+        assert_eq!(clockwise, anticlockwise);
+    }
+
+    #[test]
+    fn a_degenerate_triangle_draws_nothing_rather_than_dividing_by_zero() {
+        let mut data = buffer(10, 10);
+        let mut canvas = Canvas::new(&mut data, 10, 10).unwrap();
+        canvas.fill_triangle((1.0, 1.0), (5.0, 1.0), (9.0, 1.0), Rgba::grey(1.0));
+        assert!(data.iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn a_stroked_rounded_rectangle_is_hollow_and_follows_its_corners() {
+        let mut data = buffer(30, 30);
+        let mut canvas = Canvas::new(&mut data, 30, 30).unwrap();
+        canvas.rounded_rect_stroke(rect(0, 0, 30, 30), 8, Corners::ALL, 1.0, Rgba::grey(1.0));
+        assert_eq!(canvas.pixel(15, 15).unwrap().a, 0.0, "the middle must be empty");
+        assert!(canvas.pixel(15, 0).unwrap().a > 0.5, "the top edge should be drawn");
+        assert!(canvas.pixel(0, 15).unwrap().a > 0.5, "the left edge should be drawn");
+        assert!(
+            canvas.pixel(0, 0).unwrap().a < 0.5,
+            "the corner should be cut away by the radius"
+        );
+    }
+
+    #[test]
+    fn a_stroked_circle_is_hollow() {
+        let mut data = buffer(20, 20);
+        let mut canvas = Canvas::new(&mut data, 20, 20).unwrap();
+        canvas.stroke_circle(10.0, 10.0, 8.0, 2.0, Rgba::grey(1.0));
+        assert_eq!(canvas.pixel(10, 10).unwrap().a, 0.0, "centre must stay empty");
+        assert!(canvas.pixel(10, 3).unwrap().a > 0.5, "the rim should be painted");
+    }
+
+    #[test]
+    fn a_line_is_painted_along_its_length_and_not_beyond_its_ends() {
+        let mut data = buffer(20, 20);
+        let mut canvas = Canvas::new(&mut data, 20, 20).unwrap();
+        canvas.stroke_line(5.0, 10.0, 15.0, 10.0, 2.0, Rgba::grey(1.0));
+        assert!(canvas.pixel(10, 10).unwrap().a > 0.9, "middle of the line");
+        assert_eq!(canvas.pixel(1, 10).unwrap().a, 0.0, "well before the start");
+        assert_eq!(canvas.pixel(19, 10).unwrap().a, 0.0, "well after the end");
+    }
+
+    #[test]
+    fn a_mask_is_blended_in_the_colour_given() {
+        let mut data = buffer(4, 4);
+        let mut canvas = Canvas::new(&mut data, 4, 4).unwrap();
+        let mask = [0u8, 255, 255, 0];
+        canvas.blend_mask(1, 1, &mask, 2, 2, Rgba::new(1.0, 0.0, 0.0, 1.0));
+        assert_eq!(canvas.pixel(1, 1).unwrap().a, 0.0);
+        assert_eq!(canvas.pixel(2, 1).unwrap().a, 1.0);
+        assert!(canvas.pixel(2, 1).unwrap().r > 0.99);
+        assert_eq!(canvas.pixel(1, 2).unwrap().a, 1.0);
+        assert_eq!(canvas.pixel(2, 2).unwrap().a, 0.0);
+    }
+
+    #[test]
+    fn a_mask_is_clipped_at_the_canvas_edge() {
+        let mut data = buffer(2, 2);
+        let mut canvas = Canvas::new(&mut data, 2, 2).unwrap();
+        let mask = [255u8; 16];
+        canvas.blend_mask(1, 1, &mask, 4, 4, Rgba::grey(1.0));
+        assert_eq!(canvas.pixel(1, 1).unwrap().a, 1.0);
+        assert_eq!(canvas.pixel(0, 0).unwrap().a, 0.0);
+    }
+
+    #[test]
+    fn lighten_and_darken_move_towards_white_and_black_and_keep_alpha() {
+        let base = Rgba::new(0.5, 0.5, 0.5, 0.75);
+        let lighter = base.lighten(0.5);
+        let darker = base.darken(0.5);
+        assert!(lighter.r > base.r && darker.r < base.r);
+        assert_eq!(lighter.a, 0.75);
+        assert_eq!(darker.a, 0.75);
+        assert_eq!(base.lighten(1.0).r, 1.0);
+        assert_eq!(base.darken(1.0).r, 0.0);
+    }
+}

@@ -4,6 +4,7 @@ use smithay::desktop::{
     find_popup_root_surface, PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy,
     Window,
 };
+use smithay::output::Output;
 use smithay::input::pointer::Focus;
 use smithay::input::Seat;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::{
@@ -294,6 +295,23 @@ impl BitUiState {
     /// Zoom deliberately respects exclusive layer-shell zones, so a zoomed
     /// window sits below the global menu bar rather than under it. Fullscreen
     /// is the one that covers everything.
+    ///
+    /// Resize and move an already-zoomed window to fit the current work area.
+    ///
+    /// Every path that zooms a window goes through here, so there is one
+    /// answer to "how big is a zoomed window": the work area minus the
+    /// titlebar BitUI draws above it. Getting that wrong in only one of the
+    /// callers is how a zoomed window ends up with its own titlebar hidden
+    /// behind the menu bar.
+    pub fn fit_zoomed_window(&mut self, output: &Output, window: &Window) {
+        let zone = self.client_zone(output, window);
+        if let Some(toplevel) = window.toplevel() {
+            toplevel.with_pending_state(|state| state.size = Some(zone.size));
+            toplevel.send_pending_configure();
+        }
+        self.space.map_element(window.clone(), zone.loc, false);
+    }
+
     pub fn zoom_window(&mut self, window: &Window, zoomed: bool) {
         let Some(toplevel) = window.toplevel().cloned() else {
             return;
@@ -303,7 +321,6 @@ impl BitUiState {
         };
 
         if zoomed {
-            let zone = self.window_zone(&output);
             let current = self
                 .space
                 .element_location(window)
@@ -312,10 +329,8 @@ impl BitUiState {
 
             toplevel.with_pending_state(|state| {
                 state.states.set(ToplevelState::Maximized);
-                state.size = Some(zone.size);
             });
-            toplevel.send_pending_configure();
-            self.space.map_element(window.clone(), zone.loc, true);
+            self.fit_zoomed_window(&output, window);
         } else {
             let restore = window_data(window).borrow_mut().pre_zoom_geometry.take();
             toplevel.with_pending_state(|state| {
@@ -380,7 +395,10 @@ impl BitUiState {
         let location = location.unwrap_or_else(|| {
             self.active_output()
                 .map(|output| {
-                    placement::centre(self.window_zone(&output), window.geometry().size)
+                    placement::centre(
+                        self.client_zone(&output, window),
+                        window.geometry().size,
+                    )
                 })
                 .unwrap_or_default()
         });
@@ -433,10 +451,15 @@ pub fn handle_commit(state: &mut BitUiState, surface: &WlSurface) {
     let already_placed = window_data(&window).borrow().placed;
     tracing::trace!(already_placed, geometry = ?window.geometry(), "xdg commit");
 
+    // The decoration mode has settled by now, so the window either has a
+    // BitUI titlebar from here on or draws its own frame. Placement needs to
+    // know which, because a decorated window needs room above it.
+    state.sync_controls(&window);
+
     if !already_placed && window.geometry().size.w > 0 {
         window_data(&window).borrow_mut().placed = true;
         if let Some(output) = state.active_output() {
-            let zone = state.window_zone(&output);
+            let zone = state.client_zone(&output, &window);
             let index = state.placement_counter;
             state.placement_counter = state.placement_counter.wrapping_add(1);
             let location =
@@ -450,5 +473,15 @@ pub fn handle_commit(state: &mut BitUiState, surface: &WlSurface) {
     } else if already_placed {
         // Title and app-id usually arrive after the first map.
         state.refresh_toplevel_identity(&window);
+    }
+
+    // A window that has moved — or that just gained a titlebar — may now have
+    // its frame off the top of the work area. Pull it back rather than leave
+    // a window that cannot be dragged.
+    if let Some(location) = state.space.element_location(&window) {
+        let clamped = state.clamp_window_location(&window, location);
+        if clamped != location {
+            state.space.map_element(window.clone(), clamped, false);
+        }
     }
 }

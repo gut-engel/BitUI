@@ -15,13 +15,13 @@
 //! ```
 //!
 //! Modes:
-//! * `globals`  — list every global, then report which protocols BitUI's own
-//!                shell will need
+//! * `globals` — list every global, then report which protocols BitUI's own
+//!   shell will need
 //! * `toplevel` — map an `xdg_toplevel`, draw into it, report configures
-//! * `layer`    — map a layer surface with an anchor and an exclusive zone,
-//!                which is how the menu bar and Dock are built
+//! * `layer` — map a layer surface with an anchor and an exclusive zone, which
+//!   is how the menu bar and Dock are built
 //! * `toplevels` — enumerate the compositor's window list over
-//!                `ext-foreign-toplevel-list-v1`, as the Dock will
+//!   `ext-foreign-toplevel-list-v1`, as the Dock will
 //!
 //! Exit status is 0 only if the mode's expectations were met, so it works as a
 //! test as well as a tool.
@@ -294,8 +294,8 @@ impl Probe {
         };
 
         // Opaque mid-grey, so it is obvious on screen.
-        for pixel in canvas.chunks_exact_mut(4) {
-            pixel.copy_from_slice(&[0x60, 0x60, 0x60, 0xFF]);
+        for pixel in canvas.as_chunks_mut::<4>().0 {
+            *pixel = [0x60, 0x60, 0x60, 0xFF];
         }
 
         let surface: &wl_surface::WlSurface = if let Some(layer) = &self.layer {

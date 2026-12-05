@@ -1,0 +1,128 @@
+//! Building the list of things to draw, in order.
+//!
+//! BitUI cannot use Smithay's `desktop::space::render_output` helper, because
+//! that renders a `Space` and nothing else, and BitUI has two kinds of surface
+//! the `Space` does not know about: the server-side titlebar on every window,
+//! and the force-kill confirmation dialog.
+//!
+//! The ordering matters more than it might appear. A titlebar must be drawn
+//! *with* its own window — above the windows below it and below the windows
+//! above it — so the naive approach of drawing every titlebar on top, or every
+//! titlebar underneath, is visibly wrong the moment two windows overlap. So the
+//! element list is assembled window by window, from the front backwards, which
+//! is the order Smithay's damage tracker expects.
+
+use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
+use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
+use smithay::backend::renderer::element::AsRenderElements;
+use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::desktop::layer_map_for_output;
+use smithay::output::Output;
+use smithay::utils::Scale;
+use smithay::wayland::shell::wlr_layer::Layer;
+
+use crate::state::{window_data, BitUiState};
+
+smithay::backend::renderer::element::render_elements! {
+    /// Everything BitUI draws: client surfaces, and the surfaces the
+    /// compositor paints itself.
+    pub BitUiRenderElement<=GlesRenderer>;
+    /// A client's surface, or one of its subsurfaces or popups.
+    Surface=WaylandSurfaceRenderElement<GlesRenderer>,
+    /// A titlebar or the force-kill dialog: painted on the CPU, uploaded once.
+    Painted=MemoryRenderBufferRenderElement<GlesRenderer>,
+}
+
+/// Everything to draw on `output`, front to back.
+///
+/// Call [`BitUiState::refresh_titlebars`] and
+/// [`BitUiState::refresh_confirmation`] first: this function only reads the
+/// painted buffers, so that a frame where nothing changed does no work beyond
+/// collecting elements.
+pub fn output_elements(
+    state: &BitUiState,
+    renderer: &mut GlesRenderer,
+    output: &Output,
+) -> Vec<BitUiRenderElement> {
+    let scale = output.current_scale().fractional_scale();
+    let Some(output_geometry) = state.space.output_geometry(output) else {
+        return Vec::new();
+    };
+    let mut elements: Vec<BitUiRenderElement> = Vec::new();
+
+    // 1. The confirmation dialog, above everything. It is modal, and it is the
+    //    compositor's own: no client may cover it or imitate it.
+    if let Some(dialog) = state.confirm.as_ref() {
+        if let Some(element) = dialog
+            .surface
+            .element(renderer, dialog.rect.loc.to_f64().to_physical(scale))
+        {
+            elements.push(BitUiRenderElement::Painted(element));
+        }
+    }
+
+    let layers = layer_map_for_output(output);
+    let layer_elements = |renderer: &mut GlesRenderer, which: &[Layer]| {
+        let mut collected: Vec<BitUiRenderElement> = Vec::new();
+        for layer in which.iter().flat_map(|l| layers.layers_on(*l)).rev() {
+            let Some(geometry) = layers.layer_geometry(layer) else {
+                continue;
+            };
+            let location = (geometry.loc + output_geometry.loc)
+                .to_physical_precise_round(scale);
+            collected.extend(
+                AsRenderElements::<GlesRenderer>::render_elements::<BitUiRenderElement>(
+                    layer,
+                    renderer,
+                    location,
+                    Scale::from(scale),
+                    1.0,
+                ),
+            );
+        }
+        collected
+    };
+
+    // 2. The top and overlay layers: the global menu bar and the search
+    //    overlay live here, above every window.
+    elements.extend(layer_elements(renderer, &[Layer::Overlay, Layer::Top]));
+
+    // 3. Windows, front to back. The controls go in *front* of their own
+    //    window — BitUI reserves no space for them, so they are composited
+    //    over the application's own top-left corner — and so are pushed
+    //    before it: earlier in this list is nearer the viewer.
+    for window in state.space.elements().rev() {
+        let Some(location) = state.space.element_location(window) else {
+            continue;
+        };
+
+        if let Some(rect) = state.controls_rect(window) {
+            let data = window_data(window);
+            let data = data.borrow();
+            if let Some(controls) = data.controls.as_ref() {
+                if let Some(element) = controls
+                    .surface
+                    .element(renderer, rect.loc.to_f64().to_physical(scale))
+                {
+                    elements.push(BitUiRenderElement::Painted(element));
+                }
+            }
+        }
+
+        let render_location = location - window.geometry().loc;
+        elements.extend(
+            AsRenderElements::<GlesRenderer>::render_elements::<BitUiRenderElement>(
+                window,
+                renderer,
+                render_location.to_physical_precise_round(scale),
+                Scale::from(scale),
+                1.0,
+            ),
+        );
+    }
+
+    // 4. The bottom and background layers: the Dock and the wallpaper.
+    elements.extend(layer_elements(renderer, &[Layer::Bottom, Layer::Background]));
+
+    elements
+}

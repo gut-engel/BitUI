@@ -12,7 +12,7 @@ use smithay::backend::renderer::utils::on_commit_buffer_handler;
 use smithay::desktop::{PopupManager, Space, Window, WindowSurfaceType};
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::output::Output;
-use smithay::reexports::calloop::LoopSignal;
+use smithay::reexports::calloop::{LoopHandle, LoopSignal};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle};
 use smithay::utils::{Logical, Point, Rectangle, Serial, Size};
@@ -42,6 +42,11 @@ use smithay::{
 use crate::config::Config;
 use crate::focus::FocusTarget;
 use crate::input::bindings::Keymap;
+use crate::shell::confirm::ConfirmDialog;
+use crate::shell::painted::Painted;
+use crate::shell::controls::geometry::{Control, Metrics};
+use crate::shell::controls::paint::{ControlsState, Palette};
+use crate::shell::draw::text::Font;
 
 /// Per-client state. Smithay stores this against the `wl_client`, so it is
 /// cleaned up when the client disconnects and we never accumulate state for
@@ -78,6 +83,28 @@ pub struct WindowData {
     /// waits for the first committed buffer, because only then is the
     /// window's real size known.
     pub placed: bool,
+    /// The window's four controls: their painted pixels and the interaction
+    /// state those depend on. `None` for a window BitUI does not decorate
+    /// (one that insisted on drawing its own frame, or a fullscreen one), so
+    /// an undecorated window costs nothing.
+    pub controls: Option<Controls>,
+}
+
+/// A window's four controls, as the compositor holds them.
+#[derive(Debug, Default)]
+pub struct Controls {
+    /// The control the pointer is over, if any.
+    pub hovered: Option<Control>,
+    /// The control the pointer went down on, and so the one that will be
+    /// activated if the pointer comes back up on it. Press-and-release on the
+    /// same control is what every other desktop does, and what lets a user
+    /// change their mind about RED by sliding off it before letting go.
+    pub pressed: Option<Control>,
+    /// Whether the pointer is near this window's controls, which is what
+    /// makes the four glyphs appear as a group.
+    pub pointer_over: bool,
+    /// The painted overlay, repainted only when the appearance changes.
+    pub surface: Painted<ControlsState>,
 }
 
 /// Fetch (creating on first use) BitUI's data for a window.
@@ -90,6 +117,9 @@ pub fn window_data(window: &Window) -> &RefCell<WindowData> {
 pub struct BitUiState {
     pub display_handle: DisplayHandle,
     pub loop_signal: LoopSignal,
+    /// For scheduling work, such as the delay between a force-kill's SIGTERM
+    /// and its SIGKILL.
+    pub loop_handle: LoopHandle<'static, Self>,
     pub start_time: Instant,
     pub config: Config,
     pub keymap: Keymap,
@@ -116,11 +146,28 @@ pub struct BitUiState {
     pub foreign_toplevel_list_state: ForeignToplevelListState,
 
     pub seat: Seat<Self>,
-    pub seat_name: String,
     pub pointer_location: Point<f64, Logical>,
 
     /// How many windows have been placed, to step the cascade.
     pub placement_counter: usize,
+    /// Counter for unique systemd scope names.
+    pub launch_counter: u64,
+
+    /// Control proportions, derived once from the configured band height.
+    pub controls_metrics: Metrics,
+    /// Control and dialog colours.
+    pub palette: Palette,
+    /// The font the compositor draws body text with.
+    /// `None` when no font could be found, in which case BitUI draws its
+    /// frames without text rather than refusing to start.
+    pub font: Option<Font>,
+    /// A heavier face, for dialog headings. Falls back to the regular face
+    /// when the system has only one weight installed.
+    pub font_strong: Option<Font>,
+    /// The open force-kill confirmation dialog, if any. At most one: it is
+    /// modal, because agreeing to destroy work should not be something that
+    /// happens in a stack.
+    pub confirm: Option<ConfirmDialog>,
 
     /// The Wayland socket BitUI listens on, e.g. `wayland-2`.
     ///
@@ -138,6 +185,7 @@ impl BitUiState {
     pub fn new(
         dh: &DisplayHandle,
         loop_signal: LoopSignal,
+        loop_handle: LoopHandle<'static, Self>,
         socket_name: String,
         config: Config,
     ) -> Self {
@@ -154,8 +202,10 @@ impl BitUiState {
         let foreign_toplevel_list_state = ForeignToplevelListState::new::<Self>(&dh);
         let mut seat_state = SeatState::new();
 
-        let seat_name = "bitui-seat0".to_owned();
-        let mut seat = seat_state.new_wl_seat(&dh, seat_name.clone());
+        // One seat for now. Multi-seat is not a BitUI goal: a desktop that
+        // supports two people at one machine costs complexity everywhere and
+        // is used by almost nobody.
+        let mut seat = seat_state.new_wl_seat(&dh, "bitui-seat0");
 
         let xkb_config = smithay::input::keyboard::XkbConfig {
             layout: &config.input.keyboard_layout,
@@ -182,10 +232,30 @@ impl BitUiState {
         seat.add_pointer();
 
         let keymap = Keymap::from_config(&config.keybindings);
+        let controls_metrics = Metrics::new(config.appearance.controls_height);
+
+        let palette = Palette::for_theme(config.appearance.theme);
+
+        let font = Font::discover(config.appearance.font.as_deref());
+        match &font {
+            Some(font) => tracing::info!(path = ?font.path(), "ui font"),
+            None => tracing::warn!(
+                "no usable font found, so the force-kill dialog will be drawn \
+                 without text. Set appearance.font in compositor.toml to a \
+                 font file."
+            ),
+        }
+        let font_strong = font
+            .as_ref()
+            .and_then(|_| Font::discover_strong(config.appearance.font_strong.as_deref()));
+        if let Some(strong) = &font_strong {
+            tracing::debug!(path = ?strong.path(), "ui font, heavier weight");
+        }
 
         Self {
             display_handle: dh,
             loop_signal,
+            loop_handle,
             start_time: Instant::now(),
             config,
             keymap,
@@ -202,9 +272,14 @@ impl BitUiState {
             primary_selection_state,
             foreign_toplevel_list_state,
             seat,
-            seat_name,
             pointer_location: (0.0, 0.0).into(),
             placement_counter: 0,
+            launch_counter: 0,
+            controls_metrics,
+            palette,
+            font,
+            font_strong,
+            confirm: None,
             socket_name,
             output_manager_state,
         }

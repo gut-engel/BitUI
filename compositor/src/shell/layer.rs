@@ -97,8 +97,8 @@ impl BitUiState {
         }
 
         // A zoomed window was sized to the previous zone, so resize it to the
-        // new one. Floating windows keep their geometry.
-        let zone = self.window_zone(output);
+        // new one. Floating windows keep their geometry, but they may now be
+        // sitting under a panel that just appeared, so they get clamped back.
         let zoomed: Vec<_> = self
             .space
             .elements()
@@ -107,11 +107,23 @@ impl BitUiState {
             .collect();
 
         for window in zoomed {
-            if let Some(toplevel) = window.toplevel() {
-                toplevel.with_pending_state(|state| state.size = Some(zone.size));
-                toplevel.send_pending_configure();
+            self.fit_zoomed_window(output, &window);
+        }
+
+        let floating: Vec<_> = self
+            .space
+            .elements()
+            .filter(|w| !self.is_zoomed(w))
+            .cloned()
+            .collect();
+
+        for window in floating {
+            if let Some(location) = self.space.element_location(&window) {
+                let clamped = self.clamp_window_location(&window, location);
+                if clamped != location {
+                    self.space.map_element(window, clamped, false);
+                }
             }
-            self.space.map_element(window, zone.loc, false);
         }
     }
 

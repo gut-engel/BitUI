@@ -1,17 +1,21 @@
 # BitUI — Architecture
 
 BitUI is an independent, open-source Linux desktop environment. It recreates the
-desktop experience, interaction patterns and visual design philosophy of classic
-Aqua-era desktops, as an original implementation, on Wayland.
+desktop experience, interaction patterns and visual design philosophy of modern
+macOS — the Sonoma and Sequoia generation — as an original implementation, on
+Wayland.
 
 It is a desktop environment: a compositor, a shell, and a set of system
 applications. It is not a theme, a skin, or a collection of extensions for
 someone else's desktop.
 
 **Non-goals:** BitUI uses no Apple source code, proprietary assets, artwork,
-fonts or trademarks. All icons, wallpapers and branding are original. "Aqua-inspired"
-describes a visual philosophy — glossy depth, pinstripes, soft shadows, restraint —
-reimplemented from scratch.
+fonts or trademarks. All icons, wallpapers and branding are original. The visual
+philosophy — flat matte surfaces, near-white chrome with hairline separations,
+generous corner radii, a single accent colour, restraint, and motion that is
+quick and spring-damped — is reimplemented from scratch. It is the *modern*
+language, not the glossy, pinstriped one of twenty years ago: no gloss, no
+spheres, no bevels, no pinstripes.
 
 ---
 
@@ -70,6 +74,10 @@ Every box is a separate process. The shell crashing must not take down the
 compositor, and vice versa the shell must be restartable without ending the
 session.
 
+The **login screen is the same two boxes**, started in greeter mode before any
+user session exists, and themed from the same configuration — not a separate
+application. §8 has the detail.
+
 ---
 
 ## 2. Technology choices, and why
@@ -77,7 +85,7 @@ session.
 | Layer | Choice | Rationale |
 |---|---|---|
 | Compositor | **Rust + Smithay 0.7** | Memory safety in the one process whose crash ends the session. Smithay is a library, not a framework, so we own the window-management policy — which is the whole point of BitUI. |
-| Shell UI | **Qt 6.12 / QML** | GPU-accelerated scene graph, declarative animation (needed for Dock magnification and Aqua motion), mature Wayland client support, `QtWaylandClient` gives us layer-shell access. |
+| Shell UI | **Qt 6.12 / QML** | GPU-accelerated scene graph, declarative animation (needed for Dock magnification and spring motion), mature Wayland client support, `QtWaylandClient` gives us layer-shell access. |
 | IPC | **D-Bus** | Already the Linux standard. Session bus for shell↔compositor↔apps. |
 | Global menu transport | **`com.canonical.AppMenu.Registrar` + `com.canonical.dbusmenu`** | *Existing* infrastructure, already supported by Qt, GTK (via exporter) and Electron. Reinventing it would mean no application ever supports BitUI's menu bar. |
 | Window list | **`ext-foreign-toplevel-list-v1`** + BitUI D-Bus for actions | The standardised list protocol, so third-party tools can enumerate BitUI's windows. It is read-only by design, so activate/close/minimize travel over BitUI's own D-Bus instead. See below. |
@@ -205,9 +213,36 @@ This is what "prevents the application from continuing to run in the
 background" means concretely: the cgroup is emptied, so helper processes,
 renderers and daemons spawned by the app go with it.
 
-Decorations are drawn by the compositor (`xdg-decoration-v1`, server-side
-preferred). Clients that refuse server-side decorations keep their own, and the
-compositor does not double-decorate them.
+### There is no titlebar
+
+The controls are drawn by the compositor (`xdg-decoration-v1`, server-side
+preferred), but they are **not** drawn on a titlebar, because BitUI has no
+titlebar. No strip is reserved above a window: the application's own surface
+runs to the top edge of the window, and the four controls are composited onto
+its top-left corner. There is no face, no border, no hairline separator and no
+window title — nothing that would read as a seam between BitUI's chrome and
+the application's.
+
+What follows from that, all of it deliberate:
+
+* **The window title has no home in the window.** It belongs in the global
+  menu bar, beside the focused application's menus (§3).
+* **There is no strip to drag.** Windows are moved with `Super`+drag and
+  resized with `Super`+right-drag, alongside an invisible resize halo at the
+  window's edge. `Super` is the modifier every Linux window manager already
+  uses for this and the one no toolkit claims.
+* **BitUI takes only the four hit areas.** A click one pixel outside them —
+  including elsewhere in the small overlay the controls are painted on — goes
+  to the application.
+* **The controls carry their own contact shadow.** With no titlebar behind
+  them they sit on whatever the application draws: a white page, a black
+  terminal, a photograph. The shadow and a faint inner ring are what make them
+  read as objects on any of those.
+* **Separating a window from what is behind it is now the drop shadow's job
+  alone**, since there is no frame to do it. That shadow is M8.
+
+Clients that refuse server-side decorations keep their own frame, and the
+compositor does not draw a second one on top of it.
 
 ---
 
@@ -254,11 +289,14 @@ makes force-kill reliable.
 - `compositor.toml`, `shell.toml`, `keybindings.toml`.
 - Live-reloaded on change; no session restart to retheme.
 - Defaults are compiled in, so a missing or corrupt config never breaks login.
-- Liquid Glass **off** by default. Classic Aqua is the default appearance.
+- Liquid Glass **off** by default. The default appearance is BitUI's own flat,
+  modern light theme; a dark theme ships alongside it.
+- One appearance configuration serves the whole product, the login screen
+  included — see §8. There is no separate greeter theme.
 
 ---
 
-## 8. Session startup
+## 8. Session startup and the login screen
 
 ```
 display manager → /usr/share/wayland-sessions/bitui.desktop
@@ -273,6 +311,53 @@ display manager → /usr/share/wayland-sessions/bitui.desktop
 
 The shell is supervised: if it dies, the compositor restarts it. Losing the
 menu bar must not mean losing the session.
+
+### The login screen is the same product
+
+BitUI ships its own login screen, and it is **not a second product**. A greeter
+that looks like someone else's software, or that has a parallel theming system
+nobody remembers to update, is exactly the seam BitUI exists to remove. So:
+
+* It is the **same compositor binary**, started in greeter mode, and the
+  **same shell binary** drawing the UI. No second toolkit, no second window
+  system, no duplicated widgets.
+* It reads the **same appearance configuration** the desktop does. Changing the
+  theme, accent colour, wallpaper or font in System Settings changes the login
+  screen, because they are the same keys in the same file. This is the only
+  acceptable implementation of "themeable from within the DE".
+* It costs what one compositor plus one shell costs — no more. See §11.
+
+```
+greetd (session broker, runs as root)
+  └─ bitui-greeter session, as the unprivileged `bitui-greeter` user
+       └─ bitui-compositor --greeter
+            └─ bitui-shell --greeter
+                 ├─ user list, password field, session picker, power menu
+                 ├─ reads /etc/bitui/appearance.toml  (system default)
+                 │        and ~<user>/.config/bitui/appearance.toml when
+                 │        readable, so the screen matches the user it greets
+                 └─ speaks greetd's JSON protocol over $GREETD_SOCK
+```
+
+**Why greetd rather than our own PAM-handling daemon:** authentication running
+as root is the single most security-sensitive component a desktop can ship.
+greetd already does exactly that job — it owns the PAM conversation, the VT and
+the session launch, in about 2000 lines of audited Rust, and it hands the
+greeter an unprivileged socket. BitUI supplies the face, not the privilege.
+ARCHITECTURE.md's rule against reinventing Linux infrastructure applies here
+more than anywhere.
+
+**Why the appearance file is split in two:** the greeter runs before any user
+is logged in, so it cannot read a user's home directory as that user. The
+system-wide `/etc/bitui/appearance.toml` is what it always has; it is written
+by System Settings (through a small polkit-authorised helper) when an
+administrator chooses "use my appearance on the login screen". Per-user
+preferences are applied after a user is selected, and only when that user's
+config is world-readable; otherwise the system default stands.
+
+**What the greeter must not do:** run arbitrary user code, load user fonts or
+wallpapers from a path a user controls without validation, or keep a password
+in memory a moment longer than the PAM exchange needs.
 
 ---
 
@@ -362,6 +447,21 @@ maps is the GPU driver. So BitUI budgets three figures separately:
 | `bitui-shell` (menu bar + dock + search, one process) | 45 MB | 60 MB |
 | `bitui-notificationd` | 5 MB | 8 MB |
 | **Full idle session, OWN** | **≤ 65 MB** | **100 MB** |
+| Login screen (compositor + shell in greeter mode) | 50 MB | 80 MB |
+
+The login screen gets its own line because it is the same two binaries: it is
+budgeted *below* the session, not on top of it, since it exits before the
+session starts. A greeter that costs more than the desktop it leads to would
+be an admission that it is a second product.
+
+### The session ceiling
+
+The whole desktop, idle, must stay **under 1 GB of total PSS including the
+graphics driver** on any machine BitUI supports — the user's stated hard limit,
+and far above the OWN budgets above, which exist so that the real number has
+room for the driver. On the development machine the driver alone accounts for
+roughly 200 MB of that, which is why the OWN figures are what milestones are
+judged against and TOTAL is reported alongside them.
 
 All figures are PSS (proportional set size): private pages plus a fair share of
 shared ones. RSS double-counts shared libraries and VSZ is meaningless for a

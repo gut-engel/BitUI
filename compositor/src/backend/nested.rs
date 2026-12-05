@@ -9,17 +9,17 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use smithay::backend::renderer::damage::OutputDamageTracker;
-use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::winit::{self, WinitEvent};
 use smithay::desktop::layer_map_for_output;
-use smithay::desktop::space::render_output;
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::winit::platform::pump_events::PumpStatus;
 use smithay::utils::{Rectangle, Transform};
 
+use crate::backend::capture::Capture;
+use crate::backend::render::output_elements;
 use crate::state::BitUiState;
 
 /// Target frame interval. 60Hz for the nested development backend; the DRM
@@ -60,6 +60,8 @@ pub fn run(event_loop: &mut EventLoop<'static, BitUiState>, state: &mut BitUiSta
     state.space.map_output(&output, (0, 0));
 
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
+    // Only ever Some when a developer asked for a frame with BITUI_CAPTURE.
+    let mut capture = Capture::from_env();
 
     // Pump winit and render on a timer, rather than spinning: an idle BitUI
     // must not burn CPU.
@@ -85,7 +87,19 @@ pub fn run(event_loop: &mut EventLoop<'static, BitUiState>, state: &mut BitUiSta
                 return TimeoutAction::Drop;
             }
 
-            if let Err(err) = render(state, &mut graphics, &output, &mut damage_tracker) {
+            // Repaint the compositor's own surfaces before collecting
+            // elements. Both of these return immediately when nothing about
+            // their appearance has changed, which is the usual case.
+            state.refresh_controls();
+            state.refresh_confirmation();
+
+            if let Err(err) = render(
+                state,
+                &mut graphics,
+                &output,
+                &mut damage_tracker,
+                capture.as_mut(),
+            ) {
                 tracing::error!("render failed: {err}");
             }
 
@@ -133,6 +147,7 @@ fn render(
     graphics: &mut smithay::backend::winit::WinitGraphicsBackend<GlesRenderer>,
     output: &Output,
     damage_tracker: &mut OutputDamageTracker,
+    capture: Option<&mut Capture>,
 ) -> Result<()> {
     // On the very first frame the EGL surface has never been swapped, so
     // eglQuerySurface(EGL_BUFFER_AGE_EXT) fails and Smithay logs one
@@ -147,20 +162,21 @@ fn render(
         .bind()
         .map_err(|e| anyhow!("failed to bind framebuffer: {e}"))?;
 
-    let result = render_output::<_, WaylandSurfaceRenderElement<GlesRenderer>, _, _>(
-        output,
-        renderer,
-        &mut framebuffer,
-        1.0,
-        age,
-        [&state.space],
-        &[],
-        damage_tracker,
-        CLEAR_COLOR,
-    )
-    .map_err(|e| anyhow!("render_output failed: {e:?}"))?;
+    // Windows, their titlebars, the layer surfaces and the compositor's own
+    // dialog, in the order they must be drawn (`backend::render`).
+    let elements = output_elements(state, renderer, output);
+
+    let result = damage_tracker
+        .render_output(renderer, &mut framebuffer, age, &elements, CLEAR_COLOR)
+        .map_err(|e| anyhow!("render_output failed: {e:?}"))?;
 
     let damage = result.damage.cloned();
+
+    if let Some(capture) = capture {
+        let size = output.current_mode().map(|mode| mode.size).unwrap_or_default();
+        capture.after_frame(renderer, &framebuffer, (size.w, size.h).into());
+    }
+
     drop(framebuffer);
 
     // Submit only the damaged regions. `None` means "everything changed".

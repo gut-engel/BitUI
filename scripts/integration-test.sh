@@ -115,6 +115,11 @@ done
 echo
 echo "xdg-shell: a window maps and is actually presented"
 out=$(probe toplevel timeout=3000)
+# The nested backend's output is as big as whatever host window it opened in,
+# so later assertions measure against this rather than a hard-coded size.
+OUTPUT_W=$(grep -oP '^OUTPUT \S+ \K[0-9]+' <<<"$out" | head -1)
+OUTPUT_H=$(grep -oP '^OUTPUT \S+ [0-9]+x\K[0-9]+' <<<"$out" | head -1)
+say "output is ${OUTPUT_W}x${OUTPUT_H}"
 assert_contains "window is configured"            "TOPLEVEL-CONFIGURE" "$out"
 assert_contains "BitUI draws the decorations"     "TOPLEVEL-DECORATION Server" "$out"
 assert_contains "the client's buffer is drawn"    "TOPLEVEL-DRAWN" "$out"
@@ -132,7 +137,14 @@ echo
 echo "layer-shell: a menu-bar-shaped surface maps and keeps getting frames"
 out=$(probe layer anchor=top height=28 exclusive=28 timeout=4000 hold=900)
 assert_contains "layer surface is configured"      "LAYER-CONFIGURE" "$out"
-assert_contains "it spans the anchored edge"       "LAYER-CONFIGURE 1600x28" "$out"
+# The nested backend's output is as big as the host window it opened in, so
+# the test asks for the size the compositor reports rather than a fixed one.
+layer_size=$(grep -oP 'LAYER-CONFIGURE \K[0-9]+x[0-9]+' <<<"$out" | tail -1)
+if [[ "$layer_size" == "${OUTPUT_W}x28" ]]; then
+  ok "it spans the anchored edge (${OUTPUT_W}px) at the height it asked for"
+else
+  bad "anchored layer is ${layer_size:-?}, expected ${OUTPUT_W}x28"
+fi
 assert_contains "its buffer is drawn"              "LAYER-DRAWN" "$out"
 # A surface that never gets a frame callback draws once and then freezes,
 # which for the Dock means an animation that stops dead.
@@ -165,6 +177,22 @@ else
   bad "exclusive zone not honoured (${full_h:-?} -> ${constrained_h:-?}, expected a 28px difference)"
 fi
 
+# BitUI reserves no space for its controls, so a zoomed window gets the whole
+# work area and its controls sit on its own top-left corner. Checking the
+# absolute numbers, not just the difference, is what catches a path that
+# silently reintroduces an inset: the difference above stays right even when
+# both sizes are wrong.
+if (( full_h == OUTPUT_H )); then
+  ok "a zoomed window fills the work area exactly, with nothing reserved above it"
+else
+  bad "zoomed height is $full_h, expected the full work area, $OUTPUT_H"
+fi
+if (( constrained_h == OUTPUT_H - 28 )); then
+  ok "and gives up exactly the panel's 28px when there is one"
+else
+  bad "zoomed height under a panel is $constrained_h, expected $(( OUTPUT_H - 28 ))"
+fi
+
 # --- 5. the window list the Dock and menu bar will read -------------------
 
 echo
@@ -179,7 +207,70 @@ kill "$HELD_PID" 2>/dev/null; wait "$HELD_PID" 2>/dev/null
 assert_contains "an open window appears in the list" "TOPLEVEL-LISTED" "$out"
 assert_contains "with its app-id"                    'app_id="org.bitui.Probe"' "$out"
 
-# --- 6. the compositor survived it all -----------------------------------
+# --- 6. the frame BitUI actually draws ------------------------------------
+#
+# Everything above asks the compositor what it told a client. This section
+# asks the GPU what BitUI put on the screen: it renders a real frame, reads it
+# back (`BITUI_CAPTURE`) and samples the pixels where the four window controls
+# must be. It is the only assertion in the suite that covers the whole path —
+# geometry, painting, texture upload and compositing — at once.
+
+echo
+echo "window controls: the four controls, in a real rendered frame"
+
+if ! command -v ffmpeg >/dev/null; then
+  say "SKIP  no ffmpeg, so the rendered frame cannot be decoded"
+else
+  FRAME="$RUNDIR/frame.png"
+  if ./scripts/capture-frame.sh "$FRAME" -- "$PROBE" toplevel hold=25000 \
+       >"$RUNDIR/capture.log" 2>&1 && [[ -s "$FRAME" ]]; then
+    ok "a frame was rendered and read back off the GPU"
+
+    # Where the controls must be, from the compiled-in defaults:
+    #   placement_margin 24, control band 28,
+    #   control diameter 12, gap 8, left margin 13.
+    # The window's own top-left is (24, 24) — BitUI reserves nothing above it —
+    # so the first control's centre is (24 + 13 + 6, 24 + 8 + 6) and each next
+    # one is 20px to the right.
+    pixel() { # <x> <y> -> "R G B"
+      ffmpeg -v error -i "$FRAME" -vf "crop=1:1:$1:$2" \
+        -f rawvideo -pix_fmt rgb24 - 2>/dev/null | od -An -tu1 | tr -s ' ' | sed 's/^ //'
+    }
+
+    assert_control() { # <name> <x> <y> <test description> <awk condition>
+      local name=$1 x=$2 y=$3 what=$4 condition=$5
+      local rgb; rgb=$(pixel "$x" "$y")
+      if [[ -n "$rgb" ]] && awk -v rgb="$rgb" "BEGIN{split(rgb,c,\" \"); r=c[1]; g=c[2]; b=c[3]; exit !($condition)}"; then
+        ok "$name is $what"
+      else
+        bad "$name is not $what (rgb at $x,$y was \"${rgb:-nothing}\")"
+      fi
+    }
+
+    assert_control "the 1st control (RED, force kill)"  43 38 "red"    "r > g + 40 && r > b + 40"
+    assert_control "the 2nd control (GREY, close)"      63 38 "grey"   "r - b < 25 && b - r < 25 && r > 150"
+    assert_control "the 3rd control (YELLOW, minimize)" 83 38 "yellow" "r > 150 && g > 110 && b < 110"
+    assert_control "the 4th control (GREEN, zoom)"     103 38 "green"  "g > r + 20 && g > b + 20"
+
+    # And this is the seamless part, the whole point of the design: level with
+    # the controls, just to their right, there is no bar — only the
+    # application's own surface, which the probe paints mid grey (0x60).
+    assert_control "the window beside the controls" 300 30 \
+      "the application's own surface, with no bar behind the controls" \
+      "r > 0x50 && r < 0x70 && g > 0x50 && g < 0x70"
+    # The same colour further down, to show the first sample was the client
+    # rather than a coincidence.
+    assert_control "the window below the controls" 300 70 \
+      "the same application surface" "r > 0x50 && r < 0x70"
+    # And above the window there is nothing of BitUI's: the desktop.
+    assert_control "above the window" 300 10 "not a titlebar" "r < 0x40 || r > 0x80"
+  else
+    bad "no frame could be captured"
+    sed 's/^/       /' "$RUNDIR/capture.log"
+  fi
+fi
+
+# --- 7. the compositor survived it all -----------------------------------
 
 echo
 echo "stability"

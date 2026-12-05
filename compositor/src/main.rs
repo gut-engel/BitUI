@@ -15,6 +15,7 @@ mod backend;
 mod config;
 mod focus;
 mod input;
+mod process;
 mod shell;
 mod state;
 
@@ -61,6 +62,7 @@ smithay::backend::allocator=warn";
     let mut state = BitUiState::new(
         &display_handle,
         event_loop.get_signal(),
+        event_loop.handle(),
         socket_name.clone(),
         config,
     );

@@ -3,7 +3,7 @@
 An independent, open-source desktop environment for Linux.
 
 BitUI recreates the desktop experience, interaction patterns and visual design
-philosophy of classic Aqua-era desktops — as an original implementation, on
+philosophy of modern macOS — as an original implementation, on
 Wayland. It is a desktop environment: a compositor, a shell and a set of system
 applications. Not a theme, not a skin, not a pile of extensions.
 

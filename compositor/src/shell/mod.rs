@@ -3,17 +3,27 @@
 //! * [`xdg`] — application windows and popups
 //! * [`layer`] — `wlr-layer-shell`, which BitUI's own shell is built from
 //! * [`foreign`] — `ext-foreign-toplevel-list-v1`, the window list
+//! * [`confirm`] — the force-kill confirmation dialog
+//! * [`controls`] — the four window controls, drawn over the window
 //! * [`decoration`] — who draws the window frame
+//! * [`draw`] — the compositor's own software drawing and text
 //! * [`grab`] — interactive move and resize
+//! * [`kill`] — the RED control's force-kill, and the vetting behind it
+//! * [`painted`] — the surfaces the compositor draws itself, and their caching
 //! * [`placement`] — where a new window goes
 //!
 //! Window-management *policy* lives in these modules rather than in
 //! `state.rs`, so it can be read and changed in one place.
 
+pub mod confirm;
+pub mod controls;
 pub mod decoration;
+pub mod draw;
 pub mod foreign;
 pub mod grab;
+pub mod kill;
 pub mod layer;
+pub mod painted;
 pub mod placement;
 pub mod xdg;
 
