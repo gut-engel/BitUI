@@ -1,0 +1,6 @@
+# BitUI pins an edition and a minimum version rather than an exact toolchain,
+# so it builds with a distro-managed Rust (which is what the development
+# machine has) as well as with rustup.
+[toolchain]
+channel = "1.85"
+components = ["rustfmt", "clippy"]

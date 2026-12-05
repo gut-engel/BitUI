@@ -1,0 +1,23 @@
+[package]
+name = "bitui-compositor"
+version = "0.1.0"
+edition = "2021"
+description = "BitUI Wayland compositor"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+smithay = { version = "0.7", default-features = false, features = [
+    "backend_winit", "backend_egl", "renderer_gl",
+    "wayland_frontend", "desktop", "use_system_lib",
+] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+
+# Memory- and size-tuned release profile (ARCHITECTURE.md §11).
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+opt-level = 3

@@ -1,0 +1,21 @@
+# Rust
+target/
+**/target/
+*.rs.bk
+
+# Qt / CMake
+build/
+*.user
+CMakeCache.txt
+CMakeFiles/
+*.qmlc
+*.jsc
+
+# Editors
+.vscode/
+.idea/
+*.swp
+
+# Local
+*.log
+.DS_Store
