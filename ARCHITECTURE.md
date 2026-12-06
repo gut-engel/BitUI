@@ -260,6 +260,40 @@ What follows from that, all of it deliberate:
 Clients that refuse server-side decorations keep their own frame, and the
 compositor does not draw a second one on top of it.
 
+#### The notch
+
+The controls float on the window's own content. For an application that
+leaves its top-left corner clear that is exactly right, and it is the whole
+point of a seamless window. For one that does not it is not: a browser's tab
+strip and sidebar button start at the very top of the window, so the four
+controls land on top of working controls of the application's own and both
+become hard to read and hard to hit.
+
+So BitUI draws a **notch**: an opaque surface under the four controls,
+hanging from the window's top-left corner and following that corner's radius,
+with its two bottom corners rounded and its top edge square where it meets
+the window's own. It is about a hundred pixels wide. The rest of the window's
+top edge is untouched.
+
+Reserving a strip across the whole window would also fix the overlap, and
+would be a titlebar — the thing BitUI does not have. The notch is the narrow
+version of that idea: it costs the application only the corner the controls
+were already occupying.
+
+It is opaque on purpose, and everything drawn on it belongs to BitUI: a click
+between two controls is consumed rather than passed through, because the
+application's pixels there are hidden and a click reaching them would hit
+something the user cannot see. Moving a window is still Super+drag from
+anywhere; the notch is not a drag handle, because one small region per window
+is a worse gesture than one that works everywhere.
+
+Set `appearance.controls_notch = false` for the purely seamless look, and
+accept the overlap.
+
+The notch's colour comes from the theme, not from the window underneath it.
+Sampling the application's own pixels would blend it in perfectly and costs a
+GPU read-back per frame, which the memory and power budgets do not have.
+
 ### Rounded corners
 
 With no frame, the only thing left to round is the application's own surface,

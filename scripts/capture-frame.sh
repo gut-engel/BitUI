@@ -44,12 +44,12 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# The capture frame is late enough that a client started after the compositor
-# has mapped its window and drawn into it.
 # Which frame to grab. The default is three seconds in, which is plenty for a
-# test client; a real application that takes a while to start needs more, so
-# BITUI_CAPTURE_FRAME overrides it.
-BITUI_CAPTURE="$PPM,${BITUI_CAPTURE_FRAME:-180}" setsid "$COMPOSITOR" >"$LOG" 2>&1 &
+# test client that maps immediately; a real application that takes a while to
+# start needs more, so BITUI_CAPTURE_FRAME overrides it. A browser wants
+# something like 1900 — thirty seconds.
+FRAME=${BITUI_CAPTURE_FRAME:-180}
+BITUI_CAPTURE="$PPM,$FRAME" setsid "$COMPOSITOR" >"$LOG" 2>&1 &
 PGID=$!
 
 SOCKET=""
@@ -69,8 +69,14 @@ if [[ $# -gt 0 ]]; then
   WAYLAND_DISPLAY="$SOCKET" "$@" >"$RUNDIR/client.log" 2>&1 &
 fi
 
-for _ in $(seq 1 150); do
+# How long to wait for that frame. The compositor runs at about sixty frames
+# a second, so the wait has to scale with the frame asked for: a fixed limit
+# silently fails for any frame beyond it, and the failure looks exactly like
+# the client never starting.
+DEADLINE=$(( FRAME / 6 + 150 ))
+for _ in $(seq 1 "$DEADLINE"); do
   [[ -s "$PPM" ]] && break
+  kill -0 "$PGID" 2>/dev/null || break
   sleep 0.1
 done
 

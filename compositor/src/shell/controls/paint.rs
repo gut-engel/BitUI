@@ -26,7 +26,7 @@ use smithay::utils::{Logical, Point, Rectangle, Size};
 
 use super::geometry::{button_circle, Control, Metrics};
 use crate::config::Theme;
-use crate::shell::draw::canvas::{Canvas, Rgba};
+use crate::shell::draw::canvas::{round_corners, Canvas, Rgba};
 
 /// Every colour the frame and the dialog use.
 #[derive(Debug, Clone, Copy)]
@@ -38,6 +38,11 @@ pub struct Palette {
     pub zoom: Rgba,
     /// What all four become when the window is not focused.
     pub inactive_control: Rgba,
+    /// The notch the controls sit on: its face, the hairline round its free
+    /// edges, and the shadow it casts on the application below.
+    pub notch: Rgba,
+    pub notch_edge: Rgba,
+    pub notch_shadow: Rgba,
     /// The faint ring just inside a control's edge, which stops a pale one
     /// dissolving into a pale background.
     pub control_ring: Rgba,
@@ -105,6 +110,13 @@ impl Palette {
             // Unused: each control tints its own symbol, see `glyph_for`.
             glyph: Rgba::hexa(0x000000, 0.55),
 
+            // The notch: the system's window-chrome grey, a shade off the
+            // window background so it reads as a surface in front of the
+            // application rather than as part of it.
+            notch: Rgba::hex(0xF2F2F4),
+            notch_edge: Rgba::hexa(0x000000, 0.10),
+            notch_shadow: Rgba::hexa(0x000000, 0.30),
+
             sheet_edge: Rgba::hexa(0x000000, 0.14),
             // The alert sheet: the system's window background, and its label
             // colours at the opacities the system uses for primary and
@@ -133,6 +145,10 @@ impl Palette {
             control_ring: Rgba::hexa(0x000000, 0.14),
             control_shadow: Rgba::hexa(0x000000, 0.34),
             glyph: Rgba::hexa(0x000000, 0.60),
+
+            notch: Rgba::hex(0x1F1F21),
+            notch_edge: Rgba::hexa(0xFFFFFF, 0.08),
+            notch_shadow: Rgba::hexa(0x000000, 0.55),
 
             sheet_edge: Rgba::hexa(0x000000, 0.50),
             sheet_top: Rgba::hex(0x3A3A3C),
@@ -183,6 +199,11 @@ pub struct ControlsState {
     pub pointer_over: bool,
     pub hovered: Option<Control>,
     pub pressed: Option<Control>,
+    /// Whether to draw the notch behind the controls.
+    pub notch: bool,
+    /// The window's own corner radius, so the notch can follow the corner it
+    /// hangs from. Part of the state because changing it must repaint.
+    pub corner_radius: i32,
 }
 
 /// Paint the controls into `canvas`, which must be [`Metrics::overlay_size`].
@@ -197,8 +218,78 @@ pub fn paint_controls(
     state: &ControlsState,
 ) {
     canvas.clear();
+    if state.notch {
+        paint_notch(canvas, metrics, palette, state);
+    }
     for control in Control::ORDER {
         paint_control(canvas, metrics, palette, state, control);
+    }
+}
+
+/// The notch: the surface the four controls sit on.
+///
+/// # Why there is one
+///
+/// BitUI has no titlebar, so the controls float on the window's own content.
+/// For an application that leaves its top-left corner clear that is exactly
+/// right, and it is the whole point of a seamless window. For one that does
+/// not — a browser, whose tab strip and sidebar button start at the very top
+/// of the window — the four controls land on top of working controls of the
+/// application's own, and both become hard to read and hard to hit.
+///
+/// Reserving a strip across the window would fix it and would be a titlebar,
+/// which is the thing BitUI does not have. The notch is the narrow version:
+/// it covers only the corner the controls actually occupy, it hangs from the
+/// window's top-left corner and follows that corner's radius, and the rest of
+/// the window's top edge is untouched.
+///
+/// It is opaque on purpose. A translucent scrim would leave the application's
+/// pixels showing faintly through the controls, which is the problem rather
+/// than a softer version of it.
+fn paint_notch(
+    canvas: &mut Canvas<'_>,
+    metrics: &Metrics,
+    palette: &Palette,
+    state: &ControlsState,
+) {
+    let rect = metrics.notch_rect();
+    let (w, h) = (rect.size.w as f32, rect.size.h as f32);
+    // The top-left follows the window's own corner. The top-right is square:
+    // that edge is the window's top edge, and the notch is cut off by it
+    // rather than curving away from it — which is what makes the shape read
+    // as a notch rather than as a floating tab.
+    let top_left = metrics.corner_radius_for(state.corner_radius) as f32;
+    let bottom = metrics.notch_corner as f32;
+    let outline = round_corners(
+        &[(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)],
+        &[top_left, 0.0, bottom, bottom],
+    );
+
+    // A soft shadow below it, so the notch sits over the application rather
+    // than looking like a hole cut in it.
+    for (drop, alpha) in [(2.4, 0.30), (1.4, 0.35), (0.6, 0.35)] {
+        let shadow = palette.notch_shadow;
+        let offset: Vec<(f32, f32)> = outline
+            .iter()
+            .map(|(x, y)| (*x, *y + drop))
+            .collect();
+        canvas.fill_polygon(&offset, shadow.with_alpha(shadow.a * alpha));
+    }
+
+    canvas.fill_polygon(&outline, palette.notch);
+
+    // A hairline along the free edges. Without it the notch and a window of a
+    // similar colour merge into one shape and the controls look like they are
+    // floating in nothing.
+    for pair in 0..outline.len() {
+        let (x0, y0) = outline[pair];
+        let (x1, y1) = outline[(pair + 1) % outline.len()];
+        // Not along the top edge: there the notch meets the window's own
+        // edge, and a line there would read as a seam.
+        if y0 <= 0.5 && y1 <= 0.5 {
+            continue;
+        }
+        canvas.stroke_line(x0, y0, x1, y1, 1.0, palette.notch_edge);
     }
 }
 
@@ -373,12 +464,17 @@ mod tests {
         }
     }
 
+    /// The default for the drawing tests: no notch, so each test sees the
+    /// controls against transparency and can assert on what the control
+    /// itself paints. The notch has its own tests below.
     fn state() -> ControlsState {
         ControlsState {
             focused: true,
             pointer_over: false,
             hovered: None,
             pressed: None,
+            notch: false,
+            corner_radius: 10,
         }
     }
 
@@ -389,7 +485,15 @@ mod tests {
     }
 
     fn paint(surface: &mut Surface, metrics: &Metrics, state: &ControlsState) {
-        let palette = Palette::default();
+        paint_with(surface, metrics, state, Palette::default());
+    }
+
+    fn paint_with(
+        surface: &mut Surface,
+        metrics: &Metrics,
+        state: &ControlsState,
+        palette: Palette,
+    ) {
         let mut canvas = surface.canvas();
         paint_controls(&mut canvas, metrics, &palette, state);
     }
@@ -754,6 +858,19 @@ mod tests {
         let size = metrics.overlay_size();
         for (name, state) in [
             ("controls", state()),
+            ("controls-notch", ControlsState { notch: true, ..state() }),
+            (
+                "controls-notch-dark",
+                ControlsState { notch: true, ..state() },
+            ),
+            (
+                "controls-notch-unfocused",
+                ControlsState {
+                    notch: true,
+                    focused: false,
+                    ..state()
+                },
+            ),
             (
                 "controls-hovered",
                 ControlsState {
@@ -763,8 +880,13 @@ mod tests {
                 },
             ),
         ] {
+            let palette = if name.ends_with("-dark") {
+                Palette::dark()
+            } else {
+                Palette::default()
+            };
             let mut painted = surface(&metrics);
-            paint(&mut painted, &metrics, &state);
+            paint_with(&mut painted, &metrics, &state, palette);
             crate::shell::draw::canvas::dump_reference_image(
                 name,
                 &painted.data,
@@ -772,5 +894,157 @@ mod tests {
                 size.h,
             );
         }
+    }
+
+    // --- the notch -------------------------------------------------------
+
+    fn notched() -> ControlsState {
+        ControlsState {
+            notch: true,
+            ..state()
+        }
+    }
+
+    /// The whole reason the notch exists. If any pixel behind the controls
+    /// is see-through, the application's own toolbar shows through them and
+    /// the overlap this was built to fix is back.
+    #[test]
+    fn the_notch_is_opaque_everywhere_the_controls_sit() {
+        let metrics = Metrics::new(28);
+        let mut painted = surface(&metrics);
+        paint(&mut painted, &metrics, &notched());
+
+        let rect = metrics.notch_rect();
+        for control in Control::ORDER {
+            let circle = button_circle(&metrics, control);
+            // The control's own box, and the gap to the right of it.
+            for x in circle.loc.x..(circle.loc.x + circle.size.w + metrics.gap) {
+                for y in circle.loc.y..(circle.loc.y + circle.size.h) {
+                    if x >= rect.size.w {
+                        continue;
+                    }
+                    let pixel = painted.pixel(x, y);
+                    assert!(
+                        pixel.a > 0.99,
+                        "({x}, {y}) is see-through behind the controls: {pixel:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The notch hangs from the window's corner, so its own top-left has to
+    /// be cut away to the same radius. A square corner here sticks out past
+    /// the window's rounded one as a small hard tab.
+    #[test]
+    fn the_notch_follows_the_window_corner_it_hangs_from() {
+        let metrics = Metrics::new(28);
+        let mut painted = surface(&metrics);
+        paint(&mut painted, &metrics, &notched());
+        let corner = painted.pixel(0, 0);
+        assert_eq!(
+            corner.a, 0.0,
+            "the notch's top-left corner is not cut away: {corner:?}"
+        );
+
+        // ...and with no rounding asked for, it is not cut away.
+        let mut square = surface(&metrics);
+        paint(
+            &mut square,
+            &metrics,
+            &ControlsState {
+                corner_radius: 0,
+                ..notched()
+            },
+        );
+        assert!(
+            square.pixel(0, 0).a > 0.99,
+            "a square-cornered window should get a square-cornered notch"
+        );
+    }
+
+    /// Nothing may be painted outside the notch's own width: the overlay
+    /// buffer is only as wide as the notch, and anything at its right edge
+    /// would be a hard vertical line down the middle of the window.
+    #[test]
+    fn nothing_is_painted_below_the_notch_but_its_shadow() {
+        let metrics = Metrics::new(28);
+        let size = metrics.overlay_size();
+        let mut painted = surface(&metrics);
+        paint(&mut painted, &metrics, &notched());
+
+        let bottom = metrics.notch_rect().size.h;
+        for y in bottom..size.h {
+            for x in 0..size.w {
+                let pixel = painted.pixel(x, y);
+                assert!(
+                    pixel.a < 0.75,
+                    "({x}, {y}) is below the notch but solid: {pixel:?}"
+                );
+            }
+        }
+    }
+
+    /// Turning the notch off has to leave the controls exactly as they were,
+    /// or the seamless look is no longer available.
+    #[test]
+    fn without_a_notch_the_corner_stays_transparent() {
+        let metrics = Metrics::new(28);
+        let mut painted = surface(&metrics);
+        paint(&mut painted, &metrics, &state());
+        // Between the first control and the window's left edge.
+        let pixel = painted.pixel(1, metrics.height / 2);
+        assert_eq!(pixel.a, 0.0, "something is painted with no notch: {pixel:?}");
+    }
+
+    /// The notch is opaque, so every point on it belongs to BitUI — and
+    /// every point off it belongs to the application, including the corner
+    /// the curve cuts away.
+    #[test]
+    fn the_notch_owns_its_own_shape_and_nothing_more() {
+        let metrics = Metrics::new(28);
+        let rect = metrics.notch_rect();
+        let radius = 10;
+        let at = |x: f64, y: f64| metrics.notch_contains(radius, Point::from((x, y)));
+
+        assert!(at(rect.size.w as f64 / 2.0, rect.size.h as f64 / 2.0), "the middle");
+        assert!(!at(-1.0, 5.0), "left of the window");
+        assert!(!at(rect.size.w as f64 + 1.0, 5.0), "right of the notch");
+        assert!(!at(5.0, rect.size.h as f64 + 1.0), "below the notch");
+        // The cut corners, just outside the curve.
+        assert!(!at(0.5, 0.5), "the top-left corner is cut away");
+        assert!(
+            !at(0.5, rect.size.h as f64 - 0.5),
+            "the bottom-left corner is cut away"
+        );
+        assert!(
+            !at(rect.size.w as f64 - 0.5, rect.size.h as f64 - 0.5),
+            "the bottom-right corner is cut away"
+        );
+        // The top-right is square: that edge is the window's own top edge.
+        assert!(at(rect.size.w as f64 - 0.5, 0.5), "the top-right is square");
+    }
+
+    /// A corner radius larger than the notch would curve its whole left side
+    /// away and leave the first control hanging off the edge of it.
+    #[test]
+    fn an_extreme_corner_radius_cannot_eat_the_notch() {
+        let metrics = Metrics::new(28);
+        assert_eq!(metrics.corner_radius_for(1000), metrics.height / 2);
+        let mut painted = surface(&metrics);
+        paint(
+            &mut painted,
+            &metrics,
+            &ControlsState {
+                corner_radius: 1000,
+                ..notched()
+            },
+        );
+        let circle = button_circle(&metrics, Control::ForceKill);
+        let pixel = painted.pixel(circle.loc.x + circle.size.w / 2, metrics.height / 2);
+        assert!(
+            pixel.a > 0.99,
+            "the first control is off the edge of the notch: {pixel:?}"
+        );
     }
 }

@@ -123,6 +123,11 @@ pub struct Metrics {
     /// without this a client that draws no resize handles of its own could
     /// not be resized at all.
     pub resize_halo: i32,
+    /// Radius of the notch's two bottom corners.
+    pub notch_corner: i32,
+    /// Room left below the notch for its shadow. Part of the overlay buffer,
+    /// never part of the notch itself.
+    pub shadow_room: i32,
 }
 
 /// The band height BitUI was designed against; every proportion below is
@@ -149,6 +154,8 @@ impl Metrics {
             left_margin: scale(13).max(3),
             hit_padding: scale(3).max(1),
             resize_halo: 6,
+            notch_corner: scale(9).max(2),
+            shadow_room: scale(4).max(2),
         }
     }
 
@@ -157,12 +164,85 @@ impl Metrics {
         self.left_margin + 4 * self.diameter + 3 * self.gap
     }
 
-    /// The overlay buffer's size: the control row plus a margin on the right
-    /// to match the one on the left. Keeping it to the controls rather than
-    /// the window's full width means the buffer is a few kilobytes and does
-    /// not have to be reallocated when the window is resized.
+    /// The notch: the shape the four controls sit on, hanging from the
+    /// window's top-left corner. Overlay-local, so its origin is the
+    /// window's own top-left.
+    ///
+    /// Its width is the control row plus a margin on the right to match the
+    /// one on the left, so the controls sit centred in it, and its height is
+    /// the band the controls are centred in. See `paint::paint_notch` for
+    /// why it exists at all.
+    pub fn notch_rect(&self) -> Rectangle<i32, Logical> {
+        Rectangle::new(
+            Point::from((0, 0)),
+            Size::from((self.controls_width() + self.left_margin, self.height)),
+        )
+    }
+
+    /// The overlay buffer's size: the notch, plus room underneath it for its
+    /// shadow. Keeping it to the controls rather than the window's full width
+    /// means the buffer is a few kilobytes and does not have to be
+    /// reallocated when the window is resized.
     pub fn overlay_size(&self) -> Size<i32, Logical> {
-        Size::from((self.controls_width() + self.left_margin, self.height))
+        let notch = self.notch_rect().size;
+        Size::from((notch.w, notch.h + self.shadow_room))
+    }
+
+    /// The corner radius the notch's top-left should use.
+    ///
+    /// The window's own, but never more than the notch can carry: a radius
+    /// larger than the notch is tall would curve the whole left side away
+    /// and leave the first control hanging off the edge of it.
+    pub fn corner_radius_for(&self, window_corner: i32) -> i32 {
+        window_corner.clamp(0, (self.height / 2).max(0))
+    }
+
+    /// Is this overlay-local point on the notch?
+    ///
+    /// Exact against the rounded corners rather than against the bounding
+    /// box: a click in the corner *outside* the curve is a click on the
+    /// application, and treating it as the notch's would make the window's
+    /// corner feel sticky.
+    pub fn notch_contains(
+        &self,
+        window_corner: i32,
+        point: Point<f64, Logical>,
+    ) -> bool {
+        let rect = self.notch_rect();
+        let (w, h) = (rect.size.w as f64, rect.size.h as f64);
+        let (x, y) = (point.x, point.y);
+        if x < 0.0 || y < 0.0 || x >= w || y >= h {
+            return false;
+        }
+
+        // Each corner, as (centre of its arc, radius). The top-left takes the
+        // window's own radius so the notch follows the corner it hangs from;
+        // the top-right is square, because that edge is the window's top edge
+        // and the notch is cut off by it rather than curving away from it.
+        let top_left = self.corner_radius_for(window_corner) as f64;
+        let bottom = self.notch_corner as f64;
+        let corners = [
+            ((top_left, top_left), top_left, x < top_left && y < top_left),
+            (
+                (bottom, h - bottom),
+                bottom,
+                x < bottom && y > h - bottom,
+            ),
+            (
+                (w - bottom, h - bottom),
+                bottom,
+                x > w - bottom && y > h - bottom,
+            ),
+        ];
+        for ((cx, cy), radius, in_quadrant) in corners {
+            if radius > 0.0 && in_quadrant {
+                let (dx, dy) = (x - cx, y - cy);
+                if dx * dx + dy * dy > radius * radius {
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 

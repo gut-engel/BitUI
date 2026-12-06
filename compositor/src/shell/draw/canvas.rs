@@ -644,6 +644,70 @@ fn point_in_polygon(points: &[(f32, f32)], x: f32, y: f32) -> bool {
     inside
 }
 
+/// Round a polygon's corners, replacing each vertex with a small arc.
+///
+/// `radii` gives one radius per vertex, so a shape can keep a sharp point
+/// where it needs one and soften everywhere else. Each radius is capped at
+/// what the two adjacent edges can give up, so no amount of rounding can turn
+/// the shape inside out.
+pub fn round_corners(points: &[(f32, f32)], radii: &[f32]) -> Vec<(f32, f32)> {
+    /// Points per arc. Eight is already smooth at pointer sizes, and the
+    /// result is rasterised once into a cached buffer.
+    const ARC_STEPS: usize = 8;
+
+    let count = points.len();
+    if count < 3 {
+        return points.to_vec();
+    }
+
+    let mut rounded = Vec::with_capacity(count * (ARC_STEPS + 1));
+    for i in 0..count {
+        let previous = points[(i + count - 1) % count];
+        let corner = points[i];
+        let next = points[(i + 1) % count];
+
+        let to_previous = (previous.0 - corner.0, previous.1 - corner.1);
+        let to_next = (next.0 - corner.0, next.1 - corner.1);
+        let length = |v: (f32, f32)| (v.0 * v.0 + v.1 * v.1).sqrt();
+        let (back, forward) = (length(to_previous), length(to_next));
+        if back < f32::EPSILON || forward < f32::EPSILON {
+            rounded.push(corner);
+            continue;
+        }
+
+        // Never eat more than half of either edge, or two adjacent arcs would
+        // overlap and the outline would cross itself.
+        let radius = radii
+            .get(i)
+            .copied()
+            .unwrap_or(0.0)
+            .min(back / 2.0)
+            .min(forward / 2.0);
+        if radius <= 0.0 {
+            rounded.push(corner);
+            continue;
+        }
+
+        let unit = |v: (f32, f32), len: f32| (v.0 / len, v.1 / len);
+        let (ux, uy) = unit(to_previous, back);
+        let (vx, vy) = unit(to_next, forward);
+        let start = (corner.0 + ux * radius, corner.1 + uy * radius);
+        let end = (corner.0 + vx * radius, corner.1 + vy * radius);
+
+        // A quadratic Bézier through the corner is indistinguishable from a
+        // true arc at this size and needs no angle arithmetic.
+        for step in 0..=ARC_STEPS {
+            let t = step as f32 / ARC_STEPS as f32;
+            let inverse = 1.0 - t;
+            rounded.push((
+                inverse * inverse * start.0 + 2.0 * inverse * t * corner.0 + t * t * end.0,
+                inverse * inverse * start.1 + 2.0 * inverse * t * corner.1 + t * t * end.1,
+            ));
+        }
+    }
+    rounded
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -52,6 +52,14 @@ pub struct Appearance {
     /// centred in. Nothing is painted across it — BitUI draws no titlebar —
     /// so this sets the controls' size and spacing, not a strip's height.
     pub controls_height: i32,
+    /// Whether to draw the notch behind the four controls.
+    ///
+    /// On by default. The controls float on the window's own content, which
+    /// is right for an application that leaves its top-left corner clear and
+    /// wrong for one that does not — a browser puts a working toolbar there.
+    /// The notch covers just that corner so the two never collide. Turn it
+    /// off for the purely seamless look, and accept the overlap.
+    pub controls_notch: bool,
     /// Path to a font file for window titles and the force-kill dialog.
     /// Empty or unset means BitUI finds one itself.
     pub font: Option<String>,
@@ -70,6 +78,7 @@ impl Default for Appearance {
             window_corner_radius: 10,
             cursor_height: 19,
             controls_height: 28,
+            controls_notch: true,
             font: None,
             font_strong: None,
         }

@@ -102,6 +102,8 @@ impl BitUiState {
         let metrics = self.controls_metrics;
         let palette = self.palette;
         let size = metrics.overlay_size();
+        let notch = self.config.appearance.controls_notch;
+        let corner_radius = self.config.appearance.window_corner_radius;
 
         for window in windows {
             if self.controls_rect(&window).is_none() {
@@ -120,6 +122,8 @@ impl BitUiState {
                 pointer_over: controls.pointer_over,
                 hovered: controls.hovered,
                 pressed: controls.pressed,
+                notch,
+                corner_radius,
             };
             controls.surface.ensure(size.w, size.h, &state, |canvas| {
                 super::paint::paint_controls(canvas, &metrics, &palette, &state);
@@ -185,6 +189,7 @@ impl BitUiState {
                         let control = geometry::control_at(&self.controls_metrics, local);
                         return Some((window.clone(), control));
                     }
+
                 }
             }
 
@@ -203,6 +208,29 @@ impl BitUiState {
             }
         }
         None
+    }
+
+    /// Is this point on a window's notch?
+    ///
+    /// Separate from [`Self::controls_under`] because the notch is opaque:
+    /// it covers part of the application, so a click on it must not reach
+    /// whatever is underneath, even where it is not on one of the four
+    /// controls. Without this a user aiming at the gap between two controls
+    /// would hit a button of the application's that they cannot see.
+    pub fn notch_under(&self, point: Point<f64, Logical>) -> bool {
+        if !self.config.appearance.controls_notch {
+            return false;
+        }
+        let Some((window, _)) = self.controls_under(point) else {
+            return false;
+        };
+        let Some(rect) = self.controls_rect(&window) else {
+            return false;
+        };
+        self.controls_metrics.notch_contains(
+            self.config.appearance.window_corner_radius,
+            point - rect.loc.to_f64(),
+        )
     }
 
     /// The topmost window whose invisible resize halo contains this point.

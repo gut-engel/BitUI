@@ -87,14 +87,15 @@ impl BitUiState {
             Some((window, hovered)) => {
                 self.set_controls_hover(&window, true, hovered);
                 self.clear_controls_hover(Some(&window));
-                // The controls are BitUI's, so the pointer over them is too:
-                // the plain arrow, never whatever the application beneath
-                // them happens to be asking for.
-                self.frame_cursor = hovered.is_some().then_some(Shape::Arrow);
-                // Near the controls the symbols appear, but only a point on a
-                // control is actually BitUI's: everywhere else in that corner
-                // the application keeps its pointer.
-                hovered.is_some()
+                // Everything drawn on the notch is BitUI's, controls and the
+                // gaps between them alike, because the notch is opaque: the
+                // application's own pixels there are hidden, and a click that
+                // reached them would hit something the user cannot see.
+                // Without a notch only the controls themselves are BitUI's,
+                // and the rest of that corner stays the application's.
+                let owned = hovered.is_some() || self.notch_under(point);
+                self.frame_cursor = owned.then_some(Shape::Arrow);
+                owned
             }
             None => {
                 self.clear_controls_hover(None);
@@ -166,7 +167,8 @@ impl BitUiState {
             // menu, which arrives with the Dock's context menus in M4. Until
             // then they are consumed on BitUI's own pixels rather than being
             // passed to a client that does not own them.
-            return matches!(self.frame_under(location), Some((_, FrameHit::Control(_))));
+            return matches!(self.frame_under(location), Some((_, FrameHit::Control(_))))
+                || self.notch_under(location);
         }
 
         match self.frame_under(location) {
@@ -182,7 +184,19 @@ impl BitUiState {
                     self.start_resize_grab(&window, edges, location, serial, time);
                     true
                 }
-                None => false,
+                // A press on the notch but between the controls. It focuses
+                // the window and stops there: it must not reach the
+                // application, whose pixels the notch is covering, and it is
+                // not a drag handle either — moving a window is Super+drag,
+                // from anywhere, which is the same gesture everywhere rather
+                // than one small region per window.
+                None => match self.controls_under(location) {
+                    Some((window, _)) if self.notch_under(location) => {
+                        self.focus_window(&window, serial);
+                        true
+                    }
+                    _ => false,
+                },
             },
         }
     }
