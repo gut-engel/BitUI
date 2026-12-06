@@ -89,7 +89,13 @@ impl ResizeEdgeBits {
         ResizeEdge::try_from(self.0).unwrap_or(ResizeEdge::None)
     }
 
-    fn with(self, other: Self) -> Self {
+    /// Is `other` among these edges?
+    pub fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// These edges plus `other`.
+    pub fn with(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 }

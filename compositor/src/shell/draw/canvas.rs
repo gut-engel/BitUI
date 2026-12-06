@@ -37,6 +37,30 @@ impl Rgba {
     }
 
     /// Mix towards white. `amount` of 1.0 is white.
+    /// A colour from its 8-bit sRGB hex value, the way a design spec writes
+    /// one: `Rgba::hex(0xFF5F57)`.
+    ///
+    /// The channels are used as-is rather than converted out of sRGB, because
+    /// the surfaces these are blended onto are themselves sRGB and the GPU
+    /// composites them in that space. Converting here would make every colour
+    /// land somewhere other than the value it was specified as.
+    pub const fn hex(value: u32) -> Self {
+        Self {
+            r: ((value >> 16) & 0xFF) as f32 / 255.0,
+            g: ((value >> 8) & 0xFF) as f32 / 255.0,
+            b: (value & 0xFF) as f32 / 255.0,
+            a: 1.0,
+        }
+    }
+
+    /// The same, with an explicit alpha.
+    pub const fn hexa(value: u32, a: f32) -> Self {
+        Self {
+            a,
+            ..Self::hex(value)
+        }
+    }
+
     /// The same colour at a different opacity.
     pub fn with_alpha(self, a: f32) -> Self {
         Self {

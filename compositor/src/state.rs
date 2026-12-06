@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
 use smithay::desktop::{PopupManager, Space, Window, WindowSurfaceType};
+use smithay::input::pointer::CursorImageStatus;
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::output::Output;
 use smithay::reexports::calloop::{LoopHandle, LoopSignal};
@@ -176,6 +177,13 @@ pub struct BitUiState {
     /// relying on a cursor theme, so the desktop looks like itself before any
     /// application has started. See `shell::cursor`.
     pub cursor: Cursor,
+    /// What the client under the pointer last asked for: a named shape, its
+    /// own surface of pixels, or nothing at all. See `SeatHandler::cursor_image`.
+    pub cursor_status: CursorImageStatus,
+    /// The pointer BitUI wants regardless of the client, because the pointer
+    /// is over something the compositor owns — a window's resize halo, or its
+    /// controls. `None` when the client under the pointer decides.
+    pub frame_cursor: Option<crate::shell::cursor::Shape>,
     /// The font the compositor draws body text with.
     /// `None` when no font could be found, in which case BitUI draws its
     /// frames without text rather than refusing to start.
@@ -301,6 +309,8 @@ impl BitUiState {
             palette,
             corner_shader: None,
             cursor: Cursor::default(),
+            cursor_status: CursorImageStatus::default_named(),
+            frame_cursor: None,
             font,
             font_strong,
             confirm: None,
@@ -516,6 +526,16 @@ impl SeatHandler for BitUiState {
 
     fn seat_state(&mut self) -> &mut SeatState<Self> {
         &mut self.seat_state
+    }
+
+    /// A client asked for a particular pointer.
+    ///
+    /// Stored rather than acted on: the shape is resolved once a frame in
+    /// `refresh_cursor`, because what BitUI itself wants — a resize arrow
+    /// over a window edge — can outrank what the client under the pointer
+    /// asked for.
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        self.cursor_status = image;
     }
 }
 

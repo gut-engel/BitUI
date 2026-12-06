@@ -81,53 +81,83 @@ impl Palette {
     }
 
     /// The default appearance.
+    ///
+    /// The values are written as hex because that is how they are specified,
+    /// and they are the measured sRGB values of the system they follow rather
+    /// than something approximated by eye. Getting these exactly right is
+    /// most of the difference between a desktop that looks considered and one
+    /// that looks like a theme.
     pub fn light() -> Self {
         Self {
-            // RED is the deepest, most saturated colour on the frame. It is
-            // the one control that can lose work.
-            force_kill: Rgba::new(0.855, 0.263, 0.231, 1.0),
-            close: Rgba::new(0.784, 0.784, 0.796, 1.0),
-            minimize: Rgba::new(0.953, 0.745, 0.310, 1.0),
-            zoom: Rgba::new(0.373, 0.769, 0.341, 1.0),
-            inactive_control: Rgba::grey(0.839),
-            control_ring: Rgba::new(0.0, 0.0, 0.0, 0.10),
-            control_shadow: Rgba::new(0.0, 0.0, 0.0, 0.22),
-            glyph: Rgba::new(0.0, 0.0, 0.0, 0.55),
+            // The traffic lights, at their published values.
+            // BitUI's RED is force-quit rather than close, so it takes the
+            // red; GREY is the fourth control and is BitUI's own, chosen to
+            // sit in the same family without reading as a disabled button.
+            force_kill: Rgba::hex(0xFF5F57),
+            close: Rgba::hex(0xC6CAD1),
+            minimize: Rgba::hex(0xFEBC2E),
+            zoom: Rgba::hex(0x28C840),
+            inactive_control: Rgba::hex(0xD5D5D5),
+            // Barely there. A visible ring is what makes a control look
+            // drawn-on rather than part of the window.
+            control_ring: Rgba::hexa(0x000000, 0.07),
+            control_shadow: Rgba::hexa(0x000000, 0.20),
+            // Unused: each control tints its own symbol, see `glyph_for`.
+            glyph: Rgba::hexa(0x000000, 0.55),
 
-            sheet_edge: Rgba::new(0.0, 0.0, 0.0, 0.16),
-            sheet_top: Rgba::grey(0.961),
-            sheet_bottom: Rgba::grey(0.937),
-            sheet_title: Rgba::grey(0.12),
-            sheet_body: Rgba::grey(0.33),
-            button_face: Rgba::grey(1.0),
-            button_label: Rgba::grey(0.15),
-            accent: Rgba::new(0.039, 0.478, 0.965, 1.0),
-            accent_label: Rgba::grey(1.0),
+            sheet_edge: Rgba::hexa(0x000000, 0.14),
+            // The alert sheet: the system's window background, and its label
+            // colours at the opacities the system uses for primary and
+            // secondary text.
+            sheet_top: Rgba::hex(0xECECEC),
+            sheet_bottom: Rgba::hex(0xE6E6E6),
+            sheet_title: Rgba::hexa(0x000000, 0.85),
+            sheet_body: Rgba::hexa(0x3C3C43, 0.60),
+            button_face: Rgba::hex(0xFFFFFF),
+            button_label: Rgba::hexa(0x000000, 0.85),
+            // System blue.
+            accent: Rgba::hex(0x007AFF),
+            accent_label: Rgba::hex(0xFFFFFF),
         }
     }
 
     pub fn dark() -> Self {
         Self {
-            force_kill: Rgba::new(0.878, 0.286, 0.251, 1.0),
-            close: Rgba::new(0.400, 0.400, 0.416, 1.0),
-            minimize: Rgba::new(0.961, 0.757, 0.325, 1.0),
-            zoom: Rgba::new(0.388, 0.784, 0.357, 1.0),
-            inactive_control: Rgba::grey(0.333),
-            control_ring: Rgba::new(0.0, 0.0, 0.0, 0.22),
-            control_shadow: Rgba::new(0.0, 0.0, 0.0, 0.34),
-            // The symbols stay dark even in dark mode: they sit on the
-            // coloured circles, not on the background.
-            glyph: Rgba::new(0.0, 0.0, 0.0, 0.60),
+            // The traffic lights do not change between appearances; the
+            // window behind them does.
+            force_kill: Rgba::hex(0xFF5F57),
+            close: Rgba::hex(0x7E838B),
+            minimize: Rgba::hex(0xFEBC2E),
+            zoom: Rgba::hex(0x28C840),
+            inactive_control: Rgba::hex(0x565658),
+            control_ring: Rgba::hexa(0x000000, 0.14),
+            control_shadow: Rgba::hexa(0x000000, 0.34),
+            glyph: Rgba::hexa(0x000000, 0.60),
 
-            sheet_edge: Rgba::new(0.0, 0.0, 0.0, 0.55),
-            sheet_top: Rgba::grey(0.188),
-            sheet_bottom: Rgba::grey(0.165),
-            sheet_title: Rgba::grey(0.96),
-            sheet_body: Rgba::grey(0.73),
-            button_face: Rgba::grey(0.31),
-            button_label: Rgba::grey(0.95),
-            accent: Rgba::new(0.039, 0.518, 1.0, 1.0),
-            accent_label: Rgba::grey(1.0),
+            sheet_edge: Rgba::hexa(0x000000, 0.50),
+            sheet_top: Rgba::hex(0x3A3A3C),
+            sheet_bottom: Rgba::hex(0x2C2C2E),
+            sheet_title: Rgba::hexa(0xFFFFFF, 0.85),
+            sheet_body: Rgba::hexa(0xEBEBF5, 0.60),
+            button_face: Rgba::hex(0x545458),
+            button_label: Rgba::hexa(0xFFFFFF, 0.85),
+            accent: Rgba::hex(0x0A84FF),
+            accent_label: Rgba::hex(0xFFFFFF),
+        }
+    }
+
+    /// The colour of the symbol inside a control.
+    ///
+    /// Not black on every button: each symbol is a dark, saturated version of
+    /// the button's own hue, so the × on GREY and the square on RED read as
+    /// belonging to the thing they are drawn on. Flat black symbols are the
+    /// single clearest tell of a cheap imitation of this control set.
+    pub fn glyph_for(&self, control: Control) -> Rgba {
+        match control {
+            Control::ForceKill => Rgba::hexa(0x4D0000, 0.72),
+            Control::Close => Rgba::hexa(0x1F2429, 0.60),
+            Control::Minimize => Rgba::hexa(0x5A3A00, 0.72),
+            Control::Zoom => Rgba::hexa(0x0A4D0A, 0.72),
         }
     }
 
@@ -221,7 +251,15 @@ fn paint_control(
     canvas.stroke_circle(cx, cy, radius, 1.0, palette.control_ring);
 
     if state.pointer_over {
-        paint_glyph(canvas, control, cx, cy, radius, palette.glyph);
+        let glyph = if state.focused {
+            palette.glyph_for(control)
+        } else {
+            // An unfocused window's controls are all one grey, so a hue-tinted
+            // symbol on them would be the only colour left and would draw the
+            // eye to the wrong window.
+            palette.glyph
+        };
+        paint_glyph(canvas, control, cx, cy, radius, glyph);
     }
 }
 

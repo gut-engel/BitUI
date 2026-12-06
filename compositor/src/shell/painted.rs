@@ -57,6 +57,12 @@ impl<K: PartialEq + Clone> Painted<K> {
         }
     }
 
+    /// What the buffer currently holds a painting of, or `None` when nothing
+    /// has been painted into it yet.
+    pub fn key(&self) -> Option<&K> {
+        self.painted.as_ref()
+    }
+
     /// Repaint if `key` differs from what is already in the buffer, or if the
     /// size changed. Returns `true` when a repaint actually happened, which is
     /// what the tests assert on.

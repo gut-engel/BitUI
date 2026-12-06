@@ -41,6 +41,8 @@ run_inside() {
   QT_QPA_PLATFORM=wayland \
   GDK_BACKEND=wayland \
   MALLOC_ARENA_MAX=2 \
+  MOZ_ENABLE_WAYLAND=1 \
+  GTK_CSD=0 \
     setsid "$@" >>"$LOG" 2>&1 &
 }
 
@@ -48,7 +50,7 @@ if [[ $# -gt 0 ]]; then
   apps=("$@")
 else
   apps=()
-  for candidate in ghostty foot alacritty kitty nautilus gedit; do
+  for candidate in zen-browser ghostty foot alacritty kitty nautilus gedit; do
     command -v "$candidate" >/dev/null && apps+=("$candidate")
     (( ${#apps[@]} >= 2 )) && break
   done

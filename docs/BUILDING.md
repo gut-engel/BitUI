@@ -115,6 +115,11 @@ screenshot feature — that is M7.
 **Surfaces, without starting anything.** Setting `BITUI_REFERENCE_IMAGES` while
 running the tests drops each painted surface there as a PPM:
 
+`BITUI_REFERENCE_CURSOR_HEIGHT=<pixels>` renders the pointers at a size other
+than the configured one. A pointer is nineteen pixels tall, which is too small
+to judge a shape by; rendering the same drawings at 120 shows whether an
+outline crosses itself or a corner is being clipped.
+
 ```sh
 BITUI_REFERENCE_IMAGES=/tmp/bitui-ref cargo test
 ```

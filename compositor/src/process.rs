@@ -341,6 +341,29 @@ pub fn binary_in_path(name: &str) -> Option<PathBuf> {
 /// what makes the process-group fallback in [`resolve_target`] safe: without
 /// it the application would share the compositor's process group, and
 /// force-killing "the application's group" would kill the desktop.
+/// Environment that tells a toolkit not to draw its own window decorations.
+///
+/// BitUI refuses client-side decorations over `xdg-decoration` (see
+/// `shell::decoration`), but a toolkit that has already decided to draw its
+/// own chrome does not always ask. These are the switches those toolkits
+/// actually read:
+///
+/// * `GTK_CSD=0` — GTK 3 stops drawing its own header bar and title bar.
+///
+/// **Firefox and its forks are deliberately not in this list.** Setting
+/// `MOZ_GTK_TITLEBAR_DECORATION` makes them draw an imitation of a system
+/// title bar — a strip with the window title centred in it — which on a
+/// desktop that has no title bars at all is the worst possible outcome. Left
+/// alone they put their tab strip at the top of the window and draw no title
+/// bar, which is what BitUI wants: the four controls then float over the tab
+/// strip, the way they do on the desktop this follows. A browser's internal
+/// chrome is the browser's, and no compositor setting reaches it.
+///
+/// Set on every application BitUI launches, and overridable by the user's own
+/// environment, because an application that genuinely needs its own chrome is
+/// a bug report rather than something to make unfixable.
+const DECORATION_ENV: [(&str, &str); 1] = [("GTK_CSD", "0")];
+
 pub fn launch(
     command: &[String],
     unit_name: Option<&str>,
@@ -366,6 +389,11 @@ pub fn launch(
 
     let mut cmd = std::process::Command::new(&program);
     cmd.args(&args);
+    for (key, value) in DECORATION_ENV {
+        cmd.env(key, value);
+    }
+    // The caller's environment last, so a user who sets one of the variables
+    // above in their own session wins over BitUI's default.
     for (key, value) in env {
         cmd.env(key, value);
     }

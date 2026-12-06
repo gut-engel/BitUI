@@ -36,6 +36,7 @@ use smithay::wayland::shell::xdg::SurfaceCachedState;
 use crate::shell::confirm::ConfirmButton;
 use crate::shell::grab::{MoveGrab, ResizeGrab};
 use crate::shell::controls::geometry::{Control, FrameHit};
+use crate::shell::cursor::Shape;
 use crate::state::BitUiState;
 
 /// The left and right mouse buttons, as Linux input reports them.
@@ -78,6 +79,7 @@ impl BitUiState {
                 dialog.appearance.hovered = hovered;
             }
             self.clear_controls_hover(None);
+            self.frame_cursor = Some(Shape::Arrow);
             return true;
         }
 
@@ -85,6 +87,10 @@ impl BitUiState {
             Some((window, hovered)) => {
                 self.set_controls_hover(&window, true, hovered);
                 self.clear_controls_hover(Some(&window));
+                // The controls are BitUI's, so the pointer over them is too:
+                // the plain arrow, never whatever the application beneath
+                // them happens to be asking for.
+                self.frame_cursor = hovered.is_some().then_some(Shape::Arrow);
                 // Near the controls the symbols appear, but only a point on a
                 // control is actually BitUI's: everywhere else in that corner
                 // the application keeps its pointer.
@@ -94,7 +100,11 @@ impl BitUiState {
                 self.clear_controls_hover(None);
                 // The resize halo is BitUI's too, but it sits in the gap
                 // between windows where no client is listening anyway, so the
-                // pointer is not taken from clients for it.
+                // pointer is not taken from clients for it — only the shape
+                // is, which is the whole point of a halo you cannot see.
+                self.frame_cursor = self
+                    .resize_halo_under(point)
+                    .map(|(_, edges)| Shape::for_resize(edges));
                 false
             }
         }

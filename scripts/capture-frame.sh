@@ -46,7 +46,10 @@ trap cleanup EXIT INT TERM
 
 # The capture frame is late enough that a client started after the compositor
 # has mapped its window and drawn into it.
-BITUI_CAPTURE="$PPM,180" setsid "$COMPOSITOR" >"$LOG" 2>&1 &
+# Which frame to grab. The default is three seconds in, which is plenty for a
+# test client; a real application that takes a while to start needs more, so
+# BITUI_CAPTURE_FRAME overrides it.
+BITUI_CAPTURE="$PPM,${BITUI_CAPTURE_FRAME:-180}" setsid "$COMPOSITOR" >"$LOG" 2>&1 &
 PGID=$!
 
 SOCKET=""

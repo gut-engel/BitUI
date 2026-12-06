@@ -286,8 +286,31 @@ joints, a definite outline and a soft close shadow, in the current idiom rather
 than the hard-edged arrow of twenty years ago. It inverts in dark mode, because
 a dark pointer on a dark window is as invisible as a white one on a page.
 
-Cursor themes and client-set pointers (the I-beam over text, the resize arrow
-over a split view) are M1's remaining pointer work.
+BitUI draws ten silhouettes, one per job rather than one per protocol name:
+the arrow, an I-beam, a pointing hand, four double-headed resize arrows, a
+four-way move arrow, a crosshair, and a barred circle. Every `cursor-shape`
+name a client can ask for maps onto one of those, and a name with no drawing
+of its own falls back to the arrow — a pointer that is occasionally too
+generic beats one that is missing.
+
+Which one is drawn is decided in this order:
+
+1. **BitUI's own**, when the pointer is over something the compositor owns.
+   The invisible resize halo around a window shows the arrow for the edge it
+   would drag; the window controls show the plain arrow. This outranks the
+   client, because at those points the user is not pointing at the client's
+   content at all.
+2. **The client's**, through `wl_pointer.set_cursor`. A named shape is drawn
+   in BitUI's style. A client that hands over a *surface* of its own pixels —
+   a paint program's brush, a game's reticle — gets that surface shown as-is:
+   a custom pointer is the application's own artwork and is not BitUI's to
+   replace. A client may also hide the pointer entirely.
+
+A client cannot hide the pointer while it is over a window edge or a control,
+for the same reason it cannot take the controls away.
+
+Cursor *themes* — loading someone else's artwork from `~/.icons` — remain
+unimplemented, and are the last of M1's pointer work.
 
 ---
 

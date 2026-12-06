@@ -16,6 +16,7 @@ use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::AsRenderElements;
 use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
 use smithay::desktop::layer_map_for_output;
 use smithay::output::Output;
 use smithay::utils::Scale;
@@ -57,11 +58,43 @@ pub fn output_elements(
     // 0. The pointer, in front of absolutely everything — including the modal
     //    dialog, because a pointer that can go behind something is a pointer
     //    the user loses.
-    if let Some(element) = state
-        .cursor
-        .element(renderer, state.pointer_location.to_physical(scale))
-    {
-        elements.push(BitUiRenderElement::Painted(element));
+    //
+    //    Either BitUI's own drawing, or the client's surface when it has set
+    //    one of its own, or nothing when the client has hidden the pointer.
+    //    A client's custom pointer is its own artwork — a paint program's
+    //    brush, a game's reticle — and BitUI shows it rather than replacing
+    //    it with an arrow.
+    let pointer = state.pointer_location.to_physical(scale);
+    if state.draws_own_cursor() {
+        if let Some(element) = state.cursor.element(renderer, pointer) {
+            elements.push(BitUiRenderElement::Painted(element));
+        }
+    } else if let CursorImageStatus::Surface(surface) = &state.cursor_status {
+        // The client's own hotspot, which it set with `set_cursor` and may
+        // move again on any commit.
+        let hotspot = smithay::wayland::compositor::with_states(surface, |states| {
+            states
+                .data_map
+                .get::<CursorImageSurfaceData>()
+                .map(|data| data.lock().unwrap().hotspot)
+                .unwrap_or_default()
+        });
+        let location = pointer - hotspot.to_f64().to_physical(scale);
+        elements.extend(
+            smithay::backend::renderer::element::surface::render_elements_from_surface_tree::<
+                _,
+                WaylandSurfaceRenderElement<GlesRenderer>,
+            >(
+                renderer,
+                surface,
+                location.to_i32_round(),
+                Scale::from(scale),
+                1.0,
+                smithay::backend::renderer::element::Kind::Cursor,
+            )
+            .into_iter()
+            .map(BitUiRenderElement::Surface),
+        );
     }
 
     // 1. The confirmation dialog, above everything else. It is modal, and it
