@@ -1,13 +1,8 @@
-//! Software drawing, for the few surfaces the compositor paints itself.
+//! Software drawing, re-exported from the `bitui-draw` crate.
 //!
-//! * [`canvas`] — a premultiplied Argb8888 surface with antialiased primitives
-//! * [`text`] — a small glyph rasteriser and cache
-//!
-//! BitUI's compositor has no toolkit, by design: pulling one in for four
-//! circles and a confirmation dialog would cost more memory than the whole
-//! compositor is budgeted (ARCHITECTURE.md §11). What it draws is small
-//! enough to draw by hand, and everything here is painted once into a buffer
-//! that is then uploaded and cached — never redrawn per frame.
+//! The code moved out of the compositor when Settings became a process of
+//! its own: both draw their own surfaces, and both must do it the same way
+//! or BitUI ends up with two looks. The module stays here, as the path the
+//! rest of the compositor already uses.
 
-pub mod canvas;
-pub mod text;
+pub use bitui_draw::{canvas, text};

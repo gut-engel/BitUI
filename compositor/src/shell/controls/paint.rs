@@ -22,7 +22,6 @@
 //! appearance work in M8 has one place to change and dark mode is not bolted
 //! on later.
 
-use smithay::utils::{Logical, Point, Rectangle, Size};
 
 use super::geometry::{button_circle, Control, Metrics};
 use crate::config::Theme;
@@ -31,18 +30,22 @@ use crate::shell::draw::canvas::{round_corners, Canvas, Rgba};
 /// Every colour the frame and the dialog use.
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
-    /// The four controls, in BitUI order.
-    pub force_kill: Rgba,
+    /// The three controls, in BitUI order.
     pub close: Rgba,
     pub minimize: Rgba,
     pub zoom: Rgba,
-    /// What all four become when the window is not focused.
+    /// The ring that fills around RED while it is held down, and the colour
+    /// RED itself deepens to as the hold completes. Darker than RED and
+    /// unmistakably the same hue: this is the same button doing something
+    /// more serious, not a different button.
+    pub force_kill: Rgba,
+    /// What all three become when the window is not focused.
     pub inactive_control: Rgba,
-    /// The notch the controls sit on: its face, the hairline round its free
-    /// edges, and the shadow it casts on the application below.
+    /// The notch the controls sit on, used only until the window's own edge
+    /// colour has been read out of the frame. There is no outline and no
+    /// shadow colour beside it: the notch is a continuation of the window,
+    /// and either of those would draw the boundary it exists to erase.
     pub notch: Rgba,
-    pub notch_edge: Rgba,
-    pub notch_shadow: Rgba,
     /// The faint ring just inside a control's edge, which stops a pale one
     /// dissolving into a pale background.
     pub control_ring: Rgba,
@@ -69,6 +72,7 @@ pub struct Palette {
     /// The accent colour, used to fill the default button.
     pub accent: Rgba,
     pub accent_label: Rgba,
+
 }
 
 impl Default for Palette {
@@ -78,11 +82,19 @@ impl Default for Palette {
 }
 
 impl Palette {
-    pub fn for_theme(theme: Theme) -> Self {
-        match theme {
-            Theme::Light => Self::light(),
-            Theme::Dark => Self::dark(),
+    /// The palette for an appearance that has already been resolved —
+    /// Automatic included, which is why this takes a `bool` and not a
+    /// [`Theme`] (see `BitUiState::desktop_is_dark`).
+    pub fn for_dark(dark: bool) -> Self {
+        if dark {
+            Self::dark()
+        } else {
+            Self::light()
         }
+    }
+
+    pub fn for_theme(theme: Theme) -> Self {
+        Self::for_dark(matches!(theme, Theme::Dark))
     }
 
     /// The default appearance.
@@ -95,13 +107,11 @@ impl Palette {
     pub fn light() -> Self {
         Self {
             // The traffic lights, at their published values.
-            // BitUI's RED is force-quit rather than close, so it takes the
-            // red; GREY is the fourth control and is BitUI's own, chosen to
-            // sit in the same family without reading as a disabled button.
-            force_kill: Rgba::hex(0xFF5F57),
-            close: Rgba::hex(0xC6CAD1),
+            close: Rgba::hex(0xFF5F57),
             minimize: Rgba::hex(0xFEBC2E),
             zoom: Rgba::hex(0x28C840),
+            // RED, held: the same hue with the light taken out of it.
+            force_kill: Rgba::hex(0x8C1008),
             inactive_control: Rgba::hex(0xD5D5D5),
             // Barely there. A visible ring is what makes a control look
             // drawn-on rather than part of the window.
@@ -114,8 +124,6 @@ impl Palette {
             // window background so it reads as a surface in front of the
             // application rather than as part of it.
             notch: Rgba::hex(0xF2F2F4),
-            notch_edge: Rgba::hexa(0x000000, 0.10),
-            notch_shadow: Rgba::hexa(0x000000, 0.30),
 
             sheet_edge: Rgba::hexa(0x000000, 0.14),
             // The alert sheet: the system's window background, and its label
@@ -130,6 +138,7 @@ impl Palette {
             // System blue.
             accent: Rgba::hex(0x007AFF),
             accent_label: Rgba::hex(0xFFFFFF),
+
         }
     }
 
@@ -137,18 +146,16 @@ impl Palette {
         Self {
             // The traffic lights do not change between appearances; the
             // window behind them does.
-            force_kill: Rgba::hex(0xFF5F57),
-            close: Rgba::hex(0x7E838B),
+            close: Rgba::hex(0xFF5F57),
             minimize: Rgba::hex(0xFEBC2E),
             zoom: Rgba::hex(0x28C840),
+            force_kill: Rgba::hex(0x8C1008),
             inactive_control: Rgba::hex(0x565658),
             control_ring: Rgba::hexa(0x000000, 0.14),
             control_shadow: Rgba::hexa(0x000000, 0.34),
             glyph: Rgba::hexa(0x000000, 0.60),
 
             notch: Rgba::hex(0x1F1F21),
-            notch_edge: Rgba::hexa(0xFFFFFF, 0.08),
-            notch_shadow: Rgba::hexa(0x000000, 0.55),
 
             sheet_edge: Rgba::hexa(0x000000, 0.50),
             sheet_top: Rgba::hex(0x3A3A3C),
@@ -159,19 +166,19 @@ impl Palette {
             button_label: Rgba::hexa(0xFFFFFF, 0.85),
             accent: Rgba::hex(0x0A84FF),
             accent_label: Rgba::hex(0xFFFFFF),
+
         }
     }
 
     /// The colour of the symbol inside a control.
     ///
     /// Not black on every button: each symbol is a dark, saturated version of
-    /// the button's own hue, so the × on GREY and the square on RED read as
-    /// belonging to the thing they are drawn on. Flat black symbols are the
-    /// single clearest tell of a cheap imitation of this control set.
+    /// the button's own hue, so the × on RED reads as belonging to the thing
+    /// it is drawn on. Flat black symbols are the single clearest tell of a
+    /// cheap imitation of this control set.
     pub fn glyph_for(&self, control: Control) -> Rgba {
         match control {
-            Control::ForceKill => Rgba::hexa(0x4D0000, 0.72),
-            Control::Close => Rgba::hexa(0x1F2429, 0.60),
+            Control::Close => Rgba::hexa(0x4D0000, 0.72),
             Control::Minimize => Rgba::hexa(0x5A3A00, 0.72),
             Control::Zoom => Rgba::hexa(0x0A4D0A, 0.72),
         }
@@ -179,7 +186,6 @@ impl Palette {
 
     pub fn control(&self, control: Control) -> Rgba {
         match control {
-            Control::ForceKill => self.force_kill,
             Control::Close => self.close,
             Control::Minimize => self.minimize,
             Control::Zoom => self.zoom,
@@ -201,9 +207,58 @@ pub struct ControlsState {
     pub pressed: Option<Control>,
     /// Whether to draw the notch behind the controls.
     pub notch: bool,
-    /// The window's own corner radius, so the notch can follow the corner it
-    /// hangs from. Part of the state because changing it must repaint.
+    /// The window's own corner radius, so the notch can carry the corner the
+    /// window no longer draws. Part of the state because changing it must
+    /// repaint.
     pub corner_radius: i32,
+    /// How far the notch has slid out from behind the window's top edge, in
+    /// thirty-seconds. Quantised because this is a repaint key, and a float
+    /// would repaint on every frame of an animation that has already
+    /// finished — and because `f32` has no `Eq`.
+    pub reveal: u8,
+    /// How far through a force-quit hold RED is, in thirty-seconds. Zero
+    /// unless RED is being held down.
+    pub hold: u8,
+    /// Whether the notch is docked into the menu bar
+    /// ([`BitUiState::docks_notch`](crate::state::BitUiState::docks_notch)).
+    /// A docked notch reaches the top of the screen, where a rounded corner
+    /// would be a notch in the screen rather than in the bar, so it squares
+    /// its top corners off and keeps only the fillet where it meets the
+    /// window.
+    pub docked: bool,
+    /// The colour of the window's top edge, sampled from the rendered frame,
+    /// so the notch continues the window rather than sitting on it.
+    ///
+    /// Quantised to eight bits a channel, which is the precision it was
+    /// sampled at: as the repaint key it also means a window whose edge
+    /// shifts imperceptibly does not repaint.
+    pub face: Option<Rgba8>,
+}
+
+/// An opaque colour at the precision a framebuffer stores one, so it can be
+/// compared exactly and used as part of a repaint key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rgba8 {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl Rgba8 {
+    pub fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+}
+
+impl From<Rgba8> for Rgba {
+    fn from(c: Rgba8) -> Self {
+        Rgba::new(
+            c.r as f32 / 255.0,
+            c.g as f32 / 255.0,
+            c.b as f32 / 255.0,
+            1.0,
+        )
+    }
 }
 
 /// Paint the controls into `canvas`, which must be [`Metrics::overlay_size`].
@@ -218,12 +273,48 @@ pub fn paint_controls(
     state: &ControlsState,
 ) {
     canvas.clear();
+    if state.reveal == 0 {
+        // Hidden: the window is nothing but the application. Nothing is
+        // drawn at all rather than drawn transparent, so a hidden overlay
+        // costs the compositing pass nothing.
+        return;
+    }
+
+    // Everything below is painted as though the notch were fully out, and
+    // then slid back down into the window's top edge by however far it has
+    // still to travel. The bottom of the buffer *is* the window's top edge,
+    // so the part that has not come out yet is clipped away for free, and
+    // the notch appears to grow out of the window rather than to fly in.
+    let progress = reveal_fraction(state.reveal);
+    canvas.shift_down(super::reveal_shift(metrics.height, progress));
+    canvas.set_alpha(progress);
+
     if state.notch {
         paint_notch(canvas, metrics, palette, state);
     }
     for control in Control::ORDER {
         paint_control(canvas, metrics, palette, state, control);
     }
+
+    canvas.shift_down(0);
+    canvas.set_alpha(1.0);
+}
+
+/// The number of steps the two animated values are quantised to.
+///
+/// Thirty-two is fine enough that neither the slide nor the hold ring steps
+/// visibly, and coarse enough that an animation cannot ask for a repaint
+/// twice in the same frame.
+pub const STEPS: u8 = 32;
+
+/// Quantise an animation's progress for [`ControlsState`].
+pub fn steps(progress: f32) -> u8 {
+    (progress.clamp(0.0, 1.0) * STEPS as f32).round() as u8
+}
+
+/// ...and back, for the painter.
+fn reveal_fraction(steps: u8) -> f32 {
+    steps.min(STEPS) as f32 / STEPS as f32
 }
 
 /// The notch: the surface the four controls sit on.
@@ -237,15 +328,28 @@ pub fn paint_controls(
 /// of the window — the four controls land on top of working controls of the
 /// application's own, and both become hard to read and hard to hit.
 ///
-/// Reserving a strip across the window would fix it and would be a titlebar,
-/// which is the thing BitUI does not have. The notch is the narrow version:
-/// it covers only the corner the controls actually occupy, it hangs from the
-/// window's top-left corner and follows that corner's radius, and the rest of
-/// the window's top edge is untouched.
+/// # It is an extension of the window, not a thing attached to it
 ///
-/// It is opaque on purpose. A translucent scrim would leave the application's
-/// pixels showing faintly through the controls, which is the problem rather
-/// than a softer version of it.
+/// Three decisions, all of them about continuity, and all of them load-bearing:
+///
+/// 1. **It sits above the window's top edge, not over its content.** The
+///    application loses no pixels at all; it is moved down instead, and the
+///    notch occupies space that was desktop. This is what stops it
+///    interfering.
+/// 2. **Nothing is rounded where it meets the window.** The left edge runs
+///    straight down into the window's left edge. The window's own top-left
+///    corner is left square and the notch supplies the rounded one, so there
+///    is one corner there rather than two. Where the notch's right edge
+///    rejoins the top of the window the curve is *concave* — it flares out
+///    into the window instead of curling away from it, which is the whole
+///    difference between a shape grown out of the window and one stuck onto
+///    it.
+/// 3. **Its colour is the window's own**, sampled from the top edge
+///    underneath it, so there is no seam to see. The theme colour is only
+///    the fallback for a window not yet sampled.
+///
+/// There is no shadow and no outline for the same reason: both would draw
+/// the boundary this is trying to erase.
 fn paint_notch(
     canvas: &mut Canvas<'_>,
     metrics: &Metrics,
@@ -254,43 +358,32 @@ fn paint_notch(
 ) {
     let rect = metrics.notch_rect();
     let (w, h) = (rect.size.w as f32, rect.size.h as f32);
-    // The top-left follows the window's own corner. The top-right is square:
-    // that edge is the window's top edge, and the notch is cut off by it
-    // rather than curving away from it — which is what makes the shape read
-    // as a notch rather than as a floating tab.
-    let top_left = metrics.corner_radius_for(state.corner_radius) as f32;
-    let bottom = metrics.notch_corner as f32;
+    let fillet = metrics.notch_fillet as f32;
+    let corner = if state.docked {
+        0.0
+    } else {
+        metrics.corner_radius_for(state.corner_radius) as f32
+    };
+
+    // Clockwise from the top-left. The last two points run along the
+    // window's top edge, where the notch and the window become one surface
+    // and the boundary is never drawn.
     let outline = round_corners(
-        &[(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)],
-        &[top_left, 0.0, bottom, bottom],
+        &[
+            (0.0, 0.0),
+            (w, 0.0),
+            (w, h),
+            (w + fillet, h),
+            (0.0, h),
+        ],
+        // The two top corners are the window's own radius. The third is the
+        // concave fillet: `round_corners` curves a reflex vertex inwards, so
+        // the same call that rounds a corner off hollows this one out.
+        &[corner, corner, fillet, 0.0, 0.0],
     );
 
-    // A soft shadow below it, so the notch sits over the application rather
-    // than looking like a hole cut in it.
-    for (drop, alpha) in [(2.4, 0.30), (1.4, 0.35), (0.6, 0.35)] {
-        let shadow = palette.notch_shadow;
-        let offset: Vec<(f32, f32)> = outline
-            .iter()
-            .map(|(x, y)| (*x, *y + drop))
-            .collect();
-        canvas.fill_polygon(&offset, shadow.with_alpha(shadow.a * alpha));
-    }
-
-    canvas.fill_polygon(&outline, palette.notch);
-
-    // A hairline along the free edges. Without it the notch and a window of a
-    // similar colour merge into one shape and the controls look like they are
-    // floating in nothing.
-    for pair in 0..outline.len() {
-        let (x0, y0) = outline[pair];
-        let (x1, y1) = outline[(pair + 1) % outline.len()];
-        // Not along the top edge: there the notch meets the window's own
-        // edge, and a line there would read as a seam.
-        if y0 <= 0.5 && y1 <= 0.5 {
-            continue;
-        }
-        canvas.stroke_line(x0, y0, x1, y1, 1.0, palette.notch_edge);
-    }
+    let face = state.face.map(Rgba::from).unwrap_or(palette.notch);
+    canvas.fill_polygon(&outline, face);
 }
 
 /// One control: a contact shadow, a matte circle, a faint inner ring, and its
@@ -316,15 +409,21 @@ fn paint_control(
     };
 
     // On the desktop this follows, hovering reveals the symbols and leaves the
-    // circles alone. BitUI adds a slight shift under the pointer as well: with
-    // four controls rather than three, and one of them destructive, knowing
-    // exactly which one is under the cursor is worth more than the purity of
-    // the original.
+    // circles alone. BitUI adds a slight shift under the pointer as well:
+    // knowing exactly which control is under the cursor is worth more than
+    // the purity of the original, and RED does something irreversible when
+    // it is held.
     if state.hovered == Some(control) {
         base = base.lighten(0.10);
     }
     if state.pressed == Some(control) {
         base = base.darken(0.18);
+    }
+    // RED, held: it deepens as the hold goes on, so the button itself says
+    // what is about to happen rather than only the ring around it.
+    let hold = hold_fraction(state.hold).filter(|_| control == Control::Close);
+    if let Some(progress) = hold {
+        base = base.mix(palette.force_kill, progress * 0.85);
     }
 
     // The contact shadow, first: two soft rings a little below the circle,
@@ -352,15 +451,38 @@ fn paint_control(
         };
         paint_glyph(canvas, control, cx, cy, radius, glyph);
     }
+
+    // The hold, drawn as a ring filling clockwise around RED. It is outside
+    // the control rather than over it so that the × stays readable the whole
+    // way through: the gesture is still a close until the moment it is not.
+    if let Some(progress) = hold {
+        canvas.stroke_arc(
+            cx,
+            cy,
+            radius + 2.5,
+            0.0,
+            std::f32::consts::TAU * progress,
+            2.0,
+            palette.force_kill,
+        );
+    }
+}
+
+/// How far through a hold RED is, or `None` when it is not being held.
+fn hold_fraction(steps: u8) -> Option<f32> {
+    (steps > 0).then(|| steps.min(STEPS) as f32 / STEPS as f32)
 }
 
 /// The symbol inside a control.
 ///
 /// Deliberately not four variations on a cross: RED and GREY sit next to each
 /// other and do very different things, so they get plainly different symbols.
-/// A filled square is the universal "stop this process"; the cross is "close
-/// this window". GREEN carries the two outward arrowheads a modern zoom
-/// control has, and YELLOW the minimize bar.
+/// RED carries the cross — "close this window" — and keeps it while it is
+/// held down to force-quit: the ring that fills around it is what says the
+/// hold is working, and swapping the symbol half way through a gesture would
+/// say the button had become a different button. GREEN carries the two
+/// outward arrowheads a modern zoom control has, and YELLOW the minimize
+/// bar.
 fn paint_glyph(
     canvas: &mut Canvas<'_>,
     control: Control,
@@ -376,19 +498,7 @@ fn paint_glyph(
     let reach = radius * 0.40;
 
     match control {
-        // RED: a filled square. Stop.
-        Control::ForceKill => {
-            let half = radius * 0.26;
-            let rect: Rectangle<i32, Logical> = Rectangle::new(
-                Point::from(((cx - half).round() as i32, (cy - half).round() as i32)),
-                Size::from((
-                    (half * 2.0).round().max(1.0) as i32,
-                    (half * 2.0).round().max(1.0) as i32,
-                )),
-            );
-            canvas.fill_rect(rect, colour);
-        }
-        // GREY: a cross. Close.
+        // RED: a cross. Close.
         Control::Close => {
             canvas.stroke_line(
                 cx - reach,
@@ -437,6 +547,7 @@ fn paint_glyph(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smithay::utils::{Point, Rectangle};
     use crate::shell::controls::geometry::button_hit;
     use crate::shell::draw::canvas::BYTES_PER_PIXEL;
 
@@ -475,6 +586,12 @@ mod tests {
             pressed: None,
             notch: false,
             corner_radius: 10,
+            docked: false,
+            // Fully out and not being held: the resting state of a window
+            // whose controls the pointer has just reached.
+            reveal: STEPS,
+            hold: 0,
+            face: None,
         }
     }
 
@@ -587,16 +704,40 @@ mod tests {
     }
 
     #[test]
-    fn both_palettes_keep_the_four_controls_apart() {
-        // Telling RED from GREY matters more here than anywhere else on the
-        // desktop: they are adjacent and one of them destroys work.
+    fn both_palettes_keep_the_three_controls_apart() {
+        // Three buttons a few pixels apart, one of which closes a window.
         for (name, palette) in [("light", Palette::light()), ("dark", Palette::dark())] {
-            let red = palette.force_kill;
-            let grey = palette.close;
-            let distance = (red.r - grey.r).abs() + (red.g - grey.g).abs() + (red.b - grey.b).abs();
+            let colours = [
+                ("RED", palette.close),
+                ("YELLOW", palette.minimize),
+                ("GREEN", palette.zoom),
+            ];
+            for (i, (first, a)) in colours.iter().enumerate() {
+                for (second, b) in &colours[i + 1..] {
+                    let distance = (a.r - b.r).abs() + (a.g - b.g).abs() + (a.b - b.b).abs();
+                    assert!(
+                        distance > 0.5,
+                        "the {name} palette's {first} and {second} are too close: {distance}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_held_red_is_darker_than_red_but_still_red() {
+        // The hold has to read as the same button getting serious. A colour
+        // that was no longer red would read as a different control.
+        for (name, palette) in [("light", Palette::light()), ("dark", Palette::dark())] {
+            let red = palette.close;
+            let held = palette.force_kill;
             assert!(
-                distance > 0.5,
-                "the {name} palette's RED and GREY are too close: {distance}"
+                held.r < red.r,
+                "the {name} palette's held RED is not darker"
+            );
+            assert!(
+                held.r > held.g * 2.0 && held.r > held.b * 2.0,
+                "the {name} palette's held RED is no longer red: {held:?}"
             );
         }
     }
@@ -639,7 +780,7 @@ mod tests {
         let mut surface = surface(&metrics);
         paint(&mut surface, &metrics, &state());
 
-        let (red_x, red_y) = centre_of(&metrics, Control::ForceKill);
+        let (red_x, red_y) = centre_of(&metrics, Control::Close);
         let red = surface.pixel(red_x, red_y);
         assert!(
             red.r > red.g + 0.2 && red.r > red.b + 0.2,
@@ -653,16 +794,11 @@ mod tests {
             "the rightmost control is not green: {green:?}"
         );
 
-        let (grey_x, grey_y) = centre_of(&metrics, Control::Close);
-        let grey = surface.pixel(grey_x, grey_y);
-        let spread = grey.r.max(grey.g).max(grey.b) - grey.r.min(grey.g).min(grey.b);
-        assert!(spread < 0.08, "the second control is not grey: {grey:?}");
-
         let (yellow_x, yellow_y) = centre_of(&metrics, Control::Minimize);
         let yellow = surface.pixel(yellow_x, yellow_y);
         assert!(
             yellow.r > 0.6 && yellow.g > 0.45 && yellow.b < 0.5,
-            "the third control is not yellow: {yellow:?}"
+            "the middle control is not yellow: {yellow:?}"
         );
     }
 
@@ -677,7 +813,7 @@ mod tests {
         let mut unfocused_surface = surface(&metrics);
         paint(&mut unfocused_surface, &metrics, &unfocused);
 
-        let (x, y) = centre_of(&metrics, Control::ForceKill);
+        let (x, y) = centre_of(&metrics, Control::Close);
         let active = focused_surface.pixel(x, y);
         let inactive = unfocused_surface.pixel(x, y);
         let spread = |c: Rgba| c.r.max(c.g).max(c.b) - c.r.min(c.g).min(c.b);
@@ -706,7 +842,7 @@ mod tests {
             "hovering GREEN did not change it"
         );
 
-        let (red_x, red_y) = centre_of(&metrics, Control::ForceKill);
+        let (red_x, red_y) = centre_of(&metrics, Control::Close);
         assert_eq!(
             plain.pixel(red_x, red_y),
             hovered_surface.pixel(red_x, red_y),
@@ -721,11 +857,11 @@ mod tests {
         paint(&mut plain, &metrics, &state());
 
         let mut pressed = state();
-        pressed.pressed = Some(Control::ForceKill);
+        pressed.pressed = Some(Control::Close);
         let mut pressed_surface = surface(&metrics);
         paint(&mut pressed_surface, &metrics, &pressed);
 
-        let (x, y) = centre_of(&metrics, Control::ForceKill);
+        let (x, y) = centre_of(&metrics, Control::Close);
         let before = plain.pixel(x, y);
         let after = pressed_surface.pixel(x, y);
         assert!(
@@ -875,7 +1011,7 @@ mod tests {
                 "controls-hovered",
                 ControlsState {
                     pointer_over: true,
-                    hovered: Some(Control::ForceKill),
+                    hovered: Some(Control::Close),
                     ..state()
                 },
             ),
@@ -963,26 +1099,228 @@ mod tests {
         );
     }
 
-    /// Nothing may be painted outside the notch's own width: the overlay
-    /// buffer is only as wide as the notch, and anything at its right edge
-    /// would be a hard vertical line down the middle of the window.
+    /// The resting state of a window: the controls are not there at all.
     #[test]
-    fn nothing_is_painted_below_the_notch_but_its_shadow() {
+    fn a_window_at_rest_has_nothing_painted_over_it() {
         let metrics = Metrics::new(28);
-        let size = metrics.overlay_size();
+        let mut painted = surface(&metrics);
+        paint(
+            &mut painted,
+            &metrics,
+            &ControlsState {
+                reveal: 0,
+                ..notched()
+            },
+        );
+        let mut ink = 0;
+        for y in 0..metrics.overlay_size().h {
+            for x in 0..metrics.overlay_size().w {
+                if painted.pixel(x, y).a > 0.0 {
+                    ink += 1;
+                }
+            }
+        }
+        assert_eq!(ink, 0, "a hidden overlay painted {ink} pixels");
+    }
+
+    /// Half way out: the notch is below where it ends up and fading in, and
+    /// the bottom of it is still flush with the window's own top edge.
+    #[test]
+    fn a_half_revealed_notch_is_lower_and_fainter_than_a_finished_one() {
+        let metrics = Metrics::new(28);
+        let half = ControlsState {
+            reveal: STEPS / 2,
+            ..notched()
+        };
+        let mut painted = surface(&metrics);
+        paint(&mut painted, &metrics, &half);
+
+        let x = metrics.notch_rect().size.w / 2;
+        let top = painted.pixel(x, 0);
+        assert_eq!(
+            top.a, 0.0,
+            "the top of the notch should not be out yet: {top:?}"
+        );
+
+        let shifted = super::super::reveal_shift(metrics.height, 0.5);
+        assert!(shifted > 0);
+        let out = painted.pixel(x, shifted);
+        assert!(
+            out.a > 0.0 && out.a < 1.0,
+            "the part that is out should be fading in: {out:?}"
+        );
+
+        // The bottom row is where the notch meets the window, and it is
+        // covered the whole way through: a gap there would show the desktop
+        // between the notch and the window it belongs to.
+        let bottom = painted.pixel(x, metrics.height - 1);
+        assert!(bottom.a > 0.0, "the notch has parted from the window");
+    }
+
+    /// RED, held down: a ring fills clockwise around it and the button
+    /// itself darkens, so the gesture says what it is about to do.
+    #[test]
+    fn holding_red_fills_a_ring_around_it() {
+        let metrics = Metrics::new(28);
+        let circle = button_circle(&metrics, Control::Close);
+        let (cx, cy) = centre_of(&metrics, Control::Close);
+        let radius = circle.size.w / 2;
+
+        let mut resting = surface(&metrics);
+        paint(&mut resting, &metrics, &notched());
+        let mut held = surface(&metrics);
+        paint(
+            &mut held,
+            &metrics,
+            &ControlsState {
+                hold: STEPS / 2,
+                pressed: Some(Control::Close),
+                ..notched()
+            },
+        );
+
+        // Just outside the circle the notch is still there, so the ring
+        // shows as its colour rather than as ink against nothing: deep red
+        // where it has reached, and the notch's own grey where it has not.
+        let reddish = |pixel: Rgba| pixel.r > pixel.g + 0.25 && pixel.r > pixel.b + 0.25;
+        let twelve = (cx, cy - radius - 2);
+        assert!(
+            !reddish(resting.pixel(twelve.0, twelve.1)),
+            "there should be no ring until RED is held"
+        );
+        assert!(
+            reddish(held.pixel(twelve.0, twelve.1)),
+            "the ring should start at twelve o'clock: {:?}",
+            held.pixel(twelve.0, twelve.1)
+        );
+        let three = (cx + radius + 2, cy);
+        assert!(
+            reddish(held.pixel(three.0, three.1)),
+            "half way through, the ring should be past three o'clock: {:?}",
+            held.pixel(three.0, three.1)
+        );
+        // ...and nine o'clock has not been reached yet.
+        let nine = (cx - radius - 2, cy);
+        assert!(
+            !reddish(held.pixel(nine.0, nine.1)),
+            "the ring filled anticlockwise, or all at once: {:?}",
+            held.pixel(nine.0, nine.1)
+        );
+
+        let red = held.pixel(cx, cy);
+        let plain = resting.pixel(cx, cy);
+        assert!(
+            red.r < plain.r,
+            "a held RED should be deepening: {red:?} against {plain:?}"
+        );
+    }
+
+    /// Docked, the notch's top edge *is* the top of the screen, and the
+    /// window corner it would otherwise carry is nowhere near it. Rounding
+    /// there would read as a bite out of the screen, not out of the bar.
+    #[test]
+    fn a_docked_notch_squares_off_the_corners_that_meet_the_screen_edge() {
+        let metrics = Metrics::new(28);
+        let mut painted = surface(&metrics);
+        paint(
+            &mut painted,
+            &metrics,
+            &ControlsState {
+                docked: true,
+                ..notched()
+            },
+        );
+        let rect = metrics.notch_rect();
+        for (x, y) in [(0, 0), (rect.size.w - 1, 0)] {
+            let corner = painted.pixel(x, y);
+            assert!(
+                corner.a > 0.99,
+                "a docked notch should fill its top corners: ({x}, {y}) is {corner:?}"
+            );
+        }
+
+        // The fillet where it meets the window is not a screen edge and
+        // stays: it is what makes the window and the notch one surface.
+        let beside = painted.pixel(rect.size.w + metrics.notch_fillet - 1, 0);
+        assert_eq!(
+            beside.a, 0.0,
+            "a docked notch still ends where the bar continues: {beside:?}"
+        );
+    }
+
+    /// The notch has to meet the window flush along its whole bottom edge.
+    /// A gap, or a rounded corner, is the seam that makes it look like a
+    /// separate thing stuck to the window.
+    #[test]
+    fn the_notch_meets_the_window_flush_along_its_bottom_edge() {
+        let metrics = Metrics::new(28);
         let mut painted = surface(&metrics);
         paint(&mut painted, &metrics, &notched());
 
-        let bottom = metrics.notch_rect().size.h;
-        for y in bottom..size.h {
-            for x in 0..size.w {
-                let pixel = painted.pixel(x, y);
-                assert!(
-                    pixel.a < 0.75,
-                    "({x}, {y}) is below the notch but solid: {pixel:?}"
-                );
-            }
+        let rect = metrics.notch_rect();
+        let bottom = rect.size.h - 1;
+        for x in 0..rect.size.w {
+            let pixel = painted.pixel(x, bottom);
+            assert!(
+                pixel.a > 0.99,
+                "({x}, {bottom}) leaves a gap above the window: {pixel:?}"
+            );
         }
+        // The left edge too, all the way down: it continues the window's own
+        // left edge and must not curve away from it.
+        for y in metrics.corner_radius_for(10)..rect.size.h {
+            let pixel = painted.pixel(0, y);
+            assert!(
+                pixel.a > 0.99,
+                "(0, {y}) breaks the window's left edge: {pixel:?}"
+            );
+        }
+    }
+
+    /// Where the notch rejoins the top of the window the curve runs the
+    /// other way: it flares out into the window instead of curling away. A
+    /// convex corner there reads as a tab stuck on; a concave one reads as
+    /// one surface.
+    #[test]
+    fn the_notch_rejoins_the_window_with_a_concave_fillet() {
+        let metrics = Metrics::new(28);
+        let mut painted = surface(&metrics);
+        paint(&mut painted, &metrics, &notched());
+
+        let rect = metrics.notch_rect();
+        let fillet = metrics.notch_fillet;
+        let size = metrics.overlay_size();
+
+        // How far right the painted shape reaches on a given row.
+        let reach = |painted: &mut Surface, y: i32| {
+            (0..size.w)
+                .filter(|x| painted.pixel(*x, y).a > 0.5)
+                .max()
+                .unwrap_or(0)
+        };
+
+        // The decisive property: the shape gets *wider* as it approaches the
+        // window. A convex corner — a tab stuck on the window — narrows
+        // instead, and that one difference is what the whole notch rests on.
+        let at_window = reach(&mut painted, rect.size.h - 1);
+        let above = reach(&mut painted, rect.size.h - fillet);
+        assert!(
+            at_window > above,
+            "the corner curls away from the window instead of flaring into \
+             it: {above} wide a fillet up, {at_window} at the window's edge"
+        );
+        assert!(
+            at_window >= rect.size.w,
+            "the fillet never reaches past the notch: {at_window}"
+        );
+
+        // Right of the notch at the top of the strip: empty, because that is
+        // desktop above the window, not chrome.
+        let outside = painted.pixel(rect.size.w + fillet - 1, 0);
+        assert_eq!(
+            outside.a, 0.0,
+            "the notch spills into the desktop beside it: {outside:?}"
+        );
     }
 
     /// Turning the notch off has to leave the controls exactly as they were,
@@ -1004,25 +1342,40 @@ mod tests {
     fn the_notch_owns_its_own_shape_and_nothing_more() {
         let metrics = Metrics::new(28);
         let rect = metrics.notch_rect();
-        let radius = 10;
-        let at = |x: f64, y: f64| metrics.notch_contains(radius, Point::from((x, y)));
+        let (w, h) = (rect.size.w as f64, rect.size.h as f64);
+        let fillet = metrics.notch_fillet as f64;
+        let at = |x: f64, y: f64| metrics.notch_contains(10, Point::from((x, y)));
 
-        assert!(at(rect.size.w as f64 / 2.0, rect.size.h as f64 / 2.0), "the middle");
+        assert!(at(w / 2.0, h / 2.0), "the middle of the notch");
         assert!(!at(-1.0, 5.0), "left of the window");
-        assert!(!at(rect.size.w as f64 + 1.0, 5.0), "right of the notch");
-        assert!(!at(5.0, rect.size.h as f64 + 1.0), "below the notch");
-        // The cut corners, just outside the curve.
+        assert!(!at(5.0, h + 1.0), "below the notch is the window itself");
+        assert!(!at(w + fillet + 1.0, h - 1.0), "past the fillet");
+
+        // Both top corners are rounded: they are the window's visible
+        // top-left and the notch's own outer corner.
         assert!(!at(0.5, 0.5), "the top-left corner is cut away");
+        assert!(!at(w - 0.5, 0.5), "the top-right corner is cut away");
+
+        // The bottom corners are not. The left one continues the window's
+        // left edge; the right one is the concave fillet, which is solid in
+        // the corner and empty inside the curve.
+        assert!(at(0.5, h - 0.5), "the bottom-left runs into the window");
+        // The fillet is solid in the corner where the notch meets the
+        // window, and hollow away from it: that is what concave means, and
+        // getting the two the wrong way round is the mistake that turns the
+        // join back into a visible step.
         assert!(
-            !at(0.5, rect.size.h as f64 - 0.5),
-            "the bottom-left corner is cut away"
+            at(w + 0.5, h - 0.5),
+            "the fillet is hollow in the corner it is meant to fill"
         );
         assert!(
-            !at(rect.size.w as f64 - 0.5, rect.size.h as f64 - 0.5),
-            "the bottom-right corner is cut away"
+            !at(w + fillet - 0.5, h - 0.5),
+            "the fillet is solid out at its far corner, so it is convex"
         );
-        // The top-right is square: that edge is the window's own top edge.
-        assert!(at(rect.size.w as f64 - 0.5, 0.5), "the top-right is square");
+        assert!(
+            !at(w + 0.5, h - fillet + 0.5),
+            "and it should be hollow at the top of its curve"
+        );
     }
 
     /// A corner radius larger than the notch would curve its whole left side
@@ -1040,7 +1393,7 @@ mod tests {
                 ..notched()
             },
         );
-        let circle = button_circle(&metrics, Control::ForceKill);
+        let circle = button_circle(&metrics, Control::Close);
         let pixel = painted.pixel(circle.loc.x + circle.size.w / 2, metrics.height / 2);
         assert!(
             pixel.a > 0.99,

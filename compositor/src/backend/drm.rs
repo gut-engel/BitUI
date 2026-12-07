@@ -1,0 +1,697 @@
+//! DRM/KMS backend — BitUI on the hardware itself.
+//!
+//! A TTY, a GPU, and nothing in between: BitUI takes the display over with
+//! kernel modesetting, allocates its buffers through GBM, renders with GLES
+//! into them, and scans them out directly. This is the path a real session
+//! runs on; [`super::nested`] is the development loop.
+//!
+//! # The three things a KMS backend has to get right
+//!
+//! 1. **One frame in flight.** A frame is queued, the hardware shows it at
+//!    the next vertical blank, and only then is its buffer free to draw into
+//!    again. Smithay tracks that for us, but only if it is *told* the flip
+//!    happened: [`DrmCompositor::frame_submitted`] must be called from the
+//!    vblank handler. Without it the swapchain runs out of buffers after two
+//!    or three frames and the screen stops updating — which looks exactly
+//!    like a compositor that crashed, except nothing crashed.
+//! 2. **Formats the renderer and the display agree on.** The swapchain is
+//!    negotiated from the formats the EGL context can render into; hard-coding
+//!    one modifier works on one driver and produces a black screen on the
+//!    next.
+//! 3. **Input.** There is no host compositor here to deliver events, so the
+//!    backend opens the input devices itself through libinput.
+//!
+//! # Privilege, and what is not here yet
+//!
+//! Modesetting needs DRM master, which means either root or a seat manager
+//! (logind or seatd) handing over the device. BitUI does the first today: it
+//! opens the card and takes the master lock itself, which is why
+//! `scripts/run-tty.sh` uses `sudo`. The consequence is that VT switching is
+//! not handled — there is no session to tell us the device was taken away —
+//! so switching away from BitUI's VT and back is not supported yet. The seat
+//! manager, and with it unprivileged start-up and VT switching, belongs with
+//! the login manager (ROADMAP M8).
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
+
+use anyhow::{anyhow, Context, Result};
+use smithay::backend::allocator::dmabuf::AsDmabuf;
+use smithay::backend::allocator::gbm::{GbmAllocator, GbmBuffer, GbmBufferFlags, GbmDevice};
+use smithay::backend::allocator::Fourcc;
+use smithay::backend::drm::compositor::{
+    DrmCompositor, FrameFlags, PrimaryPlaneElement, RenderFrameResult,
+};
+use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
+use smithay::backend::drm::Framebuffer;
+use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent};
+use smithay::backend::egl::context::EGLContext;
+use smithay::backend::egl::display::EGLDisplay;
+use smithay::backend::libinput::LibinputInputBackend;
+use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::Bind;
+use smithay::desktop::layer_map_for_output;
+use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay::reexports::calloop::EventLoop;
+use smithay::reexports::drm::control::{connector, crtc, Device as ControlDevice, ModeTypeFlags};
+use smithay::reexports::drm::Device as DrmControlDevice;
+use smithay::reexports::input::{Libinput, LibinputInterface};
+use smithay::utils::{DeviceFd, Transform};
+
+use crate::backend::edge::FrameOrigin;
+use crate::backend::render::output_elements;
+use crate::backend::rounded;
+use crate::state::BitUiState;
+
+/// Background colour behind all windows: a neutral desktop grey, as in the
+/// nested backend. The real BitUI wallpaper engine arrives in M6.
+fn clear_colour(state: &crate::state::BitUiState) -> [f32; 4] {
+    state
+        .config
+        .appearance
+        .background(state.desktop_is_dark())
+}
+
+/// The compositor type, spelled once: four type parameters that have to match
+/// between construction, rendering and the vblank handler.
+type Screen = DrmCompositor<
+    GbmAllocator<DrmDeviceFd>,
+    GbmFramebufferExporter<DrmDeviceFd>,
+    (),
+    DrmDeviceFd,
+>;
+
+/// What the frame timer and the vblank handler both need.
+///
+/// Shared through an `Rc<RefCell<_>>` rather than being put on `BitUiState`:
+/// it is backend-local, the event loop is single-threaded, and the state
+/// struct has no business knowing what a swapchain is.
+struct Display {
+    renderer: GlesRenderer,
+    screen: Screen,
+    output: Output,
+    /// True between queueing a frame and the page flip that puts it on the
+    /// glass. While it is set, nothing new may be rendered: the buffer being
+    /// scanned out is still in use.
+    awaiting_flip: bool,
+}
+
+pub fn run(event_loop: &mut EventLoop<'static, BitUiState>, state: &mut BitUiState) -> Result<()> {
+    let (device_fd, path) = open_card()?;
+
+    // `true`: start with every connector disabled, so a connector BitUI is
+    // not driving cannot be left showing whatever the last session left in
+    // its scanout buffer.
+    let (mut device, vblanks) =
+        DrmDevice::new(device_fd.clone(), true).context("this is not a usable DRM device")?;
+
+    let gbm = GbmDevice::new(device_fd.clone())
+        .context("the GPU driver would not give us a GBM device")?;
+
+    // SAFETY: the GBM device outlives the EGL display — both live until this
+    // function returns, and the event loop below only ends with the session.
+    let egl_display =
+        unsafe { EGLDisplay::new(gbm.clone()) }.context("no EGL display for this GPU")?;
+    let egl_context = EGLContext::new(&egl_display).context("no EGL context for this GPU")?;
+    // SAFETY: the context is current on this thread and stays on it; the
+    // event loop is single-threaded.
+    let mut renderer =
+        unsafe { GlesRenderer::new(egl_context) }.context("no GLES renderer for this GPU")?;
+
+    // Needs a live GL context, which only exists now.
+    state.corner_shader = rounded::compile(&mut renderer);
+
+    // What the renderer can actually draw into. Asking the hardware rather
+    // than naming a format is the difference between working on one driver
+    // and working on all of them.
+    let render_formats = renderer
+        .egl_context()
+        .dmabuf_render_formats()
+        .iter()
+        .copied()
+        .collect::<Vec<_>>();
+
+    let chosen = pick_display(&device)?;
+    tracing::info!(
+        card = %path.display(),
+        connector = %chosen.name,
+        mode = %format!(
+            "{}x{}@{:.2}Hz",
+            chosen.mode.size.w,
+            chosen.mode.size.h,
+            chosen.mode.refresh as f32 / 1000.0
+        ),
+        "driving the display"
+    );
+
+    let output = Output::new(
+        chosen.name.clone(),
+        PhysicalProperties {
+            size: chosen.physical_size.into(),
+            subpixel: Subpixel::Unknown,
+            make: "BitUI".into(),
+            model: chosen.name.clone(),
+        },
+    );
+    output.create_global::<BitUiState>(&state.display_handle);
+    output.change_current_state(
+        Some(chosen.mode),
+        // The hardware scans out top-down, so unlike the nested backend there
+        // is nothing to flip.
+        Some(Transform::Normal),
+        None,
+        Some((0, 0).into()),
+    );
+    output.set_preferred(chosen.mode);
+    state.space.map_output(&output, (0, 0));
+
+    let surface = device
+        .create_surface(chosen.crtc, chosen.drm_mode, &[chosen.connector])
+        .context("the display would not take a scanout surface")?;
+
+    let screen = Screen::new(
+        &output,
+        surface,
+        // `None`: let Smithay find this CRTC's planes itself, including the
+        // cursor plane.
+        None,
+        GbmAllocator::new(gbm.clone(), GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT),
+        GbmFramebufferExporter::new(gbm.clone(), None),
+        // Opaque first: the desktop has nothing behind it, and an opaque
+        // primary plane is what lets the hardware skip blending.
+        [Fourcc::Xrgb8888, Fourcc::Argb8888],
+        render_formats,
+        device.cursor_size(),
+        Some(gbm),
+    )
+    .map_err(|err| anyhow!("failed to set up the scanout compositor: {err}"))?;
+
+    // The pointer starts in the middle of the screen rather than at its
+    // corner: on real hardware there is no host pointer position to inherit,
+    // and a pointer in the top-left corner sits on a window control.
+    state.pointer_location = (
+        chosen.mode.size.w as f64 / 2.0,
+        chosen.mode.size.h as f64 / 2.0,
+    )
+        .into();
+
+    let frame_interval = refresh_interval(chosen.mode.refresh);
+    let display = Rc::new(RefCell::new(Display {
+        renderer,
+        screen,
+        output,
+        awaiting_flip: false,
+    }));
+
+    // Input, before the first frame: a compositor that draws before it can be
+    // typed at is a compositor you cannot get out of.
+    start_input(event_loop, state)?;
+
+    // The page flip happened: the buffer just shown is free again, and the
+    // next frame can be drawn straight away, which is what paces BitUI to the
+    // display's own refresh rate.
+    let on_vblank = display.clone();
+    event_loop
+        .handle()
+        .insert_source(vblanks, move |event, _metadata, state| match event {
+            DrmEvent::VBlank(_crtc) => {
+                let mut display = on_vblank.borrow_mut();
+                display.awaiting_flip = false;
+                if let Err(err) = display.screen.frame_submitted() {
+                    tracing::error!("the page flip could not be acknowledged: {err}");
+                }
+                frame(state, &mut display);
+            }
+            DrmEvent::Error(err) => tracing::error!("DRM error: {err}"),
+        })
+        .map_err(|e| anyhow!("failed to listen for page flips: {e}"))?;
+
+    // The idle path. Nothing wakes the loop when a frame produced no damage
+    // and so was never queued, so a timer keeps coming back to look. A frame
+    // with nothing to redraw costs one damage comparison, and a frame that is
+    // still waiting on its flip costs nothing at all.
+    let on_timer = display.clone();
+    event_loop
+        .handle()
+        .insert_source(Timer::immediate(), move |_, _, state| {
+            let mut display = on_timer.borrow_mut();
+            if !display.awaiting_flip {
+                frame(state, &mut display);
+            }
+            TimeoutAction::ToDuration(frame_interval)
+        })
+        .map_err(|e| anyhow!("failed to insert the frame timer: {e}"))?;
+
+    tracing::info!("BitUI compositor running (DRM/KMS backend)");
+    event_loop
+        .run(None, state, |state| {
+            if let Err(err) = state.display_handle.flush_clients() {
+                tracing::error!("failed to flush clients: {err}");
+            }
+        })
+        .context("event loop failed")?;
+
+    // Hand the display back, so whatever started BitUI gets a usable console
+    // rather than a dark screen.
+    let _ = device_fd.release_master_lock();
+    Ok(())
+}
+
+/// Draw one frame and, if anything changed, put it on screen.
+///
+/// Returns without queueing anything when the frame is identical to the one
+/// already being scanned out, which is the usual case on an idle desktop: no
+/// page flip, no buffer, no power.
+fn frame(state: &mut BitUiState, display: &mut Display) {
+    // Repaint the compositor's own surfaces first. All three return
+    // immediately when nothing about their appearance has changed.
+    state.refresh_controls();
+    state.refresh_panels(std::time::Instant::now());
+    state.refresh_cursor();
+    state.refresh_confirmation();
+
+    let Display {
+        renderer,
+        screen,
+        output,
+        awaiting_flip,
+    } = display;
+
+    let elements = output_elements(state, renderer, output);
+    let clear = clear_colour(state);
+    match screen.render_frame(renderer, &elements, clear, FrameFlags::DEFAULT) {
+        Ok(result) => {
+            sample_edges(state, renderer, output, &result);
+            if !result.is_empty {
+                match screen.queue_frame(()) {
+                    Ok(()) => *awaiting_flip = true,
+                    Err(err) => tracing::error!("failed to queue a frame: {err}"),
+                }
+            }
+        }
+        Err(err) => tracing::error!("render failed: {err}"),
+    }
+
+    // Tell clients their frame was presented, so they draw the next one. This
+    // must include layer surfaces, or the menu bar draws once and freezes.
+    let now = state.start_time.elapsed();
+    state.space.elements().for_each(|window| {
+        window.send_frame(output, now, Some(Duration::ZERO), |_, _| Some(output.clone()));
+    });
+    {
+        let mut layers = layer_map_for_output(output);
+        layers.cleanup();
+        for layer in layers.layers() {
+            layer.send_frame(output, now, Some(Duration::ZERO), |_, _| {
+                Some(output.clone())
+            });
+        }
+    }
+    state.popups.cleanup();
+    state.space.refresh();
+
+    if let Err(err) = state.display_handle.flush_clients() {
+        tracing::error!("failed to flush clients: {err}");
+    }
+}
+
+/// Read each window's own top-edge colour back out of the frame just
+/// composited, so the notch above it can be painted in that colour on the
+/// next one (`backend::edge`).
+///
+/// Unlike the nested backend there is no framebuffer lying around to read: the
+/// scanout buffer has to be exported and bound again. That is why this is
+/// guarded rather than simply called — the whole thing is skipped when the
+/// frame went straight to scan-out without being composited at all, which is
+/// what happens for a single fullscreen window, and a fullscreen window has
+/// no notch to colour anyway.
+fn sample_edges<F, E>(
+    state: &mut BitUiState,
+    renderer: &mut GlesRenderer,
+    output: &Output,
+    result: &RenderFrameResult<'_, GbmBuffer, F, E>,
+) where
+    F: Framebuffer,
+{
+    if !state.edge_sampler.due(std::time::Instant::now()) {
+        return;
+    }
+    let PrimaryPlaneElement::Swapchain(element) = &result.primary_element else {
+        return;
+    };
+    let Ok(mut buffer) = element.buffer().export() else {
+        return;
+    };
+    let Ok(framebuffer) = renderer.bind(&mut buffer) else {
+        return;
+    };
+    // BitUI rendered into this buffer itself, so its first row is the top of
+    // the screen — unlike the window surface the nested backend draws into.
+    let pending = state.read_window_edges(renderer, &framebuffer, output, FrameOrigin::TopLeft);
+    // The glass behind the menu bar and the Dock, on its own slower clock.
+    state.read_panel_backdrops(renderer, &framebuffer, output, FrameOrigin::TopLeft);
+    drop(framebuffer);
+    state.store_window_edges(renderer, pending);
+}
+
+/// How long one frame lasts, from a refresh rate in millihertz.
+///
+/// Worth its own function because getting it wrong is silent: treat the
+/// millihertz as hertz and the compositor renders one frame a minute, which
+/// looks precisely like a compositor that has hung.
+fn refresh_interval(refresh_mhz: i32) -> Duration {
+    let mhz = refresh_mhz.max(1) as u64;
+    Duration::from_nanos(1_000_000_000_000 / mhz)
+}
+
+/// A connected display and how to drive it.
+struct Choice {
+    name: String,
+    connector: connector::Handle,
+    crtc: crtc::Handle,
+    drm_mode: smithay::reexports::drm::control::Mode,
+    mode: Mode,
+    physical_size: (i32, i32),
+}
+
+/// Pick the display to drive.
+///
+/// The first connected connector that has a mode and a CRTC to drive it with,
+/// unless `BITUI_DRM_CONNECTOR` names one (`eDP-1`, `HDMI-A-1`). Multi-monitor
+/// support is M6; this picks one screen and says which.
+fn pick_display(device: &DrmDevice) -> Result<Choice> {
+    let fd = device.device_fd();
+    let resources = fd
+        .resource_handles()
+        .context("could not read the display's resources")?;
+    let wanted = std::env::var("BITUI_DRM_CONNECTOR").ok();
+
+    let mut connected = Vec::new();
+    for handle in resources.connectors() {
+        let Ok(info) = fd.get_connector(*handle, true) else {
+            continue;
+        };
+        if info.state() != connector::State::Connected {
+            continue;
+        }
+        let name = format!(
+            "{}-{}",
+            info.interface().as_str(),
+            info.interface_id()
+        );
+        connected.push(name.clone());
+        if wanted.as_deref().is_some_and(|w| w != name) {
+            continue;
+        }
+
+        // The preferred mode is the panel's native one. Taking the largest
+        // instead, as an earlier version did, can pick an interpolated mode
+        // that the panel scales — a soft picture on exactly the hardware
+        // where sharpness is most obvious.
+        let Some(drm_mode) = info
+            .modes()
+            .iter()
+            .find(|mode| mode.mode_type().contains(ModeTypeFlags::PREFERRED))
+            .or_else(|| info.modes().first())
+            .copied()
+        else {
+            continue;
+        };
+
+        // A CRTC that can drive this connector, through any of its encoders.
+        let crtc = info
+            .encoders()
+            .iter()
+            .filter_map(|encoder| fd.get_encoder(*encoder).ok())
+            .flat_map(|encoder| resources.filter_crtcs(encoder.possible_crtcs()))
+            .next();
+        let Some(crtc) = crtc else {
+            tracing::warn!(connector = %name, "connected, but nothing can drive it");
+            continue;
+        };
+
+        let (width_mm, height_mm) = info.size().unwrap_or((0, 0));
+        return Ok(Choice {
+            name,
+            connector: *handle,
+            crtc,
+            drm_mode,
+            mode: Mode {
+                size: (drm_mode.size().0 as i32, drm_mode.size().1 as i32).into(),
+                refresh: mode_refresh_mhz(&drm_mode),
+            },
+            physical_size: (width_mm as i32, height_mm as i32),
+        });
+    }
+
+    match (wanted, connected.is_empty()) {
+        (Some(wanted), _) => Err(anyhow!(
+            "no connected display called {wanted}; this card has {}",
+            list(&connected)
+        )),
+        (None, true) => Err(anyhow!(
+            "no display is connected to this card. If the machine has more \
+             than one GPU, name the right card with BITUI_DRM_CARD."
+        )),
+        (None, false) => Err(anyhow!(
+            "no connected display could be driven: {}",
+            list(&connected)
+        )),
+    }
+}
+
+/// A mode's refresh rate in millihertz, worked out from its timings.
+///
+/// `vrefresh` is rounded to whole hertz by the kernel, and the difference
+/// between 60 Hz and 59.94 Hz is a frame lost every seventeen seconds.
+fn mode_refresh_mhz(mode: &smithay::reexports::drm::control::Mode) -> i32 {
+    let (_, _, htotal) = mode.hsync();
+    let (_, _, vtotal) = mode.vsync();
+    let pixels = htotal as u64 * vtotal as u64;
+    if pixels == 0 {
+        return mode.vrefresh() as i32 * 1000;
+    }
+    // The clock is in kHz, so this is clock * 1e6 / (htotal * vtotal) mHz.
+    (mode.clock() as u64 * 1_000_000 / pixels) as i32
+}
+
+/// Open the GPU to drive, and take the display away from whatever had it.
+///
+/// `BITUI_DRM_CARD` names one (`1`, `card1` or a full path). Otherwise the
+/// first card with a connected display wins, which is what picks the laptop
+/// panel's GPU on a machine whose other GPU has nothing plugged into it.
+fn open_card() -> Result<(DrmDeviceFd, PathBuf)> {
+    let candidates: Vec<PathBuf> = match std::env::var("BITUI_DRM_CARD") {
+        Ok(value) => vec![card_path(&value)],
+        Err(_) => {
+            let mut cards: Vec<PathBuf> = std::fs::read_dir("/dev/dri")
+                .context("no /dev/dri: this kernel has no DRM devices")?
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("card"))
+                })
+                .collect();
+            cards.sort();
+            cards
+        }
+    };
+
+    if candidates.is_empty() {
+        return Err(anyhow!("no DRM device found under /dev/dri"));
+    }
+
+    // Which card to use is decided before any master lock is taken: a card
+    // BitUI is not going to drive must be left exactly as it was found, or
+    // starting BitUI would disturb whatever is driving that one.
+    let mut errors = Vec::new();
+    let mut usable = None;
+    for path in &candidates {
+        match open_one(path) {
+            Ok(fd) if has_connected_display(&fd) => {
+                usable = Some((fd, path.clone()));
+                break;
+            }
+            Ok(_) => tracing::debug!(card = %path.display(), "no display connected; skipping"),
+            Err(err) => errors.push(err),
+        }
+    }
+
+    let Some((fd, path)) = usable else {
+        // Being unable to open a card is the interesting failure; having
+        // nothing plugged into one is ordinary on a two-GPU laptop.
+        return Err(match errors.into_iter().next() {
+            Some(err) => err,
+            None => anyhow!(
+                "no display is connected to any of {}. If this machine has more \
+                 than one GPU, name the right card with BITUI_DRM_CARD.",
+                list(
+                    &candidates
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                )
+            ),
+        });
+    };
+
+    // Only now, with the card chosen, take the display away from whatever
+    // had it.
+    fd.acquire_master_lock().map_err(|err| {
+        anyhow!(
+            "cannot take the display from {}: {err}. Something else is already \
+             driving it — run BitUI from a TTY, not from inside another desktop.",
+            path.display()
+        )
+    })?;
+    Ok((fd, path))
+}
+
+/// Open one card, without claiming anything.
+fn open_one(path: &Path) -> Result<DrmDeviceFd> {
+    use rustix::fs::{Mode as FileMode, OFlags};
+
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
+        FileMode::empty(),
+    )
+    .map_err(|err| {
+        if err == rustix::io::Errno::ACCESS {
+            anyhow!(
+                "not allowed to open {} — the DRM/KMS backend needs root, or a \
+                 seat manager (see scripts/run-tty.sh)",
+                path.display()
+            )
+        } else {
+            anyhow!("cannot open {}: {err}", path.display())
+        }
+    })?;
+
+    Ok(DrmDeviceFd::new(DeviceFd::from(fd)))
+}
+
+/// Is anything plugged into this card?
+fn has_connected_display(fd: &DrmDeviceFd) -> bool {
+    let Ok(resources) = fd.resource_handles() else {
+        return false;
+    };
+    resources.connectors().iter().any(|handle| {
+        fd.get_connector(*handle, false)
+            .is_ok_and(|info| info.state() == connector::State::Connected)
+    })
+}
+
+/// `1`, `card1` or `/dev/dri/card1` — all three mean the same card.
+fn card_path(value: &str) -> PathBuf {
+    if value.starts_with('/') {
+        PathBuf::from(value)
+    } else if value.starts_with("card") {
+        PathBuf::from("/dev/dri").join(value)
+    } else {
+        PathBuf::from(format!("/dev/dri/card{value}"))
+    }
+}
+
+/// Names in an error message, as a human would write them.
+fn list(names: &[String]) -> String {
+    match names {
+        [] => "none".to_owned(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// Keyboards, mice and touchpads, straight from the kernel.
+///
+/// libinput enumerates them through udev and opens them itself, which is why
+/// it is handed an interface rather than a list of devices.
+fn start_input(event_loop: &mut EventLoop<'static, BitUiState>, state: &BitUiState) -> Result<()> {
+    let seat = std::env::var("XDG_SEAT").unwrap_or_else(|_| "seat0".to_owned());
+    let mut libinput = Libinput::new_with_udev(DeviceOpener);
+    libinput
+        .udev_assign_seat(&seat)
+        .map_err(|_| anyhow!("no input devices on {seat}"))?;
+
+    let backend = LibinputInputBackend::new(libinput);
+    event_loop
+        .handle()
+        .insert_source(backend, |event, _, state| {
+            state.process_input_event(event);
+        })
+        .map_err(|e| anyhow!("failed to listen for input: {e}"))?;
+
+    // The configured layout and repeat rate were applied to the seat when the
+    // state was built; nothing to do here but say the seat is live.
+    tracing::info!(seat, keyboard = state.seat.get_keyboard().is_some(), "input ready");
+    Ok(())
+}
+
+/// How libinput opens the device nodes it finds.
+///
+/// With a seat manager this would ask it for each device. BitUI has none yet
+/// (see the module docs), so it opens them directly, which works because the
+/// process is root.
+struct DeviceOpener;
+
+impl LibinputInterface for DeviceOpener {
+    fn open_restricted(&mut self, path: &Path, flags: i32) -> Result<std::os::fd::OwnedFd, i32> {
+        use rustix::fs::{Mode as FileMode, OFlags};
+        // libinput passes the raw `open(2)` flags it wants.
+        let flags = OFlags::from_bits_retain(flags as u32) | OFlags::CLOEXEC;
+        rustix::fs::open(path, flags, FileMode::empty()).map_err(|err| {
+            tracing::warn!("cannot open input device {}: {err}", path.display());
+            err.raw_os_error()
+        })
+    }
+
+    fn close_restricted(&mut self, fd: std::os::fd::OwnedFd) {
+        drop(fd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refresh_rate_in_millihertz_becomes_a_frame_in_milliseconds() {
+        // The bug this guards: reading the millihertz as hertz gives one
+        // frame a minute.
+        let sixty = refresh_interval(60_000);
+        assert!(
+            (sixty.as_secs_f64() - 1.0 / 60.0).abs() < 0.0005,
+            "60Hz should be about 16.7ms, got {sixty:?}"
+        );
+        assert!(refresh_interval(144_000) < sixty, "144Hz is faster than 60");
+    }
+
+    #[test]
+    fn a_nonsensical_refresh_rate_does_not_divide_by_zero() {
+        assert!(refresh_interval(0) > Duration::ZERO);
+        assert!(refresh_interval(-1) > Duration::ZERO);
+    }
+
+    #[test]
+    fn a_card_can_be_named_three_ways() {
+        let expected = PathBuf::from("/dev/dri/card1");
+        assert_eq!(card_path("1"), expected);
+        assert_eq!(card_path("card1"), expected);
+        assert_eq!(card_path("/dev/dri/card1"), expected);
+    }
+
+    #[test]
+    fn names_are_listed_the_way_a_person_would_say_them() {
+        assert_eq!(list(&[]), "none");
+        assert_eq!(list(&["eDP-1".into()]), "eDP-1");
+        assert_eq!(
+            list(&["eDP-1".into(), "HDMI-A-1".into(), "DP-2".into()]),
+            "eDP-1, HDMI-A-1 and DP-2"
+        );
+    }
+}

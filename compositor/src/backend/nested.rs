@@ -10,6 +10,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::{Frame, Renderer};
 use smithay::backend::winit::{self, WinitEvent};
 use smithay::desktop::layer_map_for_output;
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
@@ -19,6 +20,7 @@ use smithay::reexports::winit::platform::pump_events::PumpStatus;
 use smithay::utils::{Rectangle, Transform};
 
 use crate::backend::capture::Capture;
+use crate::backend::edge::FrameOrigin;
 use crate::backend::render::output_elements;
 use crate::state::BitUiState;
 
@@ -26,9 +28,15 @@ use crate::state::BitUiState;
 /// backend will drive off real output refresh instead (M1).
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
-/// Background colour behind all windows: a neutral desktop grey. The real
-/// BitUI wallpaper engine arrives in M6.
-const CLEAR_COLOR: [f32; 4] = [0.10, 0.11, 0.13, 1.0];
+/// What the screen is cleared to behind every window: the configured
+/// background, or one that follows the appearance when there is none. The
+/// real BitUI wallpaper engine arrives in M6.
+fn clear_colour(state: &crate::state::BitUiState) -> [f32; 4] {
+    state
+        .config
+        .appearance
+        .background(state.desktop_is_dark())
+}
 
 pub fn run(event_loop: &mut EventLoop<'static, BitUiState>, state: &mut BitUiState) -> Result<()> {
     let (mut graphics, mut winit_events) =
@@ -99,6 +107,7 @@ pub fn run(event_loop: &mut EventLoop<'static, BitUiState>, state: &mut BitUiSta
             // elements. Both of these return immediately when nothing about
             // their appearance has changed, which is the usual case.
             state.refresh_controls();
+            state.refresh_panels(std::time::Instant::now());
             state.refresh_cursor();
             state.refresh_confirmation();
 
@@ -166,6 +175,7 @@ fn render(
     // backend is still bound from the previous one, so the age is valid —
     // which is when damage tracking actually matters.
     let age = graphics.buffer_age().unwrap_or(0);
+    let clear = clear_colour(state);
 
     let (renderer, mut framebuffer) = graphics
         .bind()
@@ -176,17 +186,65 @@ fn render(
     let elements = output_elements(state, renderer, output);
 
     let result = damage_tracker
-        .render_output(renderer, &mut framebuffer, age, &elements, CLEAR_COLOR)
+        .render_output(renderer, &mut framebuffer, age, &elements, clear)
         .map_err(|e| anyhow!("render_output failed: {e:?}"))?;
 
+    // Only the regions the damage tracker actually redrew. Adding anything
+    // else here would publish a region of the back buffer that was never
+    // painted this frame — which is a trail of stale pixels, not a repair.
+    // Elements that moved, including a window's controls, are the damage
+    // tracker's own business: it damages both where they were and where they
+    // now are.
     let damage = result.damage.cloned();
 
-    if let Some(capture) = capture {
-        let size = output.current_mode().map(|mode| mode.size).unwrap_or_default();
-        capture.after_frame(renderer, &framebuffer, (size.w, size.h).into());
-    }
+    let captured = match capture {
+        Some(capture) => {
+            let size = output.current_mode().map(|mode| mode.size).unwrap_or_default();
+            capture.after_frame(renderer, &framebuffer, (size.w, size.h).into())
+        }
+        None => false,
+    };
+
+    // Read each window's own top-edge colour back out of the frame just
+    // drawn, so the notch above it can be painted in that colour on the next
+    // one. Throttled hard — see `backend::edge` for what it costs and why it
+    // reads the frame rather than the client's buffer. GL addresses this
+    // framebuffer from the bottom up: it is a window surface, which is why
+    // the output above is rendered flipped.
+    //
+    // This has to happen before the frame is submitted, and it has to be
+    // *finished* before then too: a read is asynchronous, and after the swap
+    // the buffer it was reading no longer holds this frame.
+    let edges = state.read_window_edges(renderer, &framebuffer, output, FrameOrigin::BottomLeft);
+    // ...and the glass behind the menu bar and the Dock, on its own slower
+    // clock (`backend::backdrop`).
+    let glass =
+        state.read_panel_backdrops(renderer, &framebuffer, output, FrameOrigin::BottomLeft);
+    let read_back = captured || glass || !edges.is_empty();
+    state.store_window_edges(renderer, edges);
 
     drop(framebuffer);
+
+    // Reading pixels back leaves the GL context current with *no* drawing
+    // surface, and everything that touches the window surface afterwards —
+    // the swap below, the next frame's buffer-age query — fails while that
+    // is true: the frame is dropped and the surface recreated, three times a
+    // second, which is a visible hitch exactly when the desktop is busiest.
+    // Rendering is what binds the surface again, and a frame with no damage
+    // renders nothing at all, so it is bound here rather than left to
+    // chance. Nothing is drawn: setting a frame up and finishing it is the
+    // public way to say "make this current again".
+    if read_back {
+        let size = graphics.window_size();
+        match graphics.bind() {
+            Ok((renderer, mut framebuffer)) => {
+                if let Ok(frame) = renderer.render(&mut framebuffer, size, Transform::Normal) {
+                    let _ = frame.finish();
+                }
+            }
+            Err(err) => tracing::error!("failed to bind the window surface again: {err}"),
+        }
+    }
 
     // Submit only the damaged regions. `None` means "everything changed".
     let submit_damage: Option<Vec<Rectangle<i32, smithay::utils::Physical>>> = damage;

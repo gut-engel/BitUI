@@ -85,6 +85,10 @@ impl BitUiState {
 
         match self.controls_under(point) {
             Some((window, hovered)) => {
+                // A docked notch sits inside the menu bar's strip and is
+                // drawn in front of it, so the window's controls win there.
+                self.panels.bar_hovered = None;
+                self.panels.dock_hovered = None;
                 self.set_controls_hover(&window, true, hovered);
                 self.clear_controls_hover(Some(&window));
                 // Everything drawn on the notch is BitUI's, controls and the
@@ -99,6 +103,13 @@ impl BitUiState {
             }
             None => {
                 self.clear_controls_hover(None);
+                // BitUI's own menu bar and Dock, which are in front of every
+                // window: the pointer is theirs while it is over them, so no
+                // client sees a hover it cannot explain.
+                if self.update_panel_hover(point) {
+                    self.frame_cursor = Some(Shape::Arrow);
+                    return true;
+                }
                 // The resize halo is BitUI's too, but it sits in the gap
                 // between windows where no client is listening anyway, so the
                 // pointer is not taken from clients for it — only the shape
@@ -162,6 +173,23 @@ impl BitUiState {
             }
         }
 
+        // The menu bar and the Dock, before any window: they are drawn in
+        // front of every one of them. A docked notch is drawn in front of
+        // the bar in turn, so anything the window frame claims wins here.
+        let on_frame = self.frame_under(location).is_some() || self.notch_under(location);
+        if !on_frame {
+            if button == BTN_LEFT {
+                if self.on_panel_press(location) {
+                    return true;
+                }
+            } else if self.panel_under(location).is_some() {
+                // The right-click menus belong to M4's Dock menus; until
+                // then the press stops here rather than reaching a client
+                // whose pixels the panel is covering.
+                return true;
+            }
+        }
+
         if button != BTN_LEFT {
             // Right and middle clicks on a control are reserved for the window
             // menu, which arrives with the Dock's context menus in M4. Until
@@ -184,18 +212,33 @@ impl BitUiState {
                     self.start_resize_grab(&window, edges, location, serial, time);
                     true
                 }
-                // A press on the notch but between the controls. It focuses
-                // the window and stops there: it must not reach the
-                // application, whose pixels the notch is covering, and it is
-                // not a drag handle either — moving a window is Super+drag,
-                // from anywhere, which is the same gesture everywhere rather
-                // than one small region per window.
-                None => match self.controls_under(location) {
-                    Some((window, _)) if self.notch_under(location) => {
+                // The bare strip of notch past the last control is the
+                // window's handle: a press there focuses the window and
+                // starts moving it, which is what a titlebar would do if
+                // these windows had one.
+                None => match self.drag_handle_under(location) {
+                    Some(window) => {
                         self.focus_window(&window, serial);
+                        if self.is_double_click(time, location) {
+                            // Two clicks on the handle zoom the window, as
+                            // two clicks on a titlebar always have.
+                            let zoomed = self.is_zoomed(&window);
+                            self.zoom_window(&window, !zoomed);
+                        } else {
+                            self.start_move_grab(&window, location, serial, time);
+                        }
                         true
                     }
-                    _ => false,
+                    // A press on the notch but between the controls. It
+                    // focuses the window and stops there: it must not reach
+                    // the application, whose pixels the notch is covering.
+                    None => match self.controls_under(location) {
+                        Some((window, _)) if self.notch_under(location) => {
+                            self.focus_window(&window, serial);
+                            true
+                        }
+                        _ => false,
+                    },
                 },
             },
         }
@@ -227,6 +270,11 @@ impl BitUiState {
 
         if button != BTN_LEFT {
             return false;
+        }
+
+        // A gesture that began on the menu bar or the Dock ends there.
+        if self.on_panel_release(location) {
+            return true;
         }
 
         // Find the window with a pressed control, wherever the pointer is now.
@@ -262,7 +310,6 @@ impl BitUiState {
     pub fn activate_control(&mut self, window: &Window, control: Control) {
         tracing::debug!(control = control.name(), "window control activated");
         match control {
-            Control::ForceKill => self.request_force_kill(window),
             Control::Close => self.close_window(window),
             Control::Minimize => self.minimize_window(window),
             Control::Zoom => {
@@ -293,12 +340,36 @@ impl BitUiState {
         Edges(horizontal.0 | vertical.0)
     }
 
+    /// Is this press the second of a double click — soon enough after the
+    /// last one, and close enough to it?
+    ///
+    /// The distance matters as much as the time: two clicks a second apart
+    /// in the same spot are a double click, and two clicks in quick
+    /// succession a hand's width apart are two clicks.
+    fn is_double_click(&mut self, time: u32, location: Point<f64, Logical>) -> bool {
+        const INTERVAL: u32 = 400;
+        const SLOP: f64 = 6.0;
+        let double = self.last_click.is_some_and(|(last_time, last_at)| {
+            time.saturating_sub(last_time) <= INTERVAL
+                && (location.x - last_at.x).abs() <= SLOP
+                && (location.y - last_at.y).abs() <= SLOP
+        });
+        // A double click is not the first half of a triple one: forgetting
+        // it here is what stops three clicks zooming twice.
+        self.last_click = if double {
+            None
+        } else {
+            Some((time, location))
+        };
+        double
+    }
+
     /// Start dragging a window.
     ///
     /// The grab is created by the compositor rather than at a client's
     /// request, so there is no client serial to validate: BitUI saw the press
     /// with `Super` held, which is the authorisation.
-    fn start_move_grab(
+    pub(crate) fn start_move_grab(
         &mut self,
         window: &Window,
         location: Point<f64, Logical>,

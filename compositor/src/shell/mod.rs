@@ -25,12 +25,13 @@ pub mod grab;
 pub mod kill;
 pub mod layer;
 pub mod painted;
+pub mod panel;
 pub mod placement;
 pub mod xdg;
 
 use smithay::{
-    delegate_foreign_toplevel_list, delegate_layer_shell, delegate_xdg_decoration,
-    delegate_xdg_shell,
+    delegate_foreign_toplevel_list, delegate_kde_decoration, delegate_layer_shell,
+    delegate_xdg_decoration, delegate_xdg_shell,
 };
 
 use crate::state::BitUiState;
@@ -38,4 +39,5 @@ use crate::state::BitUiState;
 delegate_xdg_shell!(BitUiState);
 delegate_layer_shell!(BitUiState);
 delegate_xdg_decoration!(BitUiState);
+delegate_kde_decoration!(BitUiState);
 delegate_foreign_toplevel_list!(BitUiState);

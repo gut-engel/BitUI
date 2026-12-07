@@ -7,7 +7,12 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 smithay = { version = "0.7", default-features = false, features = [
-    "backend_winit", "backend_egl", "renderer_gl",
+    # The nested development backend.
+    "backend_winit",
+    # The DRM/KMS backend: modesetting, buffer allocation, and the input
+    # devices it has to open itself because there is no host compositor.
+    "backend_drm", "backend_gbm", "backend_libinput", "backend_udev",
+    "backend_egl", "renderer_gl",
     "wayland_frontend", "desktop", "use_system_lib",
 ] }
 tracing = "0.1"
@@ -16,7 +21,18 @@ anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 xkbcommon = "0.8"
-rustix = { version = "0.38", features = ["process"] }
-ab_glyph = "0.2"
+rustix = { version = "0.38", features = ["process", "fs"] }
+bitui-draw = { path = "../draw" }
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 zvariant = "5"
+# The clock in the menu bar. Only the local-time conversion is wanted — the
+# default features drag in serialisation and a whole parsing layer for a
+# string the bar formats itself.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Application icons. Themes ship both kinds, so BitUI reads both: PNG for
+# hicolor's fixed sizes, SVG for everything modern. `resvg` is taken without
+# its default features, which leaves out its text support and with it the
+# system font database — icons with text in them are vanishingly rare and a
+# font database is megabytes.
+png = { version = "0.18.1", default-features = false }
+resvg = { version = "0.45", default-features = false }

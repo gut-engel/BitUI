@@ -56,7 +56,14 @@ The window management substrate everything else sits on.
   a text field is still an arrow
 - ⬜ Touchpad gestures (scroll, pinch, swipe)
 - ⬜ D-Bus window-management interface (activate/close/minimize + focus signal)
-- ⬜ DRM/KMS backend, so BitUI runs on real hardware, not only nested
+- 🔨 DRM/KMS backend, so BitUI runs on real hardware, not only nested —
+  modesetting, scan-out paced by the page flip, and libinput devices are in
+  (`backend::drm`, `scripts/run-tty.sh`). It needs DRM master, so it runs as
+  root for now; a seat manager, unprivileged start-up and VT switching belong
+  with the login manager (M8)
+- ✅ `org_kde_kwin_server_decoration` as well as `xdg-decoration`, because
+  GTK 4 speaks only the former — without it every GTK 4 application draws its
+  own close button over BitUI's controls
 - ⬜ GPU device selection — pin the compositor to one render node rather than
   letting the EGL loader initialise every vendor's stack. Measured on the
   development machine (dual GPU): Mesa's `libLLVM` + `libgallium` add ~80 MB
@@ -126,11 +133,30 @@ measure that number honestly and fail if it climbs back.
 
 ---
 
-## M3 — Global menu bar ⬜
+## M3 — Global menu bar 🔨
 
 The defining feature. Earns its own milestone.
 
-- ⬜ `bitui-shell` skeleton: Qt 6 app, layer-shell surface on the top layer
+**The bar is part of the compositor, not a client.** It was a Qt layer-shell
+client until 2026-12-07; it is now drawn by the compositor itself
+(`compositor/src/shell/panel/`), along with the Dock, the menus and the
+Control Centre. A menu bar that can be covered, imitated or outlived by a
+hung application is not a desktop's menu bar, and the one here carries Force
+Quit — the thing that has to work when an application has stopped answering.
+
+- ✅ The bar itself: BitUI's ghost, the focused application's name, Window,
+  and a status area (Bluetooth, Wi-Fi, battery with a charging bolt, Control
+  Centre, clock), all drawn by the compositor and sized from one metric
+- ✅ Frosted Big Sur material: the scene behind each panel read back out of
+  the frame, blurred and tinted, dressing itself light or dark to suit
+- ✅ The notch of a zoomed window docks into the bar's own strip
+- ✅ Menus: the ghost's (appearance, sleep/restart/shut down, log out), the
+  application's (hide, zoom, quit, force quit) and the window list, with the
+  real keyboard shortcuts read out of the keymap
+- ✅ Control Centre: Wi-Fi, Bluetooth, Do Not Disturb and Appearance
+  switches, Display and Sound sliders, and the battery
+- ✅ `OpenMenu` on the shell interface, so a menu can be opened without a
+  pointer
 - ⬜ `com.canonical.AppMenu.Registrar` implementation
 - ⬜ `com.canonical.dbusmenu` consumer: structure, properties, activation,
   live updates, icons, accelerators, checkmarks, submenus
@@ -153,9 +179,14 @@ with no exported menu shows a working identity menu, never a dead bar.
 
 ---
 
-## M4 — Dock ⬜
+## M4 — Dock 🔨
 
-- ⬜ Layer-shell surface, bottom layer, exclusive zone
+The Dock is drawn by the compositor too, for the same reasons as the bar.
+
+- ✅ A pill along the bottom, one tile per window, running dots, the focused
+  window's dot solid; click to raise, click again to put away, click a
+  minimized window to bring it back; its strip comes out of the window zone
+- ⬜ `.desktop` index, icon theme lookup
 - ⬜ `.desktop` index, icon theme lookup
 - ⬜ Pinned items, persisted
 - ⬜ Running indicators, grouping by application

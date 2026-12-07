@@ -3,14 +3,15 @@
 
 use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
-    KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+    KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
 };
 use smithay::input::keyboard::{FilterResult, Keysym};
 use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent};
-use smithay::utils::SERIAL_COUNTER;
+use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 
 use crate::input::bindings::Action;
 use crate::input::frame::{dialog_key_for, DialogKey};
+use crate::shell::panel::LauncherKey;
 use crate::state::BitUiState;
 
 /// What the keyboard filter decided a key press means.
@@ -23,6 +24,36 @@ enum Intercepted {
     Binding(Action),
     /// A key while the force-kill dialog is open.
     Dialog(DialogKey),
+    /// Escape, with a menu or the Control Centre open.
+    ClosePopover,
+    /// A key typed at the launcher.
+    Launcher(LauncherKey),
+}
+
+/// What a key does to the launcher. `None` for a key it should ignore
+/// entirely — a bare modifier, which must not be typed into the search and
+/// must not reach a client either while the grid is up.
+fn launcher_key_for(
+    keysym: Keysym,
+    modified: Keysym,
+) -> Option<LauncherKey> {
+    use smithay::input::keyboard::keysyms;
+    match keysym.raw() {
+        keysyms::KEY_Escape => Some(LauncherKey::Close),
+        keysyms::KEY_Return | keysyms::KEY_KP_Enter => Some(LauncherKey::Launch),
+        keysyms::KEY_BackSpace => Some(LauncherKey::Backspace),
+        keysyms::KEY_Right | keysyms::KEY_Down | keysyms::KEY_Page_Down => {
+            Some(LauncherKey::Page(1))
+        }
+        keysyms::KEY_Left | keysyms::KEY_Up | keysyms::KEY_Page_Up => {
+            Some(LauncherKey::Page(-1))
+        }
+        _ => {
+            // Whatever the layout says this key produces, as a character.
+            let character = modified.key_char()?;
+            (!character.is_control()).then_some(LauncherKey::Text(character))
+        }
+    }
 }
 
 impl BitUiState {
@@ -32,6 +63,11 @@ impl BitUiState {
             InputEvent::PointerMotionAbsolute { event } => {
                 self.on_pointer_motion_absolute::<B>(event)
             }
+            // A mouse reports how far it moved, not where it is. Only a
+            // touchpad in absolute mode, a tablet or a nested window gives a
+            // position, so without this the pointer never moves at all on
+            // real hardware.
+            InputEvent::PointerMotion { event } => self.on_pointer_motion::<B>(event),
             InputEvent::PointerButton { event } => self.on_pointer_button::<B>(event),
             InputEvent::PointerAxis { event } => self.on_pointer_axis::<B>(event),
             _ => {}
@@ -86,6 +122,30 @@ impl BitUiState {
                     return FilterResult::Forward;
                 }
 
+                // The launcher takes the keyboard whole: every printable
+                // key goes into its search, which is the only way typing at
+                // it can work without a keybinding eating a letter.
+                if state.launcher_open() {
+                    let key = candidates
+                        .iter()
+                        .find_map(|sym| launcher_key_for(*sym, handle.modified_sym()));
+                    return match key {
+                        Some(key) => FilterResult::Intercept(Intercepted::Launcher(key)),
+                        None => FilterResult::Intercept(Intercepted::Launcher(
+                            LauncherKey::Text('\0'),
+                        )),
+                    };
+                }
+
+                // An open menu takes Escape, and nothing else: BitUI's
+                // menus are not keyboard-driven yet (M3), so every other key
+                // goes where it would have gone.
+                if state.popover_open()
+                    && candidates.contains(&smithay::input::keyboard::keysyms::KEY_Escape.into())
+                {
+                    return FilterResult::Intercept(Intercepted::ClosePopover);
+                }
+
                 for sym in candidates {
                     if let Some(action) = state.keymap.action_for(modifiers, sym) {
                         return FilterResult::Intercept(Intercepted::Binding(action.clone()));
@@ -98,6 +158,14 @@ impl BitUiState {
         match action {
             Some(Intercepted::Binding(action)) => self.run_action(action, serial),
             Some(Intercepted::Dialog(key)) => self.on_dialog_key(key),
+            Some(Intercepted::ClosePopover) => {
+                self.popover_escape();
+            }
+            Some(Intercepted::Launcher(key)) => {
+                if key != LauncherKey::Text('\0') {
+                    self.launcher_key(key);
+                }
+            }
             None => {}
         }
     }
@@ -134,10 +202,14 @@ impl BitUiState {
                 }
             }
             Action::Search => {
-                tracing::warn!(
-                    "search is not implemented yet (M5). It needs the BitUI \
-                     shell, which is not built."
-                );
+                // Until there is a search over everything (M5), this opens
+                // the applications grid — which has a search field in it,
+                // and is what the key is reached for nine times in ten.
+                if self.launcher_open() {
+                    self.hide_applications();
+                } else {
+                    self.show_applications();
+                }
             }
         }
     }
@@ -221,8 +293,6 @@ impl BitUiState {
         &mut self,
         event: B::PointerMotionAbsoluteEvent,
     ) {
-        let serial = SERIAL_COUNTER.next_serial();
-
         let Some(output) = self.space.outputs().next().cloned() else {
             return;
         };
@@ -231,11 +301,48 @@ impl BitUiState {
         };
         let position =
             event.position_transformed(output_geometry.size) + output_geometry.loc.to_f64();
+        self.move_pointer(position, event.time_msec());
+    }
+
+    /// A relative movement: a mouse, or a touchpad in its usual mode.
+    fn on_pointer_motion<B: InputBackend>(&mut self, event: B::PointerMotionEvent) {
+        let position = self.clamp_pointer(self.pointer_location + event.delta());
+        self.move_pointer(position, event.time_msec());
+    }
+
+    /// Keep the pointer on a screen.
+    ///
+    /// Nothing else does: a relative device reports movement forever, and a
+    /// pointer that has left the output is a pointer the user cannot find.
+    /// The far edges are a pixel short of the boundary, so the pointer can
+    /// still reach the last column — where a window's resize halo is.
+    fn clamp_pointer(&self, position: Point<f64, Logical>) -> Point<f64, Logical> {
+        let Some(bounds) = self
+            .space
+            .outputs()
+            .filter_map(|output| self.space.output_geometry(output))
+            .reduce(|a, b| a.merge(b))
+        else {
+            return position;
+        };
+        let (min_x, min_y) = (bounds.loc.x as f64, bounds.loc.y as f64);
+        let max_x = ((bounds.loc.x + bounds.size.w) as f64 - 1.0).max(min_x);
+        let max_y = ((bounds.loc.y + bounds.size.h) as f64 - 1.0).max(min_y);
+        Point::from((position.x.clamp(min_x, max_x), position.y.clamp(min_y, max_y)))
+    }
+
+    /// Put the pointer somewhere, and tell whatever is under it.
+    ///
+    /// The one path both kinds of pointer device end in, so a mouse and a
+    /// touchpad cannot come to disagree about what hovering means.
+    fn move_pointer(&mut self, position: Point<f64, Logical>, time: u32) {
+        let serial = SERIAL_COUNTER.next_serial();
         self.pointer_location = position;
 
-        // The titlebars, the resize halo and the modal dialog belong to the
-        // compositor. When the pointer is over one of them, clients are told
-        // it has left rather than being sent a hover they cannot explain.
+        // The window controls, the resize halo and the modal dialog belong to
+        // the compositor. When the pointer is over one of them, clients are
+        // told it has left rather than being sent a hover they cannot
+        // explain.
         let owned_by_bitui = self.update_frame_hover(position);
         let under = if owned_by_bitui {
             None
@@ -251,7 +358,7 @@ impl BitUiState {
             &MotionEvent {
                 location: position,
                 serial,
-                time: event.time_msec(),
+                time,
             },
         );
         pointer.frame(self);

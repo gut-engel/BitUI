@@ -16,6 +16,7 @@ mod config;
 mod dbus;
 mod focus;
 mod input;
+mod net;
 mod process;
 mod shell;
 mod state;
@@ -99,6 +100,10 @@ smithay::backend::allocator=warn";
     // shell rather than every client.
     state.dbus = dbus::start(&event_loop.handle());
 
+    // The Wi-Fi backend, on its own thread: it talks to a daemon that can
+    // take seconds to answer, and nothing here may wait for it.
+    state.radio = net::start(&event_loop.handle(), state.config.network.backend);
+
     tracing::info!("listening on WAYLAND_DISPLAY={socket_name}");
 
     // NOTE: do *not* set WAYLAND_DISPLAY in our own environment here. The
@@ -109,7 +114,12 @@ smithay::backend::allocator=warn";
     // Children that should talk to BitUI get the variable set on their own
     // Command (see `BitUiState::socket_name`), never process-wide.
 
-    backend::nested::run(&mut event_loop, &mut state)?;
+    // Select backend: DRM/KMS for bare metal, nested for development
+    let backend = std::env::var("BITUI_BACKEND").unwrap_or_else(|_| "nested".to_string());
+    match backend.as_str() {
+        "drm" => backend::drm::run(&mut event_loop, &mut state)?,
+        _ => backend::nested::run(&mut event_loop, &mut state)?,
+    }
 
     tracing::info!("BitUI compositor exiting");
     Ok(())

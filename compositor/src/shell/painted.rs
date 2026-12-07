@@ -66,6 +66,16 @@ impl<K: PartialEq + Clone> Painted<K> {
     /// Repaint if `key` differs from what is already in the buffer, or if the
     /// size changed. Returns `true` when a repaint actually happened, which is
     /// what the tests assert on.
+    /// Forget what was painted, so the next [`Self::ensure`] repaints even
+    /// though its key has not changed.
+    ///
+    /// For a change the key cannot see: the palette is not part of it (every
+    /// surface would carry a copy of the whole thing), so switching between
+    /// light and dark has to say so here.
+    pub fn invalidate(&mut self) {
+        self.painted = None;
+    }
+
     pub fn ensure<F>(&mut self, width: i32, height: i32, key: &K, paint: F) -> bool
     where
         F: FnOnce(&mut Canvas<'_>),

@@ -42,6 +42,18 @@ use crate::state::BitUiState;
 pub const BUS_NAME: &str = "org.bitui.Compositor1";
 pub const OBJECT_PATH: &str = "/org/bitui/Compositor1";
 
+/// The name this compositor claims, which is [`BUS_NAME`] unless
+/// `BITUI_DBUS_NAME` says otherwise.
+///
+/// Only one process can own a bus name, so a second BitUI started beside a
+/// running one is silent on the bus: its calls go to the first, which is a
+/// confusing way to find out that two are running. The override is for
+/// exactly that case — the integration suite drives a second compositor
+/// with the panels turned on while the first is still up.
+pub fn bus_name() -> String {
+    std::env::var("BITUI_DBUS_NAME").unwrap_or_else(|_| BUS_NAME.to_owned())
+}
+
 /// How long a D-Bus caller waits for the compositor to answer a query.
 ///
 /// Long enough that an ordinary busy frame is never mistaken for a hang,
@@ -62,6 +74,27 @@ pub struct WindowInfo {
     pub zoomed: bool,
 }
 
+/// Where the window controls' notch is, as the menu bar needs to know it.
+///
+/// The bar reads this to leave the notch room: with a window zoomed, the
+/// notch rises into the bar's own strip and the bar's first menu starts to
+/// the right of it (ARCHITECTURE.md §4). The sizes are reported whether or
+/// not anything is docked, so the bar can size itself to fit a notch before
+/// one appears — `docked` alone says whether to leave the gap now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, zvariant::Type)]
+pub struct NotchInfo {
+    /// Whether a window's notch is in the bar's strip at this moment.
+    pub docked: bool,
+    /// The notch's left edge, in logical pixels from the output's left edge.
+    /// Where it *would* be when nothing is docked.
+    pub x: i32,
+    /// How wide the gap has to be, fillet included.
+    pub width: i32,
+    /// How tall the notch is. A bar shorter than this cannot host one, and
+    /// the compositor will not dock into it.
+    pub height: i32,
+}
+
 /// What the shell asked the compositor to do.
 ///
 /// Everything that reads state carries its own reply channel, because the
@@ -69,6 +102,8 @@ pub struct WindowInfo {
 #[derive(Debug)]
 pub enum Request {
     ListWindows(mpsc::Sender<Vec<WindowInfo>>),
+    /// Where the notch is, so the menu bar can leave room for it.
+    Notch(mpsc::Sender<NotchInfo>),
     FocusedWindow(mpsc::Sender<Option<WindowInfo>>),
     /// Activate one of the four window controls, by the same path a click on
     /// it takes. `control` is one of `force-kill`, `close`, `minimize`,
@@ -78,6 +113,30 @@ pub enum Request {
         control: String,
         reply: mpsc::Sender<Result<(), String>>,
     },
+    /// Open one of the menu bar's own menus, or close whatever is open.
+    ///
+    /// `name` is `bitui`, `app`, `window`, `control-centre`, or `none` to
+    /// close. This is the same path a press on the title takes. It exists
+    /// because the menus are the compositor's, so there is otherwise no way
+    /// to open one without a pointer — which is what the integration suite
+    /// has to do, and what a keyboard-driven shell will need (M3).
+    OpenMenu {
+        name: String,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    /// Switch the whole desktop between light and dark, which is the
+    /// Control Centre's appearance tile. `theme` is `light` or `dark`.
+    SetTheme {
+        theme: String,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    /// Which of the two is in force, for a shell that has just started.
+    Theme(mpsc::Sender<String>),
+    /// End the session: the same thing the quit keybinding does. The shell's
+    /// Log Out asks for this rather than ending the session itself, so that
+    /// "log out" means the same thing on a TTY as it does nested inside
+    /// another desktop, where it must close BitUI and nothing else.
+    Quit,
     /// Raise and focus a window, as clicking its Dock icon does.
     ActivateWindow {
         id: u32,
@@ -121,12 +180,13 @@ pub fn start(
     // away from the one the user is actually logged into, nor silently
     // inherit it later when that one exits.
     let flags = zbus::fdo::RequestNameFlags::DoNotQueue.into();
-    match connection.request_name_with_flags(BUS_NAME, flags) {
+    let name = bus_name();
+    match connection.request_name_with_flags(name.as_str(), flags) {
         Ok(zbus::fdo::RequestNameReply::PrimaryOwner) => {}
         Ok(other) => {
             tracing::info!(
                 ?other,
-                name = BUS_NAME,
+                name = %name,
                 "another compositor already owns the shell interface; running \
                  without it"
             );
@@ -143,7 +203,7 @@ pub fn start(
         return None;
     }
 
-    tracing::info!(name = BUS_NAME, path = OBJECT_PATH, "D-Bus interface ready");
+    tracing::info!(name = %name, path = OBJECT_PATH, "D-Bus interface ready");
     Some(connection)
 }
 

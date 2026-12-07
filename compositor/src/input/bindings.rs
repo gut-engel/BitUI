@@ -18,6 +18,15 @@ pub struct Modifiers {
 }
 
 impl Modifiers {
+    /// How many are held, so that the simplest binding for an action is the
+    /// one a menu shows.
+    pub fn count(&self) -> u8 {
+        [self.ctrl, self.alt, self.shift, self.logo]
+            .into_iter()
+            .map(u8::from)
+            .sum()
+    }
+
     pub fn from_state(state: &ModifiersState) -> Self {
         Self {
             ctrl: state.ctrl,
@@ -35,6 +44,33 @@ pub struct Binding {
 }
 
 impl Binding {
+    /// Written out the way a person would: `Super+Shift+E`.
+    pub fn describe(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for (held, name) in [
+            (self.modifiers.ctrl, "Ctrl"),
+            (self.modifiers.alt, "Alt"),
+            (self.modifiers.shift, "Shift"),
+            (self.modifiers.logo, "Super"),
+        ] {
+            if held {
+                parts.push(name.to_owned());
+            }
+        }
+        let key = xkbcommon::xkb::keysym_get_name(xkbcommon::xkb::Keysym::new(
+            self.keysym.raw(),
+        ));
+        // Single letters read better capitalised, which is also how the
+        // keycap is printed.
+        let key = if key.chars().count() == 1 {
+            key.to_uppercase()
+        } else {
+            key
+        };
+        parts.push(key);
+        parts.join("+")
+    }
+
     /// Parse `"Super+Shift+q"`. Returns `None` if a part is not recognised.
     pub fn parse(spec: &str) -> Option<Self> {
         let mut modifiers = Modifiers::default();
@@ -116,7 +152,7 @@ impl Action {
             return Some(Self::Spawn(cmd.to_owned()));
         }
         Some(match spec.trim() {
-            "search" => Self::Search,
+            "search" | "applications" => Self::Search,
             "cycle-windows" => Self::CycleWindows,
             "cycle-windows-back" => Self::CycleWindowsBack,
             "close-window" => Self::CloseWindow,
@@ -136,6 +172,25 @@ pub struct Keymap {
 }
 
 impl Keymap {
+    /// How this action is bound, written the way the config writes it.
+    ///
+    /// The menus show real shortcuts or none at all: a menu that prints
+    /// ⌘Q beside "Quit" on a desktop where that does nothing has taught the
+    /// user something false, and they will believe the menu over the
+    /// keyboard.
+    pub fn shortcut_for(&self, action: &Action) -> Option<String> {
+        let mut found: Vec<&Binding> = self
+            .bindings
+            .iter()
+            .filter(|(_, bound)| *bound == action)
+            .map(|(binding, _)| binding)
+            .collect();
+        // Sorted, so a second binding for the same action does not change
+        // which one the menu shows from one run to the next.
+        found.sort_by_key(|binding| (binding.modifiers.count(), binding.keysym.raw()));
+        found.first().map(|binding| binding.describe())
+    }
+
     /// Compile from config. Unparseable entries are reported and skipped, so
     /// one bad line does not cost the user every other binding.
     pub fn from_config(entries: &std::collections::BTreeMap<String, String>) -> Self {

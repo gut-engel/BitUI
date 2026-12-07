@@ -32,6 +32,7 @@ use smithay::wayland::selection::primary_selection::{
 };
 use smithay::wayland::selection::{SelectionHandler, SelectionTarget};
 use smithay::wayland::shell::wlr_layer::WlrLayerShellState;
+use smithay::wayland::shell::kde::decoration::KdeDecorationState;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shm::{ShmHandler, ShmState};
@@ -84,6 +85,10 @@ pub struct WindowData {
     /// The id the shell refers to this window by, assigned on first use and
     /// never reused.
     pub id: Option<u32>,
+    /// The colour of this window's own top edge, read out of the rendered
+    /// frame, which the notch above it is painted in so the two read as one
+    /// surface. `None` until the first sample. See `backend::edge`.
+    pub edge: Option<crate::shell::controls::paint::Rgba8>,
     /// True once the window has been given its initial position. Placement
     /// waits for the first committed buffer, because only then is the
     /// window's real size known.
@@ -105,9 +110,17 @@ pub struct Controls {
     /// same control is what every other desktop does, and what lets a user
     /// change their mind about RED by sliding off it before letting go.
     pub pressed: Option<Control>,
+    /// When RED went down, as long as the pointer has stayed on it. This is
+    /// the hold that force-quits: see
+    /// [`HOLD_TO_KILL`](crate::shell::controls::HOLD_TO_KILL).
+    pub pressed_at: Option<std::time::Instant>,
     /// Whether the pointer is near this window's controls, which is what
-    /// makes the four glyphs appear as a group.
+    /// makes the three glyphs appear as a group.
     pub pointer_over: bool,
+    /// How far out the notch has slid, from 0 (hidden behind the window's own
+    /// top edge) to 1. The controls are not there until the pointer goes for
+    /// them.
+    pub reveal: f32,
     /// The painted overlay, repainted only when the appearance changes.
     pub surface: Painted<ControlsState>,
 }
@@ -144,6 +157,10 @@ pub struct BitUiState {
     /// negotiation itself runs through `shell::decoration`.
     #[allow(dead_code)]
     pub xdg_decoration_state: XdgDecorationState,
+    /// The *other* decoration protocol, KDE's. GTK 4 never learnt
+    /// `xdg-decoration`, so for a large family of applications this is the
+    /// only way to say "I will draw your frame"; see `shell::decoration`.
+    pub kde_decoration_state: KdeDecorationState,
     pub shm_state: ShmState,
     pub seat_state: SeatState<Self>,
     pub data_device_state: DataDeviceState,
@@ -164,11 +181,33 @@ pub struct BitUiState {
     /// requests arrive through a calloop channel instead. `None` when no
     /// session bus was reachable, which is normal in a test harness.
     pub dbus: Option<zbus::blocking::Connection>,
+    /// The last notch position announced to the shell, so the signal is only
+    /// emitted when it actually changes. `None` until the first frame.
+    pub last_notch: Option<crate::dbus::NotchInfo>,
+    /// When the last frame's state was worked out, so that an animation can
+    /// be advanced by the time that actually passed rather than by a frame.
+    /// When and where the last pointer press landed, for double clicks.
+    pub last_click: Option<(u32, smithay::utils::Point<f64, smithay::utils::Logical>)>,
+    pub last_frame: std::time::Instant,
+    /// When the panels were last refreshed, which is what their animations
+    /// are stepped by.
+    pub last_panel_frame: std::time::Instant,
 
     /// Control proportions, derived once from the configured band height.
     pub controls_metrics: Metrics,
     /// Control and dialog colours.
+    /// What the Wi-Fi menu shows, as the backend last reported it, and the
+    /// handle commands go back out through.
+    pub wifi: crate::net::Wifi,
+    pub radio: Option<crate::net::Radio>,
     pub palette: Palette,
+    /// Which appearance [`Self::palette`] is for, so that Automatic can
+    /// notice when the desktop has crossed from light to dark.
+    pub palette_is_dark: bool,
+
+    /// The menu bar and the Dock: BitUI's own, drawn by the compositor, as
+    /// much a part of it as the window controls (`shell::panel`).
+    pub panels: crate::shell::panel::Panels,
     /// The shader that cuts window corners, compiled once the renderer
     /// exists. `None` if it would not compile, in which case windows keep
     /// square corners rather than not being drawn.
@@ -184,6 +223,9 @@ pub struct BitUiState {
     /// is over something the compositor owns — a window's resize halo, or its
     /// controls. `None` when the client under the pointer decides.
     pub frame_cursor: Option<crate::shell::cursor::Shape>,
+    /// When the windows' edge colours were last read out of the frame, so the
+    /// notch can continue the window it hangs from. See `backend::edge`.
+    pub edge_sampler: crate::backend::edge::EdgeSampler,
     /// The font the compositor draws body text with.
     /// `None` when no font could be found, in which case BitUI draws its
     /// frames without text rather than refusing to start.
@@ -222,6 +264,12 @@ impl BitUiState {
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
+        // Announced as `Server`, which is what a client that never asks gets
+        // told the default is.
+        let kde_decoration_state = KdeDecorationState::new::<Self>(
+            &dh,
+            smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode::Server,
+        );
         let shm_state = ShmState::new::<Self>(&dh, Vec::new());
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         let data_device_state = DataDeviceState::new::<Self>(&dh);
@@ -262,6 +310,10 @@ impl BitUiState {
         let controls_metrics = Metrics::new(config.appearance.controls_height);
 
         let palette = Palette::for_theme(config.appearance.theme);
+        let panels = crate::shell::panel::Panels::new(config.appearance.bar_height);
+        // Automatic starts dark and corrects itself on the first frame that
+        // has a backdrop to read, which is a twentieth of a second later.
+        let starts_dark = config.appearance.is_dark(None);
 
         let font = Font::discover(config.appearance.font.as_deref());
         match &font {
@@ -293,6 +345,7 @@ impl BitUiState {
             xdg_shell_state,
             layer_shell_state,
             xdg_decoration_state,
+            kde_decoration_state,
             shm_state,
             seat_state,
             data_device_state,
@@ -305,12 +358,21 @@ impl BitUiState {
             // 1 rather than 0, so an uninitialised id in a caller is obvious.
             next_window_id: std::cell::Cell::new(1),
             dbus: None,
+            last_notch: None,
+            last_click: None,
+            last_frame: std::time::Instant::now(),
+            last_panel_frame: std::time::Instant::now(),
             controls_metrics,
+            wifi: crate::net::Wifi::default(),
+            radio: None,
             palette,
+            palette_is_dark: starts_dark,
+            panels,
             corner_shader: None,
             cursor: Cursor::default(),
             cursor_status: CursorImageStatus::default_named(),
             frame_cursor: None,
+            edge_sampler: crate::backend::edge::EdgeSampler::new(),
             font,
             font_strong,
             confirm: None,
@@ -340,6 +402,16 @@ impl BitUiState {
         let mut zone = smithay::desktop::layer_map_for_output(output).non_exclusive_zone();
         // `non_exclusive_zone` is output-relative; place it in global space.
         zone.loc += output_geometry.loc;
+
+        // BitUI's own menu bar and Dock, which are not layer surfaces and so
+        // are not in that map: they are parts of the compositor, and they
+        // reserve their strips here for the same reason a panel's exclusive
+        // zone is honoured — a window must not be placed under either.
+        let (top, bottom) = self.panel_insets(output);
+        let taken = (top + bottom).min(zone.size.h.saturating_sub(1).max(0));
+        let top = top.min(taken);
+        zone.loc.y += top;
+        zone.size.h -= taken;
         zone
     }
 

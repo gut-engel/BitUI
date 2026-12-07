@@ -6,8 +6,10 @@
 
 use smithay::desktop::Window;
 
-use super::{Request, WindowInfo, OBJECT_PATH};
+use super::{NotchInfo, Request, WindowInfo, OBJECT_PATH};
+use crate::config::Theme;
 use crate::shell::controls::geometry::Control;
+use crate::shell::controls::paint::Palette;
 use crate::state::{window_data, BitUiState};
 
 impl BitUiState {
@@ -73,6 +75,9 @@ impl BitUiState {
                     .collect();
                 let _ = reply.send(windows);
             }
+            Request::Notch(reply) => {
+                let _ = reply.send(self.notch_info());
+            }
             Request::FocusedWindow(reply) => {
                 let focused = self
                     .focused_window()
@@ -82,6 +87,19 @@ impl BitUiState {
             Request::ActivateControl { id, control, reply } => {
                 let _ = reply.send(self.dbus_activate_control(id, &control));
             }
+            Request::OpenMenu { name, reply } => {
+                let _ = reply.send(self.dbus_open_menu(&name));
+            }
+            Request::SetTheme { theme, reply } => {
+                let _ = reply.send(self.dbus_set_theme(&theme));
+            }
+            Request::Quit => {
+                tracing::info!("quit requested over D-Bus");
+                self.loop_signal.stop();
+            }
+            Request::Theme(reply) => {
+                let _ = reply.send(theme_name(self.config.appearance.theme).to_owned());
+            }
             Request::ActivateWindow { id, reply } => {
                 let _ = reply.send(self.dbus_activate_window(id));
             }
@@ -89,11 +107,19 @@ impl BitUiState {
     }
 
     fn dbus_activate_control(&mut self, id: u32, control: &str) -> Result<(), String> {
+        // The name is checked before the window is looked up, so that a
+        // caller with a typo is told about the typo rather than about
+        // whichever window it happened to aim at.
+        //
+        // "force-kill" is not a control any more — RED held down is — but it
+        // stays in the interface, because a Dock context menu and a window
+        // list both need a way to end an application that has stopped
+        // answering, and neither of them has a button to hold.
         let control = match control {
-            "force-kill" => Control::ForceKill,
-            "close" => Control::Close,
-            "minimize" => Control::Minimize,
-            "zoom" => Control::Zoom,
+            "force-kill" => None,
+            "close" => Some(Control::Close),
+            "minimize" => Some(Control::Minimize),
+            "zoom" => Some(Control::Zoom),
             other => {
                 return Err(format!(
                     "unknown control {other:?}; expected force-kill, close, \
@@ -104,8 +130,14 @@ impl BitUiState {
         let window = self
             .window_by_id(id)
             .ok_or_else(|| format!("no window with id {id}"))?;
-        // Exactly what a click on the control does, confirmation included.
-        self.activate_control(&window, control);
+
+        match control {
+            // Exactly what a click on the control does.
+            Some(control) => self.activate_control(&window, control),
+            // The confirmation path rather than killing outright: unlike
+            // holding RED, one D-Bus call is not in itself a deliberate act.
+            None => self.request_force_kill(&window),
+        }
         Ok(())
     }
 
@@ -119,6 +151,140 @@ impl BitUiState {
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         self.focus_window(&window, serial);
         Ok(())
+    }
+
+    /// Open a menu by name, as a press on its title does.
+    fn dbus_open_menu(&mut self, name: &str) -> Result<(), String> {
+        use crate::shell::panel::layout::{Item, Module};
+        let item = match name {
+            "none" => {
+                self.close_popover();
+                return Ok(());
+            }
+            "bitui" | "system" => Item::Mark,
+            "app" | "application" => Item::App,
+            "window" | "windows" => Item::Windows,
+            "control-centre" | "control-center" => Item::Status(Module::Controls),
+            "wifi" | "wi-fi" => Item::Status(Module::Wifi),
+            "applications" | "launcher" => {
+                self.show_applications();
+                return Ok(());
+            }
+            other => {
+                return Err(format!(
+                    "unknown menu {other:?}; expected bitui, app, window, \
+                     wifi, control-centre, applications or none"
+                ))
+            }
+        };
+        self.open_popover(item);
+        if !self.popover_open() {
+            return Err(
+                "the menu bar is not drawn in this session (appearance.panels = false)"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Switch the desktop between light and dark, by name.
+    fn dbus_set_theme(&mut self, theme: &str) -> Result<(), String> {
+        let theme = match theme {
+            "light" => Theme::Light,
+            "dark" => Theme::Dark,
+            "auto" | "automatic" => Theme::Auto,
+            other => {
+                return Err(format!(
+                    "unknown theme {other:?}; expected light, dark or auto"
+                ))
+            }
+        };
+        self.set_theme(theme);
+        Ok(())
+    }
+
+    /// Switch the desktop between light and dark.
+    ///
+    /// The menu bar's own appearance menu and the shell's D-Bus call come
+    /// through here alike, so switching the theme means one thing however it
+    /// was asked for.
+    pub fn set_theme(&mut self, theme: Theme) {
+        if self.config.appearance.theme == theme {
+            return;
+        }
+        self.config.appearance.theme = theme;
+        let dark = self.desktop_is_dark();
+        self.apply_appearance(dark);
+
+        let name = theme_name(theme).to_owned();
+        self.emit(|emitter| {
+            zbus::block_on(super::interface::Compositor::theme_changed(
+                emitter,
+                name.clone(),
+            ))
+        });
+        tracing::info!(theme = %name, "appearance switched");
+    }
+
+    /// Repaint everything BitUI draws for a light or dark desktop.
+    ///
+    /// None of it would repaint on its own: the palette is not part of any
+    /// repaint key, so as far as each cached surface is concerned nothing
+    /// has changed. This is also the path Automatic takes when the scene
+    /// behind the panels crosses over.
+    pub fn apply_appearance(&mut self, dark: bool) {
+        self.palette_is_dark = dark;
+        self.palette = Palette::for_dark(dark);
+        for window in self.space.elements() {
+            if let Some(controls) = window_data(window).borrow_mut().controls.as_mut() {
+                controls.surface.invalidate();
+            }
+        }
+        if let Some(confirm) = self.confirm.as_mut() {
+            confirm.surface.invalidate();
+        }
+        // The menu bar, the Dock and anything open out of them.
+        self.panels.bar_surface.invalidate();
+        self.panels.dock_surface.invalidate();
+        if let Some(open) = self.panels.open.as_mut() {
+            open.surface.invalidate();
+        }
+    }
+
+    /// Where the notch is, for the menu bar.
+    ///
+    /// The sizes come from the controls' own metrics, so the bar is told what
+    /// to reserve by the code that draws it rather than by a number copied
+    /// into the shell's configuration.
+    pub fn notch_info(&self) -> NotchInfo {
+        let docked = self.docked_notch();
+        let fallback_x = self
+            .active_output()
+            .map_or(0, |output| self.window_zone(&output).loc.x);
+        let metrics = &self.controls_metrics;
+        NotchInfo {
+            docked: docked.is_some(),
+            x: docked.as_ref().map_or(fallback_x, |(_, rect)| rect.loc.x),
+            width: metrics.notch_rect().size.w + metrics.notch_fillet,
+            height: metrics.height,
+        }
+    }
+
+    /// Emit [`Self::notch_info`] if it has changed since the last frame.
+    ///
+    /// Called once a frame rather than from each of the half-dozen events
+    /// that can move a notch — zoom, focus, a window closing, a panel
+    /// changing its exclusive zone — because one comparison a frame cannot
+    /// go stale, and six call sites eventually would.
+    pub fn announce_notch_if_changed(&mut self) {
+        let notch = self.notch_info();
+        if self.last_notch == Some(notch) {
+            return;
+        }
+        self.last_notch = Some(notch);
+        self.emit(|emitter| {
+            zbus::block_on(super::interface::Compositor::notch_changed(emitter, notch))
+        });
     }
 
     /// Tell the shell that focus moved.
@@ -209,5 +375,29 @@ impl BitUiState {
         self.next_window_id.set(id.wrapping_add(1));
         data.id = Some(id);
         id
+    }
+}
+
+/// The name the D-Bus interface uses for a theme, which is also the name the
+/// configuration file uses.
+fn theme_name(theme: Theme) -> &'static str {
+    match theme {
+        Theme::Light => "light",
+        Theme::Dark => "dark",
+        Theme::Auto => "auto",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_two_theme_names_round_trip_through_the_interface() {
+        // The shell sends back what it was given, so the two spellings have
+        // to be the same two in both directions.
+        for (name, theme) in [("light", Theme::Light), ("dark", Theme::Dark)] {
+            assert_eq!(theme_name(theme), name);
+        }
     }
 }

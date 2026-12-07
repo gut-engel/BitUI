@@ -483,7 +483,16 @@ pub struct CursorState {
     /// height, so the I-beam and the resize arrows come out in proportion to
     /// it instead of all being stretched to the same size.
     pub height: u32,
-    /// Whether the dark theme's pointer is in use.
+    /// Whether the pointer is inverted: white with a black edge, instead of
+    /// the other way round.
+    ///
+    /// Not the theme. The pointer is the one thing on screen that is over
+    /// everything else — a page, a photograph, a dark window on a light
+    /// desktop — so it is black with a white edge always, and inverting it
+    /// with the appearance only means it disappears over half of what it
+    /// passes across. The flag stays because inverting it is a real
+    /// accessibility setting (`appearance.invert_cursor`), chosen on
+    /// purpose rather than as a side effect of the desktop being dark.
     pub dark: bool,
     /// Which pointer to draw.
     pub shape: Shape,
@@ -574,9 +583,7 @@ fn paint(canvas: &mut Canvas<'_>, state: CursorState) {
             .map(|(points, _)| points)
     };
 
-    // Light mode draws a black pointer with a white edge; dark mode inverts
-    // it, because a black pointer disappears over a dark window just as a
-    // white one does over a page.
+    // Black with a white edge, unless the user asked for the opposite.
     let (fill, edge) = if state.dark {
         (Rgba::grey(1.0), Rgba::grey(0.0))
     } else {
@@ -632,7 +639,7 @@ impl crate::state::BitUiState {
     pub fn refresh_cursor(&mut self) {
         let state = CursorState {
             height: self.config.appearance.cursor_height.clamp(8, 128) as u32,
-            dark: matches!(self.config.appearance.theme, crate::config::Theme::Dark),
+            dark: self.config.appearance.invert_cursor,
             shape: self.cursor_shape(),
         };
         self.cursor.ensure(state);
@@ -718,7 +725,7 @@ mod tests {
     }
 
     #[test]
-    fn the_arrow_is_dark_with_a_light_edge_in_light_mode() {
+    fn the_arrow_is_dark_with_a_light_edge_whatever_the_desktop_is_wearing() {
         let (mut data, w, h) = render(light());
         // Inside the body of the arrow, a third of the way down.
         let inside = pixel_at(&mut data, w, h, MARGIN + 2, MARGIN + 7);
@@ -732,13 +739,13 @@ mod tests {
     }
 
     #[test]
-    fn the_dark_pointer_inverts_so_it_reads_on_a_dark_window() {
+    fn the_inverted_pointer_is_white_for_anyone_who_asks_for_it() {
         let (mut data, w, h) = render(CursorState {
             dark: true,
             ..light()
         });
         let inside = pixel_at(&mut data, w, h, MARGIN + 2, MARGIN + 7);
-        assert!(inside.r > 0.7, "the dark-mode arrow is not light: {inside:?}");
+        assert!(inside.r > 0.7, "the inverted arrow is not light: {inside:?}");
     }
 
     #[test]

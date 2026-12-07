@@ -100,6 +100,14 @@ pub struct Canvas<'a> {
     data: &'a mut [u8],
     width: i32,
     height: i32,
+    /// Added to the y of everything drawn. An animation that slides a shape
+    /// in and out of its own buffer is one number here rather than an offset
+    /// threaded through every coordinate in a paint routine — and the buffer
+    /// edge does the clipping for free.
+    shift_y: i32,
+    /// Multiplies the alpha of everything drawn, for fading a whole surface
+    /// in without repainting it a second way.
+    alpha: f32,
 }
 
 impl<'a> Canvas<'a> {
@@ -117,7 +125,21 @@ impl<'a> Canvas<'a> {
             data,
             width,
             height,
+            shift_y: 0,
+            alpha: 1.0,
         })
+    }
+
+    /// Draw everything after this `dy` pixels further down, clipped by the
+    /// buffer as usual.
+    pub fn shift_down(&mut self, dy: i32) {
+        self.shift_y = dy;
+    }
+
+    /// Fade everything drawn after this. Compounds with the coverage each
+    /// shape works out for its own edges.
+    pub fn set_alpha(&mut self, alpha: f32) {
+        self.alpha = alpha.clamp(0.0, 1.0);
     }
 
     pub fn width(&self) -> i32 {
@@ -153,6 +175,7 @@ impl<'a> Canvas<'a> {
     }
 
     fn offset(&self, x: i32, y: i32) -> Option<usize> {
+        let y = y + self.shift_y;
         if x < 0 || y < 0 || x >= self.width || y >= self.height {
             return None;
         }
@@ -169,7 +192,7 @@ impl<'a> Canvas<'a> {
     /// is how every edge in BitUI's own drawing is antialiased: a shape works
     /// out how much of each pixel it covers and the canvas does the rest.
     pub fn blend_with_coverage(&mut self, x: i32, y: i32, colour: Rgba, coverage: f32) {
-        let coverage = coverage.clamp(0.0, 1.0);
+        let coverage = coverage.clamp(0.0, 1.0) * self.alpha;
         let src_a = (colour.a * coverage).clamp(0.0, 1.0);
         if src_a <= 0.0 {
             return;
@@ -221,7 +244,7 @@ impl<'a> Canvas<'a> {
 
     /// Shared body of the rounded-rectangle fills: work out antialiased
     /// coverage per pixel, then ask `colour_at` what to put there.
-    fn rounded_rect_with<F>(
+    pub fn rounded_rect_with<F>(
         &mut self,
         rect: Rectangle<i32, Logical>,
         radius: i32,
@@ -420,6 +443,60 @@ impl<'a> Canvas<'a> {
 
     /// An antialiased circular outline, `thickness` pixels wide, drawn inside
     /// `radius`. Used for the rim that gives an Aqua control its depth.
+    /// A ring, drawn only for part of the way round: from `start` radians
+    /// clockwise through `sweep` radians, with zero at twelve o'clock.
+    ///
+    /// Clockwise from the top because that is how a thing that is filling up
+    /// reads — a progress ring, a timer — and because the one place BitUI
+    /// uses it is RED filling as it is held down.
+    pub fn stroke_arc(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        start: f32,
+        sweep: f32,
+        thickness: f32,
+        colour: Rgba,
+    ) {
+        if sweep <= 0.0 || radius <= 0.0 {
+            return;
+        }
+        let sweep = sweep.min(std::f32::consts::TAU);
+        let half = thickness / 2.0;
+        let outer = radius + half + 1.0;
+        let (x0, x1) = ((cx - outer).floor() as i32, (cx + outer).ceil() as i32);
+        let (y0, y1) = ((cy - outer).floor() as i32, (cy + outer).ceil() as i32);
+
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                let distance = (dx * dx + dy * dy).sqrt();
+                // How much of this pixel the ring covers, across its width.
+                let coverage = (half + 0.5 - (distance - radius).abs()).clamp(0.0, 1.0);
+                if coverage <= 0.0 {
+                    continue;
+                }
+                // Clockwise from twelve: x is the sine, and y is negated
+                // because the canvas grows downwards.
+                let angle = dx.atan2(-dy).rem_euclid(std::f32::consts::TAU);
+                let travelled = (angle - start).rem_euclid(std::f32::consts::TAU);
+                if travelled > sweep {
+                    // Feather the leading end over one pixel of arc, so a
+                    // ring that is part way round does not have a hard step
+                    // on it.
+                    let overshoot = (travelled - sweep) * radius;
+                    if overshoot > 1.0 {
+                        continue;
+                    }
+                    self.blend_with_coverage(x, y, colour, coverage * (1.0 - overshoot));
+                    continue;
+                }
+                self.blend_with_coverage(x, y, colour, coverage);
+            }
+        }
+    }
+
     pub fn stroke_circle(&mut self, cx: f32, cy: f32, radius: f32, thickness: f32, colour: Rgba) {
         if radius <= 0.0 || thickness <= 0.0 {
             return;
@@ -473,6 +550,45 @@ impl<'a> Canvas<'a> {
 
     /// Blend an 8-bit coverage mask — what a glyph rasteriser produces — at
     /// `(x, y)`, in `colour`.
+    /// Composite a straight-alpha RGBA image at `(x, y)`.
+    ///
+    /// This is how an application's own icon gets onto a BitUI surface: it
+    /// is decoded elsewhere (`shell::panel::apps`) and arrives as plain
+    /// pixels, so the only thing to do here is blend them. `alpha` scales
+    /// the whole image, which is what the launcher's fade uses.
+    pub fn blend_rgba(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        pixels: &[u8],
+        alpha: f32,
+    ) {
+        if width <= 0 || height <= 0 || alpha <= 0.0 {
+            return;
+        }
+        if pixels.len() < (width * height * 4) as usize {
+            return;
+        }
+        for row in 0..height {
+            for column in 0..width {
+                let pixel = &pixels[((row * width + column) * 4) as usize..][..4];
+                let a = pixel[3] as f32 / 255.0 * alpha;
+                if a <= 0.0 {
+                    continue;
+                }
+                let colour = Rgba::new(
+                    pixel[0] as f32 / 255.0,
+                    pixel[1] as f32 / 255.0,
+                    pixel[2] as f32 / 255.0,
+                    a,
+                );
+                self.blend(x + column, y + row, colour);
+            }
+        }
+    }
+
     pub fn blend_mask(
         &mut self,
         x: i32,
@@ -1012,4 +1128,86 @@ mod tests {
         assert_eq!(base.lighten(1.0).r, 1.0);
         assert_eq!(base.darken(1.0).r, 0.0);
     }
+
+    #[test]
+    fn a_shifted_canvas_draws_lower_and_the_buffer_does_the_clipping() {
+        let mut data = vec![0u8; 4 * 10 * 10];
+        let mut canvas = Canvas::new(&mut data, 10, 10).unwrap();
+        canvas.shift_down(3);
+        canvas.fill_rect(
+            Rectangle::new(Point::from((0, 0)), Size::from((10, 10))),
+            Rgba::new(1.0, 1.0, 1.0, 1.0),
+        );
+        canvas.shift_down(0);
+        assert_eq!(
+            canvas.pixel(0, 0).unwrap().a,
+            0.0,
+            "the top three rows should be left untouched"
+        );
+        assert_eq!(canvas.pixel(0, 3).unwrap().a, 1.0);
+        // The bottom three rows of the rectangle fell off the end rather
+        // than wrapping round, which is what makes this safe to animate.
+        assert_eq!(canvas.pixel(9, 9).unwrap().a, 1.0);
+    }
+
+    #[test]
+    fn a_canvas_alpha_fades_everything_drawn_after_it() {
+        let mut data = vec![0u8; 4 * 4 * 4];
+        let mut canvas = Canvas::new(&mut data, 4, 4).unwrap();
+        canvas.set_alpha(0.5);
+        canvas.blend(1, 1, Rgba::new(1.0, 1.0, 1.0, 1.0));
+        let faded = canvas.pixel(1, 1).unwrap();
+        assert!((faded.a - 0.5).abs() < 0.01, "{faded:?}");
+    }
+
+    #[test]
+    fn an_arc_starts_at_the_top_and_fills_clockwise() {
+        let mut data = vec![0u8; 4 * 40 * 40];
+        let mut canvas = Canvas::new(&mut data, 40, 40).unwrap();
+        // A quarter turn: twelve o'clock round to three o'clock.
+        canvas.stroke_arc(
+            20.0,
+            20.0,
+            12.0,
+            0.0,
+            std::f32::consts::FRAC_PI_2,
+            3.0,
+            Rgba::new(1.0, 1.0, 1.0, 1.0),
+        );
+        let top = canvas.pixel(20, 8).unwrap();
+        let right = canvas.pixel(32, 20).unwrap();
+        let bottom = canvas.pixel(20, 32).unwrap();
+        let left = canvas.pixel(8, 20).unwrap();
+        assert!(top.a > 0.5, "twelve o'clock should be drawn: {top:?}");
+        assert!(right.a > 0.5, "three o'clock should be drawn: {right:?}");
+        assert_eq!(bottom.a, 0.0, "six o'clock is past the sweep");
+        assert_eq!(left.a, 0.0, "nine o'clock is past the sweep");
+    }
+
+    #[test]
+    fn a_full_sweep_closes_the_ring() {
+        let mut data = vec![0u8; 4 * 40 * 40];
+        let mut canvas = Canvas::new(&mut data, 40, 40).unwrap();
+        canvas.stroke_arc(
+            20.0,
+            20.0,
+            12.0,
+            0.0,
+            std::f32::consts::TAU,
+            3.0,
+            Rgba::new(1.0, 1.0, 1.0, 1.0),
+        );
+        for (x, y) in [(20, 8), (32, 20), (20, 32), (8, 20)] {
+            assert!(
+                canvas.pixel(x, y).unwrap().a > 0.5,
+                "({x}, {y}) should be on a closed ring"
+            );
+        }
+        assert_eq!(
+            canvas.pixel(20, 20).unwrap().a,
+            0.0,
+            "a ring is not a disc"
+        );
+    }
+
 }

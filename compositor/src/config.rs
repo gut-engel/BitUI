@@ -14,11 +14,36 @@ use serde::Deserialize;
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub appearance: Appearance,
+    pub network: Network,
     pub window_controls: WindowControls,
     pub input: InputConfig,
     pub layout: Layout,
     /// Keybindings, as `"Super+Space" = "search"`.
     pub keybindings: BTreeMap<String, String>,
+}
+
+/// Which daemon the Wi-Fi menu asks.
+///
+/// Its own section because this is the first of the settings that say what
+/// BitUI talks to rather than what it looks like, and because Settings will
+/// write it: `[network] backend = "iwd"`.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Network {
+    pub backend: crate::net::Backend,
+}
+
+/// When a window's controls are on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Reveal {
+    /// Hidden until the pointer goes for them, which is the BitUI look: a
+    /// window at rest is nothing but the application.
+    #[default]
+    Hover,
+    /// Always out. For anyone who would rather see them, and for the
+    /// integration tests, which have no pointer to move.
+    Always,
 }
 
 /// Light or dark appearance.
@@ -28,19 +53,32 @@ pub enum Theme {
     #[default]
     Light,
     Dark,
+    /// Follow what is on screen: the panels read the scene behind them, and
+    /// a dark desktop gets a dark menu bar. The same idea as a pair of
+    /// sunglasses, and the only setting that needs no decision.
+    Auto,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Appearance {
-    /// Light or dark. Light is the default, as on the desktop BitUI's look is
-    /// drawn from.
+    /// Light or dark. Dark is the default appearance of BitUI's shell.
     pub theme: Theme,
+    /// Draw the pointer white with a black edge instead of the other way
+    /// round. An accessibility setting, not part of the appearance: the
+    /// pointer passes over everything on screen, so it keeps one colour
+    /// whether the desktop is light or dark.
+    pub invert_cursor: bool,
     /// Optional translucency — the Liquid Glass material. Off by default: the
     /// default BitUI appearance is the flat, matte one.
     pub liquid_glass: bool,
     /// Desktop background, until the wallpaper engine lands (M6).
-    pub background_color: [f32; 4],
+    ///
+    /// Unset, it follows the appearance: a near-black desktop in the dark
+    /// one, a light grey in the light one. Switching between them has to
+    /// change something you can see from across the room, or the switch
+    /// looks broken however correct it is.
+    pub background_color: Option<[f32; 4]>,
     /// Radius of a window's rounded corners, in logical pixels. 0 squares
     /// them off.
     pub window_corner_radius: i32,
@@ -48,11 +86,17 @@ pub struct Appearance {
     /// draws its arrow at, which is what the rest of the desktop will look
     /// like next to it.
     pub cursor_height: i32,
-    /// Height of the band at the top of a window that the four controls are
+    /// Height of the band at the top of a window that the three controls are
     /// centred in. Nothing is painted across it — BitUI draws no titlebar —
     /// so this sets the controls' size and spacing, not a strip's height.
     pub controls_height: i32,
-    /// Whether to draw the notch behind the four controls.
+    /// Whether the controls stay hidden until the pointer goes for them.
+    ///
+    /// `hover` by default: a window at rest is nothing but the application,
+    /// and the notch slides out of its top edge when the pointer comes near
+    /// that corner. `always` keeps them out.
+    pub controls_reveal: Reveal,
+    /// Whether to draw the notch behind the three controls.
     ///
     /// On by default. The controls float on the window's own content, which
     /// is right for an application that leaves its top-left corner clear and
@@ -67,21 +111,63 @@ pub struct Appearance {
     /// Empty or unset means BitUI finds one itself, and falls back to the
     /// regular face if there is no heavier one.
     pub font_strong: Option<String>,
+    /// Whether BitUI draws its own menu bar and Dock.
+    ///
+    /// On by default: they are parts of the desktop, not accessories to it
+    /// (see `shell::panel`). Off is for running BitUI as a bare compositor,
+    /// and for tests that want the whole output to themselves.
+    pub panels: bool,
+    /// Whether the panels are frosted glass: what is behind them read back
+    /// out of the frame, blurred and tinted (`shell::panel::backdrop`).
+    ///
+    /// On by default. Off makes them a plain translucent tint, which is what
+    /// they fall back to anyway on the first frames of a session.
+    pub panel_glass: bool,
+    /// Height of the menu bar, in logical pixels. Everything else in the bar
+    /// and the Dock is sized from this.
+    pub bar_height: i32,
 }
 
 impl Default for Appearance {
     fn default() -> Self {
         Self {
-            theme: Theme::Light,
+            theme: Theme::Dark,
+            invert_cursor: false,
+            controls_reveal: Reveal::default(),
             liquid_glass: false,
-            background_color: [0.10, 0.11, 0.13, 1.0],
+            background_color: None,
             window_corner_radius: 10,
             cursor_height: 19,
             controls_height: 28,
             controls_notch: true,
             font: None,
             font_strong: None,
+            panels: true,
+            panel_glass: true,
+            bar_height: 28,
         }
+    }
+}
+
+impl Appearance {
+    /// Whether the desktop is dark, with Automatic resolved against what is
+    /// behind the panels (`shell::panel::backdrop`); `behind` is that, or
+    /// `None` before the first frame has been read back.
+    pub fn is_dark(&self, behind_is_dark: Option<bool>) -> bool {
+        match self.theme {
+            Theme::Light => false,
+            Theme::Dark => true,
+            Theme::Auto => behind_is_dark.unwrap_or(true),
+        }
+    }
+
+    /// What to clear the screen to.
+    pub fn background(&self, dark: bool) -> [f32; 4] {
+        self.background_color.unwrap_or(if dark {
+            [0.10, 0.11, 0.13, 1.0]
+        } else {
+            [0.87, 0.87, 0.89, 1.0]
+        })
     }
 }
 
@@ -152,6 +238,12 @@ impl Default for Layout {
 impl Config {
     /// `$XDG_CONFIG_HOME/bitui/compositor.toml`, or `~/.config/...`.
     pub fn path() -> Option<PathBuf> {
+        // An explicit path wins, which is how the integration tests run the
+        // compositor against a configuration of their own without touching
+        // the one the developer is using.
+        if let Some(path) = std::env::var_os("BITUI_CONFIG") {
+            return Some(PathBuf::from(path));
+        }
         let dir = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
@@ -209,6 +301,7 @@ impl Config {
     pub fn default_keybindings() -> BTreeMap<String, String> {
         [
             ("Super+Space", "search"),
+            ("Super+a", "applications"),
             ("Alt+Tab", "cycle-windows"),
             ("Alt+Shift+Tab", "cycle-windows-back"),
             ("Super+q", "close-window"),

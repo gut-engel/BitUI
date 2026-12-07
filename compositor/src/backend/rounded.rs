@@ -38,7 +38,7 @@ use smithay::utils::{Buffer, Physical, Point, Rectangle, Scale, Transform};
 /// Uniform names, which must match the shader below.
 const WINDOW: &str = "bitui_window";
 const DEST: &str = "bitui_dest";
-const RADIUS: &str = "bitui_radius";
+const RADII: &str = "bitui_radii";
 
 /// The fragment shader: Smithay's own, with a rounded-rectangle cut added.
 const SHADER: &str = r#"#version 100
@@ -67,12 +67,25 @@ uniform float tint;
 // pixels: x, y, width, height.
 uniform vec4 bitui_window;
 uniform vec4 bitui_dest;
-uniform float bitui_radius;
+// One radius per corner, clockwise from the top-left. They differ because a
+// window with a notch above its top-left corner must leave that corner
+// square: the notch supplies the rounded one, and two rounded corners in the
+// same place is exactly the join this design is trying not to have.
+uniform vec4 bitui_radii;
 
 // Signed distance to a rounded rectangle: negative inside, positive outside.
 float rounded_box(vec2 point, vec2 half_size, float radius) {
     vec2 q = abs(point) - half_size + radius;
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - radius;
+}
+
+// The radius that applies to a point, from which quadrant of the box it is
+// in. A fragment is only ever near one corner, so picking that corner's
+// radius is all a per-corner rounded box needs.
+float radius_for(vec2 point, vec4 radii) {
+    float top = point.x < 0.0 ? radii.x : radii.y;
+    float bottom = point.x < 0.0 ? radii.w : radii.z;
+    return point.y < 0.0 ? top : bottom;
 }
 
 void main() {
@@ -89,14 +102,18 @@ void main() {
         color = vec4(0.0, 0.2, 0.0, 0.2) + color * 0.8;
 #endif
 
-    if (bitui_radius > 0.0) {
+    if (max(max(bitui_radii.x, bitui_radii.y), max(bitui_radii.z, bitui_radii.w)) > 0.0) {
         // Where this fragment is on the output, from its position within the
         // element being drawn.
         vec2 position = bitui_dest.xy + v_coords * bitui_dest.zw;
         vec2 half_size = bitui_window.zw * 0.5;
         vec2 centre = bitui_window.xy + half_size;
-        float radius = min(bitui_radius, min(half_size.x, half_size.y));
-        float distance = rounded_box(position - centre, half_size, radius);
+        vec2 point = position - centre;
+        float radius = min(
+            radius_for(point, bitui_radii),
+            min(half_size.x, half_size.y)
+        );
+        float distance = rounded_box(point, half_size, radius);
         // One pixel of feathering across the edge: enough to antialias, not
         // enough to look blurred.
         color *= 1.0 - smoothstep(-0.5, 0.5, distance);
@@ -113,7 +130,7 @@ pub fn compile(renderer: &mut GlesRenderer) -> Option<GlesTexProgram> {
         &[
             UniformName::new(WINDOW, UniformType::_4f),
             UniformName::new(DEST, UniformType::_4f),
-            UniformName::new(RADIUS, UniformType::_1f),
+            UniformName::new(RADII, UniformType::_4f),
         ],
     ) {
         Ok(program) => Some(program),
@@ -134,7 +151,7 @@ pub struct RoundedWindow {
     program: GlesTexProgram,
     /// The whole window, in physical pixels — the shape being cut.
     window: Rectangle<i32, Physical>,
-    radius: f32,
+    radii: [f32; 4],
 }
 
 impl RoundedWindow {
@@ -142,13 +159,13 @@ impl RoundedWindow {
         inner: WaylandSurfaceRenderElement<GlesRenderer>,
         program: GlesTexProgram,
         window: Rectangle<i32, Physical>,
-        radius: f32,
+        radii: [f32; 4],
     ) -> Self {
         Self {
             inner,
             program,
             window,
-            radius,
+            radii,
         }
     }
 }
@@ -237,7 +254,7 @@ impl RenderElement<GlesRenderer> for RoundedWindow {
                         dst.size.h as f32,
                     ],
                 ),
-                Uniform::new(RADIUS, self.radius),
+                Uniform::new(RADII, self.radii),
             ],
         );
         let result = self.inner.draw(frame, src, dst, damage, opaque_regions);

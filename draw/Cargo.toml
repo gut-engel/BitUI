@@ -1,0 +1,21 @@
+# The software drawing BitUI does for itself: a canvas and a glyph cache.
+#
+# Its own crate because two processes need it — the compositor, which paints
+# the menu bar, the Dock and the window controls, and Settings, which is an
+# ordinary Wayland client and has no toolkit either. One copy of the drawing
+# code means the two cannot drift apart, which on a desktop where half the
+# chrome is drawn by the compositor and half by an application is the
+# difference between one look and two.
+[package]
+name = "bitui-draw"
+version = "0.1.0"
+edition = "2021"
+description = "BitUI's software canvas and glyph rasteriser"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+# Only `smithay::utils` — the geometry types both ends already speak. No
+# features, so none of the compositor machinery is built for a client.
+smithay = { version = "0.7", default-features = false }
+ab_glyph = "0.2"
+tracing = "0.1"

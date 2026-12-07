@@ -27,11 +27,24 @@
 //! decorates. Otherwise the single most common class of application on the
 //! desktop would be the one without BitUI's window controls.
 //!
+//! # Two protocols, because one is not enough
+//!
+//! `xdg-decoration` is the standard one, and a large family of applications
+//! cannot speak it: **GTK 4 never implemented it**. Those applications ask
+//! over KDE's older `org_kde_kwin_server_decoration` instead, and a
+//! compositor that does not advertise that global is telling them, in the
+//! only language they understand, that it cannot decorate anything — so they
+//! draw their own header bar with its own close button. Ghostty is the
+//! example that prompted this; it says as much in its own documentation for
+//! `window-decoration`.
+//!
+//! BitUI therefore answers both, with the same answer: server-side.
+//!
 //! # The other half of forcing it
 //!
 //! A toolkit that has already decided to draw its own chrome cannot be talked
-//! out of it over this protocol alone, so `process::launch` also sets
-//! `GTK_CSD=0`, which is the switch GTK itself reads.
+//! out of it over these protocols alone, so `process::launch` also sets
+//! `GTK_CSD=0`, which is the switch GTK 3 itself reads.
 //!
 //! There is a limit to this, and it is worth being honest about where it
 //! falls: a browser's chrome is not a window decoration at all, it is the
@@ -42,6 +55,12 @@
 
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as ToplevelState;
+use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::{
+    Mode as KdeMode, OrgKdeKwinServerDecoration,
+};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::WEnum;
+use smithay::wayland::shell::kde::decoration::{KdeDecorationHandler, KdeDecorationState};
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::ToplevelSurface;
 
@@ -49,6 +68,9 @@ use crate::state::BitUiState;
 
 /// What BitUI configures every toplevel with, whatever it asked for.
 const GRANTED: DecorationMode = DecorationMode::ServerSide;
+
+/// The same answer, in the KDE protocol's vocabulary.
+const GRANTED_KDE: KdeMode = KdeMode::Server;
 
 impl XdgDecorationHandler for BitUiState {
     /// A client asked about decorations. It gets server-side.
@@ -70,6 +92,42 @@ impl XdgDecorationHandler for BitUiState {
     /// The client stopped expressing a preference. Nothing changes.
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
         configure(&toplevel);
+    }
+}
+
+impl KdeDecorationHandler for BitUiState {
+    fn kde_decoration_state(&self) -> &KdeDecorationState {
+        &self.kde_decoration_state
+    }
+
+    /// A client created a decoration object. Tell it, unprompted, that its
+    /// frame is BitUI's: the protocol has no configure of its own, so this
+    /// event is the whole negotiation.
+    fn new_decoration(&mut self, _surface: &WlSurface, decoration: &OrgKdeKwinServerDecoration) {
+        decoration.mode(GRANTED_KDE);
+    }
+
+    /// A client asked for a mode. It gets server-side, exactly as over
+    /// `xdg-decoration`.
+    ///
+    /// Smithay's default implementation echoes back whatever was asked for,
+    /// which would hand client-side decorations to anyone who wanted them.
+    /// Answering with BitUI's own mode instead is not a feedback loop: the
+    /// answer is a constant, so a client that asks again gets the same reply
+    /// and stops.
+    fn request_mode(
+        &mut self,
+        _surface: &WlSurface,
+        decoration: &OrgKdeKwinServerDecoration,
+        mode: WEnum<KdeMode>,
+    ) {
+        if !matches!(mode, WEnum::Value(GRANTED_KDE)) {
+            tracing::debug!(
+                requested = ?mode,
+                "client-side decorations refused (KDE protocol); BitUI draws every window's controls"
+            );
+        }
+        decoration.mode(GRANTED_KDE);
     }
 }
 
@@ -105,6 +163,14 @@ impl BitUiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The two protocols must not disagree. A client that speaks both — and
+    /// Qt does — would otherwise be told one thing and then the other.
+    #[test]
+    fn both_decoration_protocols_grant_the_same_thing() {
+        assert_eq!(GRANTED, DecorationMode::ServerSide);
+        assert_eq!(GRANTED_KDE, KdeMode::Server);
+    }
 
     /// The policy, as one assertion. If this ever stops being true, some
     /// application somewhere has lost its window controls.

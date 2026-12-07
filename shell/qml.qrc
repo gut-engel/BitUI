@@ -1,0 +1,16 @@
+<RCC>
+    <qresource prefix="/bitui-shell">
+        <file>qml/main.qml</file>
+        <file>qml/BarItem.qml</file>
+        <file>qml/BatteryIcon.qml</file>
+        <file>qml/BitMark.qml</file>
+        <file>qml/ControlCentre.qml</file>
+        <file>qml/Glyph.qml</file>
+        <file>qml/MenuPanel.qml</file>
+        <file>qml/MenuRow.qml</file>
+        <file>qml/Popover.qml</file>
+        <file>qml/SliderRow.qml</file>
+        <file>qml/SlidersIcon.qml</file>
+        <file>qml/Tile.qml</file>
+    </qresource>
+</RCC>

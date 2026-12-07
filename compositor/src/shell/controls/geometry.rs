@@ -14,15 +14,25 @@
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge;
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
-/// The four controls, in BitUI's fixed order: RED → GREY → YELLOW → GREEN.
+/// The three controls, in BitUI's fixed order: RED → YELLOW → GREEN.
 ///
 /// The order is a design decision, not a preference, so it is encoded in the
 /// type rather than in configuration.
+///
+/// # Where the fourth one went
+///
+/// BitUI used to have a fourth control, a grey one, for the ordinary close,
+/// with RED reserved for force-quit. Four controls is one more than any
+/// window needs, and the grey one read as disabled next to the three
+/// coloured ones. So RED is the ordinary close, as it is everywhere else,
+/// and force-quit is the same button **held down** — see
+/// [`HOLD_TO_KILL`](crate::shell::controls::HOLD_TO_KILL). Holding a button
+/// for the best part of two seconds while it fills in front of you is a
+/// better confirmation than a dialog that is dismissed by reflex.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Control {
-    /// RED. Force-kill the application's whole process scope.
-    ForceKill,
-    /// GREY. An ordinary close request; the application decides what happens.
+    /// RED. An ordinary close request; the application decides what happens.
+    /// Held down, it force-quits instead.
     Close,
     /// YELLOW. Minimize.
     Minimize,
@@ -32,27 +42,20 @@ pub enum Control {
 
 impl Control {
     /// Left to right, always.
-    pub const ORDER: [Control; 4] = [
-        Control::ForceKill,
-        Control::Close,
-        Control::Minimize,
-        Control::Zoom,
-    ];
+    pub const ORDER: [Control; 3] = [Control::Close, Control::Minimize, Control::Zoom];
 
     /// Position in the row, 0 for the leftmost.
     pub fn index(self) -> i32 {
         match self {
-            Control::ForceKill => 0,
-            Control::Close => 1,
-            Control::Minimize => 2,
-            Control::Zoom => 3,
+            Control::Close => 0,
+            Control::Minimize => 1,
+            Control::Zoom => 2,
         }
     }
 
-    /// For logs and the confirmation dialog.
+    /// For logs and the D-Bus interface.
     pub fn name(self) -> &'static str {
         match self {
-            Control::ForceKill => "force-kill",
             Control::Close => "close",
             Control::Minimize => "minimize",
             Control::Zoom => "zoom",
@@ -123,11 +126,16 @@ pub struct Metrics {
     /// without this a client that draws no resize handles of its own could
     /// not be resized at all.
     pub resize_halo: i32,
-    /// Radius of the notch's two bottom corners.
-    pub notch_corner: i32,
-    /// Room left below the notch for its shadow. Part of the overlay buffer,
-    /// never part of the notch itself.
-    pub shadow_room: i32,
+    /// Radius of the concave fillet where the notch rejoins the window's top
+    /// edge. This is the whole difference between a shape that looks grown
+    /// out of the window and one that looks stuck onto it.
+    pub notch_fillet: i32,
+    /// Bare notch to the right of the last control, for dragging the window
+    /// by. Every seamless window needs somewhere to take hold of that is
+    /// not the application's own content, and this is BitUI's: the strip is
+    /// already the compositor's pixels, so a drag there can never be
+    /// swallowed by a client that treats the whole of itself as a canvas.
+    pub drag_space: i32,
 }
 
 /// The band height BitUI was designed against; every proportion below is
@@ -154,55 +162,79 @@ impl Metrics {
             left_margin: scale(13).max(3),
             hit_padding: scale(3).max(1),
             resize_halo: 6,
-            notch_corner: scale(9).max(2),
-            shadow_room: scale(4).max(2),
+            notch_fillet: scale(7).max(2),
+            drag_space: scale(40).max(12),
         }
     }
 
     /// Where the row of controls ends, measured from the window's left edge.
     pub fn controls_width(&self) -> i32 {
-        self.left_margin + 4 * self.diameter + 3 * self.gap
+        let count = Control::ORDER.len() as i32;
+        self.left_margin + count * self.diameter + (count - 1) * self.gap
     }
 
-    /// The notch: the shape the four controls sit on, hanging from the
-    /// window's top-left corner. Overlay-local, so its origin is the
-    /// window's own top-left.
+    /// The notch: the shape the four controls sit on.
+    ///
+    /// It sits **above** the window's top edge, not over its content, so an
+    /// application loses no pixels to it at all. Its origin is therefore
+    /// negative in window coordinates: `(0, -height)`.
     ///
     /// Its width is the control row plus a margin on the right to match the
-    /// one on the left, so the controls sit centred in it, and its height is
-    /// the band the controls are centred in. See `paint::paint_notch` for
-    /// why it exists at all.
+    /// one on the left, so the controls sit centred in it. See
+    /// `paint::paint_notch` for the shape and why it exists.
     pub fn notch_rect(&self) -> Rectangle<i32, Logical> {
         Rectangle::new(
-            Point::from((0, 0)),
-            Size::from((self.controls_width() + self.left_margin, self.height)),
+            Point::from((0, -self.height)),
+            Size::from((
+                self.controls_width() + self.left_margin + self.drag_space,
+                self.height,
+            )),
         )
     }
 
-    /// The overlay buffer's size: the notch, plus room underneath it for its
-    /// shadow. Keeping it to the controls rather than the window's full width
-    /// means the buffer is a few kilobytes and does not have to be
-    /// reallocated when the window is resized.
-    pub fn overlay_size(&self) -> Size<i32, Logical> {
-        let notch = self.notch_rect().size;
-        Size::from((notch.w, notch.h + self.shadow_room))
+    /// The part of the notch that is a handle rather than a control: from
+    /// the end of the control row to the end of the notch.
+    pub fn drag_rect(&self) -> Rectangle<i32, Logical> {
+        let notch = self.notch_rect();
+        let from = self.controls_width() + self.hit_padding;
+        Rectangle::new(
+            Point::from((from, notch.loc.y)),
+            Size::from(((notch.size.w - from).max(0), notch.size.h)),
+        )
     }
 
-    /// The corner radius the notch's top-left should use.
+    /// Is this overlay-local point on the drag handle — the bare part of
+    /// the notch, past the last control?
+    pub fn drag_contains(&self, window_corner: i32, point: Point<f64, Logical>) -> bool {
+        self.notch_contains(window_corner, point)
+            && point.x >= (self.controls_width() + self.hit_padding) as f64
+    }
+
+    /// The overlay buffer's size.
+    ///
+    /// Wider than the notch by one fillet: the concave curve that rejoins the
+    /// window's top edge bulges out to the right of the notch proper, and it
+    /// has to be painted somewhere.
+    pub fn overlay_size(&self) -> Size<i32, Logical> {
+        let notch = self.notch_rect().size;
+        Size::from((notch.w + self.notch_fillet, notch.h))
+    }
+
+    /// The corner radius the notch's top corners should use.
     ///
     /// The window's own, but never more than the notch can carry: a radius
-    /// larger than the notch is tall would curve the whole left side away
-    /// and leave the first control hanging off the edge of it.
+    /// larger than the notch is tall would curve its whole top away and
+    /// leave the controls hanging off the edge of it.
     pub fn corner_radius_for(&self, window_corner: i32) -> i32 {
         window_corner.clamp(0, (self.height / 2).max(0))
     }
 
     /// Is this overlay-local point on the notch?
     ///
-    /// Exact against the rounded corners rather than against the bounding
-    /// box: a click in the corner *outside* the curve is a click on the
-    /// application, and treating it as the notch's would make the window's
-    /// corner feel sticky.
+    /// Exact against the curves rather than against the bounding box. The
+    /// two top corners are cut away, and so is everything right of the notch
+    /// except the fillet itself — a click there is a click on the desktop
+    /// above the window, not on BitUI's chrome.
     pub fn notch_contains(
         &self,
         window_corner: i32,
@@ -210,35 +242,36 @@ impl Metrics {
     ) -> bool {
         let rect = self.notch_rect();
         let (w, h) = (rect.size.w as f64, rect.size.h as f64);
+        let fillet = self.notch_fillet as f64;
         let (x, y) = (point.x, point.y);
-        if x < 0.0 || y < 0.0 || x >= w || y >= h {
+        if x < 0.0 || y < 0.0 || y >= h || x >= w + fillet {
             return false;
         }
 
-        // Each corner, as (centre of its arc, radius). The top-left takes the
-        // window's own radius so the notch follows the corner it hangs from;
-        // the top-right is square, because that edge is the window's top edge
-        // and the notch is cut off by it rather than curving away from it.
-        let top_left = self.corner_radius_for(window_corner) as f64;
-        let bottom = self.notch_corner as f64;
-        let corners = [
-            ((top_left, top_left), top_left, x < top_left && y < top_left),
-            (
-                (bottom, h - bottom),
-                bottom,
-                x < bottom && y > h - bottom,
-            ),
-            (
-                (w - bottom, h - bottom),
-                bottom,
-                x > w - bottom && y > h - bottom,
-            ),
-        ];
-        for ((cx, cy), radius, in_quadrant) in corners {
-            if radius > 0.0 && in_quadrant {
-                let (dx, dy) = (x - cx, y - cy);
-                if dx * dx + dy * dy > radius * radius {
-                    return false;
+        // Right of the notch proper only the fillet is BitUI's. The fillet
+        // is concave, so its arc is centred on the *far* corner of its own
+        // square — at (w + fillet, h - fillet) — and the solid part is the
+        // corner outside that circle, nearest where the notch meets the
+        // window. Centring it on the near corner would carve out exactly the
+        // wedge the fillet is there to fill.
+        if x >= w {
+            if y < h - fillet {
+                return false;
+            }
+            let (dx, dy) = (x - (w + fillet), y - (h - fillet));
+            return dx * dx + dy * dy >= fillet * fillet;
+        }
+
+        // The two top corners are convex, so the solid part is inside.
+        let corner = self.corner_radius_for(window_corner) as f64;
+        if corner > 0.0 {
+            for cx in [corner, w - corner] {
+                let in_quadrant = if cx < w / 2.0 { x < cx } else { x > cx };
+                if in_quadrant && y < corner {
+                    let (dx, dy) = (x - cx, y - corner);
+                    if dx * dx + dy * dy > corner * corner {
+                        return false;
+                    }
                 }
             }
         }
@@ -287,8 +320,19 @@ pub fn control_at(m: &Metrics, point: Point<f64, Logical>) -> Option<Control> {
 pub fn overlay_rect(
     geometry: Rectangle<i32, Logical>,
     m: &Metrics,
+    notch: bool,
 ) -> Rectangle<i32, Logical> {
-    Rectangle::new(geometry.loc, m.overlay_size())
+    if notch {
+        // Above the window's top edge, so it covers none of its content.
+        Rectangle::new(geometry.loc + m.notch_rect().loc, m.overlay_size())
+    } else {
+        // Seamless: the controls float on the application's own pixels, and
+        // the buffer is only as big as the controls themselves.
+        Rectangle::new(
+            geometry.loc,
+            Size::from((m.controls_width() + m.left_margin, m.height)),
+        )
+    }
 }
 
 /// The frame plus its invisible resize halo.
@@ -345,9 +389,10 @@ pub fn resize_edge_at(
 pub fn frame_hit(
     geometry: Rectangle<i32, Logical>,
     m: &Metrics,
+    notch: bool,
     point: Point<f64, Logical>,
 ) -> Option<FrameHit> {
-    let overlay = overlay_rect(geometry, m);
+    let overlay = overlay_rect(geometry, m, notch);
     if overlay.to_f64().contains(point) {
         let local = point - overlay.loc.to_f64();
         if let Some(control) = control_at(m, local) {
@@ -384,13 +429,8 @@ mod tests {
         );
         assert_eq!(
             Control::ORDER,
-            [
-                Control::ForceKill,
-                Control::Close,
-                Control::Minimize,
-                Control::Zoom
-            ],
-            "the order RED, GREY, YELLOW, GREEN is a design decision and must not change"
+            [Control::Close, Control::Minimize, Control::Zoom],
+            "the order RED, YELLOW, GREEN is a design decision and must not change"
         );
     }
 
@@ -478,13 +518,46 @@ mod tests {
     #[test]
     fn the_controls_sit_on_the_windows_own_top_left_corner() {
         let m = metrics();
-        let overlay = overlay_rect(geometry(), &m);
+        let overlay = overlay_rect(geometry(), &m, false);
         assert_eq!(
             overlay.loc,
             geometry().loc,
-            "anything above the window's own corner would be a titlebar"
+            "without a notch the controls are on the window's own pixels"
         );
-        assert_eq!(overlay.size, m.overlay_size());
+        assert_eq!(
+            overlay.size,
+            Size::from((m.controls_width() + m.left_margin, m.height)),
+            "and the buffer is only as big as the controls"
+        );
+    }
+
+    /// With a notch the chrome moves off the window's content entirely, into
+    /// the strip above it. That is the whole point of the notch: an
+    /// application loses no pixels to BitUI at all.
+    #[test]
+    fn a_notch_sits_above_the_window_rather_than_on_it() {
+        let m = metrics();
+        let overlay = overlay_rect(geometry(), &m, true);
+        assert_eq!(
+            overlay.loc,
+            Point::from((geometry().loc.x, geometry().loc.y - m.height)),
+            "the notch hangs above the window's top edge"
+        );
+        assert_eq!(
+            overlay.loc.y + overlay.size.h,
+            geometry().loc.y,
+            "and stops exactly where the window starts, with no overlap"
+        );
+        assert_eq!(
+            overlay.size,
+            m.overlay_size(),
+            "the buffer carries the notch and the fillet beside it"
+        );
+        assert_eq!(
+            overlay.size.w,
+            m.notch_rect().size.w + m.notch_fillet,
+            "the fillet bulges right of the notch and has to be painted"
+        );
     }
 
     /// A buffer the width of the window would be re-allocated on every resize
@@ -492,7 +565,7 @@ mod tests {
     #[test]
     fn the_overlay_is_only_as_wide_as_the_controls_need() {
         let m = metrics();
-        let overlay = overlay_rect(geometry(), &m);
+        let overlay = overlay_rect(geometry(), &m, false);
         assert!(
             overlay.size.w >= m.controls_width(),
             "the overlay must cover the control row: {overlay:?}"
@@ -510,14 +583,14 @@ mod tests {
         // `resize_edge_at` both work directly in window coordinates.
         let m = metrics();
         let inside = Point::from((500.0, 400.0));
-        assert_eq!(frame_hit(geometry(), &m, inside), None);
+        assert_eq!(frame_hit(geometry(), &m, false, inside), None);
         assert_eq!(resize_edge_at(geometry(), &m, inside), None);
     }
 
     #[test]
     fn a_point_in_the_overlay_but_off_the_controls_belongs_to_the_application() {
         let m = metrics();
-        let overlay = overlay_rect(geometry(), &m);
+        let overlay = overlay_rect(geometry(), &m, false);
         // Clear of the last control's hit padding, still inside the buffer.
         let point = Point::from((
             (overlay.loc.x + m.controls_width() + m.hit_padding + 1) as f64,
@@ -525,31 +598,31 @@ mod tests {
         ));
         assert!(overlay.to_f64().contains(point));
         assert_eq!(
-            frame_hit(geometry(), &m, point),
+            frame_hit(geometry(), &m, false, point),
             None,
-            "BitUI must take only the four hit areas, not the whole corner"
+            "BitUI must take only the three hit areas, not the whole corner"
         );
     }
 
     #[test]
     fn a_point_on_a_control_is_that_control() {
         let m = metrics();
-        let bar = overlay_rect(geometry(), &m);
-        let circle = button_circle(&m, Control::ForceKill);
+        let bar = overlay_rect(geometry(), &m, false);
+        let circle = button_circle(&m, Control::Close);
         let point = Point::from((
             (bar.loc.x + circle.loc.x) as f64 + circle.size.w as f64 / 2.0,
             (bar.loc.y + circle.loc.y) as f64 + circle.size.h as f64 / 2.0,
         ));
         assert_eq!(
-            frame_hit(geometry(), &m, point),
-            Some(FrameHit::Control(Control::ForceKill))
+            frame_hit(geometry(), &m, false, point),
+            Some(FrameHit::Control(Control::Close))
         );
     }
 
     #[test]
     fn a_point_far_away_hits_nothing() {
         let m = metrics();
-        assert_eq!(frame_hit(geometry(), &m, Point::from((5.0, 5.0))), None);
+        assert_eq!(frame_hit(geometry(), &m, false, Point::from((5.0, 5.0))), None);
     }
 
     #[test]

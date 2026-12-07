@@ -19,7 +19,7 @@ use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
 use smithay::desktop::layer_map_for_output;
 use smithay::output::Output;
-use smithay::utils::Scale;
+use smithay::utils::{Point, Scale};
 use smithay::wayland::shell::wlr_layer::Layer;
 
 use super::rounded;
@@ -108,6 +108,83 @@ pub fn output_elements(
         }
     }
 
+    // 1.5. A zoomed window's notch, which sits *inside* the menu bar's strip
+    //      rather than below it (`BitUiState::docks_notch`). It therefore has
+    //      to be drawn in front of the bar: the bar leaves a gap for it, and
+    //      a gap with the bar's own background still in it would not read as
+    //      the window reaching up into the bar. Every other window's controls
+    //      stay with their window, in step 3.
+    let docked = state.docked_notch();
+    if let Some((window, rect)) = docked.as_ref() {
+        if let Some(element) = window_data(window)
+            .borrow()
+            .controls
+            .as_ref()
+            .and_then(|controls| {
+                controls
+                    .surface
+                    .element(renderer, rect.loc.to_f64().to_physical(scale))
+            })
+        {
+            elements.push(BitUiRenderElement::Painted(element));
+        }
+    }
+
+    // 1.5a. The launcher, which covers the whole screen. Above the panels
+    //       because it covers them too — the menu bar stays visible through
+    //       its scrim rather than on top of it.
+    if let Some(launcher) = state.panels.launcher.as_ref() {
+        if let Some(element) = launcher
+            .surface
+            .element(renderer, launcher.rect.loc.to_f64().to_physical(scale))
+        {
+            elements.push(BitUiRenderElement::Painted(element));
+        }
+    }
+
+    // 1.55. An open menu or the Control Centre, in front of the panels it
+    //        came out of and of every window — but still behind the modal
+    //        dialog above, because a menu is not a decision.
+    if let Some(open) = state.panels.open.as_ref() {
+        if let Some(element) = open
+            .surface
+            .element(renderer, open.rect.loc.to_f64().to_physical(scale))
+        {
+            elements.push(BitUiRenderElement::Painted(element));
+        }
+    }
+
+    // 1.6. BitUI's own menu bar and Dock. Drawn by the compositor, so they
+    //       are in front of every window and of every layer surface a client
+    //       could put up — but behind the docked notch above, which reaches
+    //       up into the bar's own strip, and behind the dialog, which is
+    //       modal. They are not clients and cannot be covered by one
+    //       (`shell::panel`).
+    if state.config.appearance.panels {
+        if let Some(element) = state.panels.bar_surface.element(
+            renderer,
+            state.panels.bar_rect.loc.to_f64().to_physical(scale),
+        ) {
+            elements.push(BitUiRenderElement::Painted(element));
+        }
+        if let Some(dock) = state.panels.dock_rect {
+            // The Dock's surface is taller than its pill: magnified icons
+            // grow up out of it, so it is drawn from above the pill's own
+            // top edge (`layout::Metrics::magnify_headroom`).
+            let at = Point::from((
+                dock.loc.x,
+                dock.loc.y - state.panels.metrics.magnify_headroom(),
+            ));
+            if let Some(element) = state
+                .panels
+                .dock_surface
+                .element(renderer, at.to_f64().to_physical(scale))
+            {
+                elements.push(BitUiRenderElement::Painted(element));
+            }
+        }
+    }
+
     let layers = layer_map_for_output(output);
     let layer_elements = |renderer: &mut GlesRenderer, which: &[Layer]| {
         let mut collected: Vec<BitUiRenderElement> = Vec::new();
@@ -143,10 +220,15 @@ pub fn output_elements(
             continue;
         };
 
-        if let Some(rect) = state.controls_rect(window) {
+        // ...except the one already drawn in front of the menu bar.
+        let is_docked = docked
+            .as_ref()
+            .is_some_and(|(docked, _)| docked == window);
+
+        if let Some(rect) = state.controls_rect(window).filter(|_| !is_docked) {
             let data = window_data(window);
             let data = data.borrow();
-            if let Some(controls) = data.controls.as_ref() {
+            if let Some(controls) = data.controls.as_ref().filter(|c| c.reveal > 0.0) {
                 if let Some(element) = controls
                     .surface
                     .element(renderer, rect.loc.to_f64().to_physical(scale))
@@ -170,6 +252,22 @@ pub fn output_elements(
         // fullscreen window owns the whole output, and a rounded corner there
         // is just a hole in the picture.
         let radius = state.corner_radius(window) * scale as f32;
+        // The notch sits above this window's top-left corner and carries the
+        // rounding for it, so the window itself gives that corner up.
+        // Rounding both would put two curves in the same place, which is
+        // precisely the seam the notch exists to avoid.
+        //
+        // It hands the corner over by degrees, as the notch slides out: a
+        // corner that squared off in one frame would pop at the start of
+        // every reveal, and the whole point of the reveal is that it is the
+        // one thing moving.
+        let notched = state.config.appearance.controls_notch
+            && state.controls_rect(window).is_some();
+        let radii = if notched {
+            [radius * (1.0 - state.controls_reveal(window)), radius, radius, radius]
+        } else {
+            [radius; 4]
+        };
         match (state.corner_shader.as_ref(), radius > 0.0) {
             (Some(program), true) => {
                 let geometry = state
@@ -182,7 +280,7 @@ pub fn output_elements(
                         surface,
                         program.clone(),
                         geometry,
-                        radius,
+                        radii,
                     ))
                 }));
             }

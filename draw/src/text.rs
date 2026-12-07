@@ -512,7 +512,7 @@ fn is_font_file(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::draw::canvas::BYTES_PER_PIXEL;
+    use crate::canvas::BYTES_PER_PIXEL;
 
     /// The tests need a real font, and no font is bundled. On a machine with
     /// no fonts at all they report that rather than failing, which is the same

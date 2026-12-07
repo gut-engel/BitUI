@@ -87,6 +87,29 @@ if [[ -z "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" ]]; then
   exit 0
 fi
 
+# The suite has no pointer to move, and the controls stay hidden until one
+# comes near them, so it runs the compositor against a configuration of its
+# own with them always out.
+#
+# The menu bar and the Dock are off for the window-management sections: they
+# reserve strips of the screen, which every geometry assertion below would
+# otherwise have to account for twice. They get a section of their own at the
+# end, with a second compositor that has them on.
+export BITUI_CONFIG="$RUNDIR/compositor.toml"
+cat >"$BITUI_CONFIG" <<'CONFIG'
+[appearance]
+controls_reveal = "always"
+panels = false
+CONFIG
+
+# ...and the configuration that other section uses.
+PANELS_CONFIG="$RUNDIR/panels.toml"
+cat >"$PANELS_CONFIG" <<'CONFIG'
+[appearance]
+controls_reveal = "always"
+panels = true
+CONFIG
+
 echo "starting compositor..."
 setsid "$COMPOSITOR" >"$LOG" 2>&1 &
 COMPOSITOR_PID=$!
@@ -151,47 +174,60 @@ assert_contains "its buffer is drawn"              "LAYER-DRAWN" "$out"
 # which for the Dock means an animation that stops dead.
 assert_contains "it receives frame callbacks"      "LAYER-PRESENTED" "$out"
 
-# --- 4. exclusive zones: the menu bar must shrink the window area ----------
+# --- 4. exclusive zones, and the notch that docks into the menu bar --------
 
 echo
-echo "exclusive zones: a zoomed window must sit below the menu bar"
+echo "exclusive zones: a zoomed window, the menu bar, and the Dock"
+
+# A panel of its own, held open while a window is zoomed under it.
+with_panel() {  # with_panel <anchor> -> prints the zoomed window's size
+  WAYLAND_DISPLAY="$SOCKET" "$PROBE" layer anchor="$1" height=28 exclusive=28 \
+    timeout=12000 hold=10000 >"$RUNDIR/layer-$1.log" 2>&1 &
+  local pid=$!
+  sleep 1.5
+  local out
+  out=$(probe toplevel maximize=1 timeout=3000)
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+  grep -oP 'TOPLEVEL-CONFIGURE \K[0-9]+x[0-9]+' <<<"$out" | tail -1
+}
+
 baseline=$(probe toplevel maximize=1 timeout=3000)
 full=$(grep -oP 'TOPLEVEL-CONFIGURE \K[0-9]+x[0-9]+' <<<"$baseline" | tail -1)
 say "zoomed with no panels: $full"
+top=$(with_panel top)
+say "zoomed under a 28px menu bar: $top"
+bottom=$(with_panel bottom)
+say "zoomed above a 28px Dock: $bottom"
 
-WAYLAND_DISPLAY="$SOCKET" "$PROBE" layer anchor=top height=28 exclusive=28 \
-  timeout=12000 hold=10000 >"$RUNDIR/layer.log" 2>&1 &
-LAYER_PID=$!
-sleep 1.5
+full_h=${full#*x}; top_h=${top#*x}; bottom_h=${bottom#*x}
 
-zoned=$(probe toplevel maximize=1 timeout=3000)
-constrained=$(grep -oP 'TOPLEVEL-CONFIGURE \K[0-9]+x[0-9]+' <<<"$zoned" | tail -1)
-say "zoomed with a 28px exclusive zone: $constrained"
-
-kill "$LAYER_PID" 2>/dev/null; wait "$LAYER_PID" 2>/dev/null
-
-full_h=${full#*x}; constrained_h=${constrained#*x}
-if [[ -n "$full_h" && -n "$constrained_h" ]] \
-   && (( full_h - constrained_h == 28 )); then
-  ok "the exclusive zone shrinks the zoom area by exactly 28px"
+# A window's chrome hangs *above* its own top edge — the notch the four
+# controls sit on — so with nothing at the top of the screen a zoomed window
+# gets the output less that one band. Checking the absolute number, not just a
+# difference, is what catches a path that reserves the band twice.
+NOTCH=28
+if (( full_h == OUTPUT_H - NOTCH )); then
+  ok "a zoomed window fills the screen but for the band its controls need"
 else
-  bad "exclusive zone not honoured (${full_h:-?} -> ${constrained_h:-?}, expected a 28px difference)"
+  bad "zoomed height is $full_h, expected $(( OUTPUT_H - NOTCH )): the output less the ${NOTCH}px control band"
 fi
 
-# BitUI reserves no space for its controls, so a zoomed window gets the whole
-# work area and its controls sit on its own top-left corner. Checking the
-# absolute numbers, not just the difference, is what catches a path that
-# silently reintroduces an inset: the difference above stays right even when
-# both sizes are wrong.
-if (( full_h == OUTPUT_H )); then
-  ok "a zoomed window fills the work area exactly, with nothing reserved above it"
+# The payoff of docking the notch into the bar: the band the controls need and
+# the band the bar takes are the same band, so the menu bar is free. A bar
+# that cost the window 28px on top of the notch would show up here as
+# OUTPUT_H - 56.
+if (( top_h == OUTPUT_H - NOTCH )); then
+  ok "the menu bar costs it nothing, because its notch docks into the bar"
 else
-  bad "zoomed height is $full_h, expected the full work area, $OUTPUT_H"
+  bad "zoomed height under the menu bar is $top_h, expected $(( OUTPUT_H - NOTCH )): the notch should dock into the bar"
 fi
-if (( constrained_h == OUTPUT_H - 28 )); then
-  ok "and gives up exactly the panel's 28px when there is one"
+
+# The Dock is at the other end, where no notch can help: its exclusive zone
+# comes straight off the window.
+if (( bottom_h == OUTPUT_H - NOTCH - 28 )); then
+  ok "the Dock's 28px exclusive zone comes off the window in full"
 else
-  bad "zoomed height under a panel is $constrained_h, expected $(( OUTPUT_H - 28 ))"
+  bad "zoomed height above the Dock is $bottom_h, expected $(( OUTPUT_H - NOTCH - 28 ))"
 fi
 
 # --- 5. the window list the Dock and menu bar will read -------------------
@@ -223,16 +259,20 @@ if ! command -v ffmpeg >/dev/null; then
   say "SKIP  no ffmpeg, so the rendered frame cannot be decoded"
 else
   FRAME="$RUNDIR/frame.png"
-  if ./scripts/capture-frame.sh "$FRAME" -- "$PROBE" toplevel hold=25000 \
+  # A later frame than the default: the window's edge colour is re-read a few
+  # times a second, and the notch assertion below needs a frame from after the
+  # first of those rounds.
+  if BITUI_CAPTURE_FRAME=240 ./scripts/capture-frame.sh "$FRAME" -- "$PROBE" toplevel hold=25000 \
        >"$RUNDIR/capture.log" 2>&1 && [[ -s "$FRAME" ]]; then
     ok "a frame was rendered and read back off the GPU"
 
     # Where the controls must be, from the compiled-in defaults:
     #   placement_margin 24, control band 28,
     #   control diameter 12, gap 8, left margin 13.
-    # The window's own top-left is (24, 24) — BitUI reserves nothing above it —
-    # so the first control's centre is (24 + 13 + 6, 24 + 8 + 6) and each next
-    # one is 20px to the right.
+    # The notch's own top-left is (24, 24), and the window's top edge is one
+    # band lower, at y=52: the notch hangs above the window rather than over
+    # it. So the first control's centre is (24 + 13 + 6, 24 + 8 + 6) and each
+    # next one is 20px to the right. Three of them: RED, YELLOW, GREEN.
     pixel() { # <x> <y> -> "R G B"
       ffmpeg -v error -i "$FRAME" -vf "crop=1:1:$1:$2" \
         -f rawvideo -pix_fmt rgb24 - 2>/dev/null | od -An -tu1 | tr -s ' ' | sed 's/^ //'
@@ -248,22 +288,34 @@ else
       fi
     }
 
-    assert_control "the 1st control (RED, force kill)"  43 38 "red"    "r > g + 40 && r > b + 40"
-    assert_control "the 2nd control (GREY, close)"      63 38 "grey"   "r - b < 25 && b - r < 25 && r > 150"
-    assert_control "the 3rd control (YELLOW, minimize)" 83 38 "yellow" "r > 150 && g > 110 && b < 110"
-    assert_control "the 4th control (GREEN, zoom)"     103 38 "green"  "g > r + 20 && g > b + 20"
-
-    # And this is the seamless part, the whole point of the design: level with
-    # the controls, just to their right, there is no bar — only the
-    # application's own surface, which the probe paints mid grey (0x60).
-    assert_control "the window beside the controls" 300 30 \
-      "the application's own surface, with no bar behind the controls" \
+    assert_control "the 1st control (RED, close)"       43 38 "red"    "r > g + 40 && r > b + 40"
+    assert_control "the 2nd control (YELLOW, minimize)" 63 38 "yellow" "r > 150 && g > 110 && b < 110"
+    assert_control "the 3rd control (GREEN, zoom)"      83 38 "green"  "g > r + 20 && g > b + 20"
+    # Where the fourth one used to be there is now notch, and then window:
+    # RED closes, and RED held force-quits, so there is no grey button to
+    # hit by mistake.
+    assert_control "where the 4th control was"          95 38 \
+      "the notch, not a fourth button" \
       "r > 0x50 && r < 0x70 && g > 0x50 && g < 0x70"
-    # The same colour further down, to show the first sample was the client
-    # rather than a coincidence.
+
+    # And this is the seamless part, the whole point of the design: the notch
+    # is only as wide as the three controls need, so level with them and just
+    # to their right there is no bar across the window — only the desktop.
+    assert_control "beside the controls" 300 30 \
+      "the desktop, not a bar across the window" \
+      "r < 0x40 && g < 0x40 && b < 0x40"
+    # The notch itself continues the window's own colour, which the
+    # compositor reads back out of the rendered frame: that is what makes the
+    # controls look grown out of the window rather than stuck above it. The
+    # probe paints its surface mid grey (0x60), so a notch in the desktop's
+    # colour here means the read-back is broken.
+    assert_control "the notch" 75 28 \
+      "painted in the window's own colour" \
+      "r > 0x50 && r < 0x70 && g > 0x50 && g < 0x70"
+    # The application's own surface, below the notch.
     assert_control "the window below the controls" 300 70 \
-      "the same application surface" "r > 0x50 && r < 0x70"
-    # And above the window there is nothing of BitUI's: the desktop.
+      "the application's own surface" "r > 0x50 && r < 0x70"
+    # And above all of it there is nothing of BitUI's: the desktop.
     assert_control "above the window" 300 10 "not a titlebar" "r < 0x40 || r > 0x80"
   else
     bad "no frame could be captured"
@@ -382,6 +434,194 @@ else
   bad "over the memory budget"
 fi
 sed 's/^/       /' "$RUNDIR/mem.log"
+
+# --- the desktop's own surfaces -------------------------------------------
+#
+# Everything above shares one compositor. These last sections need a second
+# one — with the menu bar and the Dock turned on — and two nested
+# compositors on one host contend for frames badly enough that neither
+# answers reliably. So the suite's own compositor is stopped first, and
+# these run with the host to themselves.
+
+if [[ -n "$COMPOSITOR_PID" ]]; then
+  kill -TERM "-$COMPOSITOR_PID" 2>/dev/null
+  sleep 0.5
+  kill -KILL "-$COMPOSITOR_PID" 2>/dev/null
+  COMPOSITOR_PID=""
+fi
+
+# --- 6b. the menu bar and the Dock, in a real rendered frame ---------------
+#
+# Both are drawn by the compositor itself (`shell::panel`), so there is no
+# process to ask whether they came up: the only honest check is the frame.
+
+echo
+echo "the desktop itself: the menu bar and the Dock"
+
+if ! command -v ffmpeg >/dev/null; then
+  say "SKIP  no ffmpeg, so the rendered frame cannot be decoded"
+else
+  PANEL_FRAME="$RUNDIR/panels.png"
+  # The client has to outlive the frame being grabbed, and reading the glass
+  # back makes these frames a little slower than the bare ones section 6
+  # captures, so the probe is given an explicit lifetime rather than its
+  # default one.
+  if BITUI_CONFIG="$PANELS_CONFIG" BITUI_CAPTURE_FRAME=200 ./scripts/capture-frame.sh "$PANEL_FRAME" -- "$PROBE" toplevel timeout=30000 hold=25000 >"$RUNDIR/panels-capture.log" 2>&1 && [[ -s "$PANEL_FRAME" ]]; then
+    ok "a frame with the panels in it was rendered"
+
+    panel_pixel() { # <x> <y> -> "R G B"
+      ffmpeg -v error -i "$PANEL_FRAME" -vf "crop=1:1:$1:$2" \
+        -f rawvideo -pix_fmt rgb24 - 2>/dev/null | od -An -tu1 | tr -s ' ' | sed 's/^ //'
+    }
+    assert_pixel() { # <name> <x> <y> <what> <awk condition>
+      local name=$1 x=$2 y=$3 what=$4 condition=$5
+      local rgb; rgb=$(panel_pixel "$x" "$y")
+      if [[ -n "$rgb" ]] && awk -v rgb="$rgb" "BEGIN{split(rgb,c,\" \"); r=c[1]; g=c[2]; b=c[3]; exit !($condition)}"; then
+        ok "$name is $what"
+      else
+        bad "$name is not $what (rgb at $x,$y was \"$rgb\")"
+      fi
+    }
+
+    # The ghost, at the left-hand end of the bar. Drawn in the glass's own
+    # label colour, which over this desktop is near-white: nothing else in
+    # that corner is.
+    assert_pixel "the ghost in the menu bar" 21 13 \
+      "drawn at the left-hand end" "r > 150 && g > 150 && b > 150"
+    # ...and the bar it is on. Over a dark desktop the glass is dark too —
+    # that is the point of it — so what says the bar is there is its edge:
+    # the hairline along the bottom, darker than both the glass above it and
+    # the desktop below.
+    bar_rgb=$(panel_pixel 600 13)
+    edge_rgb=$(panel_pixel 600 27)
+    below_rgb=$(panel_pixel 600 40)
+    if awk -v bar="$bar_rgb" -v edge="$edge_rgb" -v below="$below_rgb" 'BEGIN{split(bar,a," "); split(edge,b," "); split(below,c," "); exit !(b[1] < a[1] && b[1] < c[1])}'; then
+      ok "the menu bar is a sheet with an edge, not a region of the desktop"
+    else
+      bad "no menu bar edge at y=27 (glass $bar_rgb, edge $edge_rgb, desktop $below_rgb)"
+    fi
+
+    # The clock, at the right-hand end.
+    clock_found=no
+    for x in $(seq $(( OUTPUT_W - 60 )) $(( OUTPUT_W - 10 ))); do
+      for y in 8 10 12 14 16 18; do
+        rgb=$(panel_pixel "$x" "$y")
+        if awk -v rgb="$rgb" 'BEGIN{split(rgb,c," "); exit !(c[1] > 180 && c[2] > 180 && c[3] > 180)}'; then
+          clock_found=yes; break 2
+        fi
+      done
+    done
+    if [[ "$clock_found" == yes ]]; then
+      ok "the status area has something lit at the right-hand end"
+    else
+      bad "nothing was drawn where the clock goes"
+    fi
+
+    # The Dock: a pill centred along the bottom, one tile per window. With
+    # one window open it is small, so the search is across the middle of the
+    # screen rather than at a fixed point.
+    dock_y=$(( OUTPUT_H - 45 ))
+    dock_found=no
+    for x in $(seq $(( OUTPUT_W / 2 - 40 )) 4 $(( OUTPUT_W / 2 + 40 ))); do
+      rgb=$(panel_pixel "$x" "$dock_y")
+      if awk -v rgb="$rgb" 'BEGIN{split(rgb,c," "); exit !(c[2] > c[1] + 20 && c[2] > c[3] + 20)}'; then
+        dock_found=yes; break
+      fi
+    done
+    if [[ "$dock_found" == yes ]]; then
+      ok "the Dock has a tile in it for the open window"
+    else
+      bad "no Dock tile was found along the bottom of the screen"
+    fi
+  else
+    bad "no frame with the panels could be captured"
+    sed 's/^/       /' "$RUNDIR/panels-capture.log"
+  fi
+fi
+
+# --- 6c. the menus and the Control Centre ---------------------------------
+#
+# They are the compositor's own surfaces, so they are opened the way the
+# shell opens them — over D-Bus — and checked the only way a drawn thing can
+# be: in the frame.
+
+echo
+echo "the menus and the Control Centre"
+
+if ! command -v ffmpeg >/dev/null || ! command -v busctl >/dev/null \
+     || [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
+  say "SKIP  menus need ffmpeg and a session bus"
+else
+  MENU_FRAME="$RUNDIR/menu.png"
+  MENU_RUN="$RUNDIR/menu-run"; mkdir -p "$MENU_RUN"
+  MENU_PPM="$MENU_RUN/frame.ppm"
+  # A bus name of its own: the suite's first compositor already owns
+  # BitUI's, and a second process that cannot claim one would quietly send
+  # its calls to the first.
+  MENU_NAME="org.bitui.CompositorTest1"
+  BITUI_CONFIG="$PANELS_CONFIG" BITUI_DBUS_NAME="$MENU_NAME" \
+    BITUI_CAPTURE="$MENU_PPM,200" setsid "$COMPOSITOR" >"$MENU_RUN/log" 2>&1 &
+  MENU_PGID=$!
+  MENU_SOCKET=""
+  for _ in $(seq 1 100); do
+    MENU_SOCKET=$(grep -oP 'WAYLAND_DISPLAY=\K\S+' "$MENU_RUN/log" 2>/dev/null | head -1 || true)
+    [[ -n "$MENU_SOCKET" ]] && break
+    sleep 0.1
+  done
+  WAYLAND_DISPLAY="$MENU_SOCKET" "$PROBE" toplevel timeout=30000 hold=28000 \
+    >"$MENU_RUN/client" 2>&1 &
+  sleep 1.5
+
+  MENU_BUS=(busctl --user call "$MENU_NAME" /org/bitui/Compositor1 org.bitui.Compositor1)
+  if menu_error=$("${MENU_BUS[@]}" OpenMenu s window 2>&1); then
+    ok "the Window menu opens over the shell interface"
+  else
+    bad "OpenMenu was refused: $menu_error"
+  fi
+  if ! "${MENU_BUS[@]}" OpenMenu s nonsense >/dev/null 2>&1; then
+    ok "an unknown menu name is refused"
+  else
+    bad "OpenMenu accepted a menu that does not exist"
+  fi
+
+  for _ in $(seq 1 200); do [[ -s "$MENU_PPM" ]] && break; sleep 0.1; done
+  if [[ -s "$MENU_PPM" ]] && ffmpeg -y -loglevel error -i "$MENU_PPM" -vf vflip "$MENU_FRAME"; then
+    menu_pixel() { # <x> <y> -> "R G B"
+      ffmpeg -v error -i "$MENU_FRAME" -vf "crop=1:1:$1:$2" \
+        -f rawvideo -pix_fmt rgb24 - 2>/dev/null | od -An -tu1 | tr -s ' ' | sed 's/^ //'
+    }
+    # The menu hangs under the Window title, over the desktop: a sheet
+    # several rows tall, lighter than the desktop behind it.
+    # The sheet is the same material as the bar — dark over this desktop —
+    # so it is measured against the desktop beside it rather than against a
+    # fixed brightness.
+    sheet=yes
+    for y in 45 55 65 75; do
+      on=$(menu_pixel 150 "$y")
+      off=$(menu_pixel 1400 "$y")
+      awk -v on="$on" -v off="$off" 'BEGIN{split(on,a," "); split(off,b," "); exit !(a[1] > b[1] + 2)}' \
+        || { sheet=no; break; }
+    done
+    if [[ "$sheet" == yes ]]; then
+      ok "the menu is a sheet hanging under its title"
+    else
+      bad "no menu sheet under the Window title (sheet $(menu_pixel 150 65) against desktop $(menu_pixel 1400 65))"
+    fi
+    # ...and its rows have text on them: something light inside the sheet.
+    text=no
+    for x in $(seq 110 1 230); do
+      rgb=$(menu_pixel "$x" 52)
+      if awk -v rgb="$rgb" 'BEGIN{split(rgb,c," "); exit !(c[1] > 170 && c[2] > 170)}'; then
+        text=yes; break
+      fi
+    done
+    [[ "$text" == yes ]] && ok "the menu has its rows written in it" \
+                          || bad "the menu sheet is empty"
+  else
+    bad "no frame with a menu open could be captured"
+  fi
+  kill -TERM "-$MENU_PGID" 2>/dev/null; sleep 0.3; kill -KILL "-$MENU_PGID" 2>/dev/null
+fi
 
 # --- summary --------------------------------------------------------------
 

@@ -63,20 +63,25 @@ impl Capture {
     /// Count a rendered frame and, when the requested one comes round, write
     /// it out. Errors are logged and never propagated: a failed capture must
     /// not take the compositor down.
+    ///
+    /// Returns whether the frame was read back, because a read-back leaves
+    /// the GL context without a drawing surface and the caller has to put it
+    /// back (see `backend::nested`).
     pub fn after_frame<R>(
         &mut self,
         renderer: &mut R,
         framebuffer: &R::Framebuffer<'_>,
         size: Size<i32, BufferCoord>,
-    ) where
+    ) -> bool
+    where
         R: Renderer + ExportMem,
     {
         if self.done {
-            return;
+            return false;
         }
         self.frame += 1;
         if self.frame < self.target_frame {
-            return;
+            return false;
         }
         self.done = true;
 
@@ -84,6 +89,7 @@ impl Capture {
             Ok(()) => tracing::info!(path = ?self.path, "captured frame {}", self.frame),
             Err(err) => tracing::error!("frame capture failed: {err}"),
         }
+        true
     }
 
     fn write<R>(

@@ -22,7 +22,7 @@
 
 use smithay::desktop::space::SpaceElement;
 use smithay::desktop::Window;
-use smithay::utils::{Logical, Point, Rectangle};
+use smithay::utils::{Logical, Point, Rectangle, Size};
 
 use super::geometry::{self, Control, FrameHit, ResizeEdgeBits};
 use super::paint::ControlsState;
@@ -64,7 +64,11 @@ impl BitUiState {
             return None;
         }
         let geometry = self.space.element_geometry(window)?;
-        Some(geometry::overlay_rect(geometry, &self.controls_metrics))
+        Some(geometry::overlay_rect(
+            geometry,
+            &self.controls_metrics,
+            self.config.appearance.controls_notch,
+        ))
     }
 
     /// What the user thinks of as the window — which is exactly the window,
@@ -104,17 +108,79 @@ impl BitUiState {
         let size = metrics.overlay_size();
         let notch = self.config.appearance.controls_notch;
         let corner_radius = self.config.appearance.window_corner_radius;
+        // `always` is for anyone who would rather see the controls, and for
+        // the integration tests, which have no pointer to move.
+        let always = self.config.appearance.controls_reveal == crate::config::Reveal::Always;
+
+        // One clock reading for the whole frame: every window's reveal has
+        // to advance by the same amount, or two windows animating at once
+        // would drift apart.
+        let now = std::time::Instant::now();
+        let elapsed = now.saturating_duration_since(self.last_frame);
+        self.last_frame = now;
+        let pointer = self.pointer_location;
+
+        // Worked out before the loop borrows each window's data: a hold that
+        // has run its course force-quits, and that cannot happen with a
+        // window's own `RefCell` borrowed.
+        let mut kill: Option<Window> = None;
 
         for window in windows {
             if self.controls_rect(&window).is_none() {
                 continue;
             }
             let is_focused = focused.as_ref() == Some(&window);
+            // Read before the window's data is borrowed: deciding these reads
+            // the window's zoom state and geometry, which live there too.
+            let docked = self.docks_notch(&window);
+            let near = self
+                .controls_rect(&window)
+                .is_some_and(|rect| super::within_reveal_zone(rect, metrics.height, pointer));
 
             let data = window_data(&window);
             let mut data = data.borrow_mut();
+            let edge = data.edge;
             let Some(controls) = data.controls.as_mut() else {
                 continue;
+            };
+
+            // Out while the pointer is near the corner, and while a control
+            // is still held down — letting the controls slide away from
+            // under a finger that is holding RED would be its own bug.
+            let wanted = if always || near || controls.pressed.is_some() {
+                1.0
+            } else {
+                0.0
+            };
+            controls.reveal = super::approach(
+                controls.reveal,
+                wanted,
+                elapsed,
+                super::REVEAL_TIME,
+            );
+
+            // The hold: only while the pointer is still on RED. Sliding off
+            // it stops the hold, as it stops the click, and coming back
+            // starts it again from nothing — a hold the user cannot see is
+            // not a hold they agreed to.
+            let holding = controls.pressed == Some(Control::Close)
+                && controls.hovered == Some(Control::Close);
+            let hold = match (holding, controls.pressed_at) {
+                (true, Some(since)) => {
+                    let progress = super::hold_progress(now.saturating_duration_since(since));
+                    if progress >= 1.0 {
+                        kill = Some(window.clone());
+                    }
+                    progress
+                }
+                (true, None) => {
+                    controls.pressed_at = Some(now);
+                    0.0
+                }
+                (false, _) => {
+                    controls.pressed_at = None;
+                    0.0
+                }
             };
 
             let state = ControlsState {
@@ -124,11 +190,38 @@ impl BitUiState {
                 pressed: controls.pressed,
                 notch,
                 corner_radius,
+                docked,
+                reveal: super::paint::steps(controls.reveal),
+                hold: super::paint::steps(hold),
+                face: edge,
             };
             controls.surface.ensure(size.w, size.h, &state, |canvas| {
                 super::paint::paint_controls(canvas, &metrics, &palette, &state);
             });
         }
+
+        // A hold that ran its course. The press is cleared first so that
+        // letting go afterwards does not also close the window, and so that
+        // a second frame cannot start a second kill.
+        if let Some(window) = kill {
+            self.set_controls_pressed(&window, None);
+            tracing::info!("RED held to the end: force-quitting");
+            self.force_kill_window(&window);
+        }
+
+        // The menu bar leaves the notch room, so it has to hear about it. One
+        // comparison a frame, on the same pass that decides where the notch
+        // is drawn.
+        self.announce_notch_if_changed();
+    }
+
+    /// How far out a window's controls have slid, 0 when they are hidden.
+    pub fn controls_reveal(&self, window: &Window) -> f32 {
+        window_data(window)
+            .borrow()
+            .controls
+            .as_ref()
+            .map_or(0.0, |controls| controls.reveal)
     }
 
     /// What a point hits on a window, respecting the stacking order.
@@ -148,7 +241,12 @@ impl BitUiState {
             };
 
             if self.is_decorated(window) {
-                let hit = geometry::frame_hit(geometry, &self.controls_metrics, point);
+                let hit = geometry::frame_hit(
+                    geometry,
+                    &self.controls_metrics,
+                    self.config.appearance.controls_notch,
+                    point,
+                );
                 match hit {
                     Some(FrameHit::Resize(_)) | None => {}
                     Some(hit) => return Some((window.clone(), hit)),
@@ -210,6 +308,73 @@ impl BitUiState {
         None
     }
 
+    /// How far below the work area's top edge a window's own top edge has to
+    /// stay, so the notch above it is on screen.
+    pub fn notch_inset(&self) -> i32 {
+        if self.config.appearance.controls_notch {
+            self.controls_metrics.height
+        } else {
+            0
+        }
+    }
+
+    /// How tall the strip above the work area is: the exclusive zone the
+    /// global menu bar (or anything else anchored to the top) has claimed.
+    pub fn top_strip(&self, output: &smithay::output::Output) -> i32 {
+        let Some(geometry) = self.space.output_geometry(output) else {
+            return 0;
+        };
+        (self.window_zone(output).loc.y - geometry.loc.y).max(0)
+    }
+
+    /// Does this window's notch sit *in* the menu bar rather than below it?
+    ///
+    /// A zoomed window fills the work area, so its notch has nowhere to go
+    /// but up — into the strip the menu bar already occupies. That is not a
+    /// collision to avoid but the arrangement to aim for: the controls end up
+    /// level with the menus, the notch reads as a piece cut out of the bar,
+    /// and the window gets back the band it would otherwise have given up.
+    /// The shell leaves room for it (`dbus::Request::Notch`), and the notch
+    /// is drawn in front of the bar rather than behind it
+    /// (`backend::render`).
+    ///
+    /// Only when the strip is at least as tall as the notch, because a notch
+    /// taller than the bar would run off the top of the screen.
+    pub fn docks_notch(&self, window: &Window) -> bool {
+        self.config.appearance.controls_notch
+            && self.is_zoomed(window)
+            && self.is_decorated(window)
+            && self.active_output().is_some_and(|output| {
+                notch_fits_strip(self.top_strip(&output), self.controls_metrics.height)
+            })
+    }
+
+    /// The window whose notch is currently docked into the menu bar, and
+    /// where that notch is. `None` when no window is zoomed.
+    pub fn docked_notch(&self) -> Option<(Window, Rectangle<i32, Logical>)> {
+        self.space.elements().rev().find_map(|window| {
+            // A notch that is still hidden is not in the bar, so the bar
+            // leaves no gap for it: the menus close back up over it.
+            if !self.docks_notch(window) || self.controls_reveal(window) <= 0.0 {
+                return None;
+            }
+            self.controls_rect(window)
+                .map(|rect| (window.clone(), rect))
+        })
+    }
+
+    /// How much of a window's own height the notch costs it.
+    ///
+    /// Nothing at all when the notch docks into the menu bar, which is what
+    /// makes a zoomed window exactly as tall as the work area.
+    fn notch_inset_for(&self, window: &Window) -> i32 {
+        if self.docks_notch(window) {
+            0
+        } else {
+            self.notch_inset()
+        }
+    }
+
     /// Is this point on a window's notch?
     ///
     /// Separate from [`Self::controls_under`] because the notch is opaque:
@@ -231,6 +396,30 @@ impl BitUiState {
             self.config.appearance.window_corner_radius,
             point - rect.loc.to_f64(),
         )
+    }
+
+    /// The window whose notch drag handle is under this point — the bare
+    /// strip past the last control, which is there to take hold of the
+    /// window by.
+    ///
+    /// Seamless windows have no titlebar, so without this the only way to
+    /// move one is Super+drag; that is a fine gesture for people who know
+    /// it, and no gesture at all for people who do not.
+    pub fn drag_handle_under(&self, point: Point<f64, Logical>) -> Option<Window> {
+        if !self.config.appearance.controls_notch {
+            return None;
+        }
+        let (window, hit) = self.controls_under(point)?;
+        if hit.is_some() {
+            return None;
+        }
+        let rect = self.controls_rect(&window)?;
+        self.controls_metrics
+            .drag_contains(
+                self.config.appearance.window_corner_radius,
+                point - rect.loc.to_f64(),
+            )
+            .then_some(window)
     }
 
     /// The topmost window whose invisible resize halo contains this point.
@@ -337,9 +526,12 @@ impl BitUiState {
         // How much of the window must stay inside the work area horizontally.
         let keep_visible = 48;
 
-        // The window's own top edge is where the controls are, so the work
-        // area's top edge is the limit: no inset to add.
-        let min_y = zone.loc.y;
+        // With a notch the window's chrome starts above its own top edge, so
+        // the window cannot go right up against the work area: it would push
+        // the notch off the top of the screen, taking the four controls with
+        // it. Without one — or when the notch docks into the menu bar — the
+        // window's top edge is its own and there is nothing to reserve.
+        let min_y = zone.loc.y + self.notch_inset_for(window);
         let max_y = zone.loc.y + zone.size.h - keep_visible;
         let min_x = zone.loc.x - size.w + keep_visible;
         let max_x = zone.loc.x + zone.size.w - keep_visible;
@@ -352,18 +544,35 @@ impl BitUiState {
 
     /// The area available to a window's surface on this output.
     ///
-    /// The same as the window zone, because BitUI takes nothing from it: a
-    /// zoomed window fills the work area exactly, and its controls sit on its
-    /// own top-left corner. The function is kept as the one name for "how
-    /// much room does a window get", so that if that ever stops being the
-    /// whole work area there is a single place to change.
+    /// The window zone less the strip the notch needs above the window's own
+    /// top edge. Without a notch this is the whole zone, because the controls
+    /// then sit on the window's own corner and BitUI takes nothing from it —
+    /// and so is it for a zoomed window under a menu bar, whose notch docks
+    /// into the bar instead ([`Self::docks_notch`]).
+    ///
+    /// This is the one name for "how much room does a window get", so a
+    /// zoomed window and a dragged one cannot disagree about it.
     pub fn client_zone(
         &self,
         output: &smithay::output::Output,
-        _window: &Window,
+        window: &Window,
     ) -> Rectangle<i32, Logical> {
-        self.window_zone(output)
+        let zone = self.window_zone(output);
+        let inset = self.notch_inset_for(window).min(zone.size.h);
+        Rectangle::new(
+            Point::from((zone.loc.x, zone.loc.y + inset)),
+            Size::from((zone.size.w, zone.size.h - inset)),
+        )
     }
+}
+
+/// Can a notch this tall live in a strip this tall?
+///
+/// Equal heights are the ordinary case, not an edge case: the menu bar and
+/// the notch are both derived from the same configured band height, so they
+/// match exactly and the notch fills the bar's strip from top to bottom.
+fn notch_fits_strip(strip: i32, notch_height: i32) -> bool {
+    notch_height > 0 && strip >= notch_height
 }
 
 #[cfg(test)]
@@ -398,11 +607,44 @@ mod tests {
     }
 
     #[test]
-    fn a_window_cannot_be_dragged_so_its_titlebar_goes_under_the_menu_bar() {
+    fn a_window_cannot_be_dragged_so_its_controls_go_under_the_menu_bar() {
         let clamped = clamp(zone(), 28, Size::from((800, 600)), Point::from((100, 0)));
         assert_eq!(
             clamped.y, 56,
             "the client area must start a full titlebar below the work area"
+        );
+    }
+
+    #[test]
+    fn a_zoomed_window_whose_notch_docks_may_sit_at_the_top_of_the_work_area() {
+        // The inset is nothing when the notch goes into the bar, so the
+        // window's own top edge meets the bottom of the bar.
+        let clamped = clamp(zone(), 0, Size::from((1920, 1052)), Point::from((0, 0)));
+        assert_eq!(
+            clamped.y, 28,
+            "a docked notch costs the window nothing: its top edge is the \
+             bottom of the menu bar"
+        );
+    }
+
+    #[test]
+    fn a_notch_only_docks_into_a_strip_that_can_hold_it() {
+        assert!(
+            notch_fits_strip(28, 28),
+            "a 28px bar and a 28px notch are the ordinary case"
+        );
+        assert!(notch_fits_strip(40, 28), "a taller bar has room to spare");
+        assert!(
+            !notch_fits_strip(24, 28),
+            "a notch taller than the bar would run off the top of the screen"
+        );
+        assert!(
+            !notch_fits_strip(0, 28),
+            "with no bar there is no strip to dock into"
+        );
+        assert!(
+            !notch_fits_strip(28, 0),
+            "with no notch there is nothing to dock"
         );
     }
 

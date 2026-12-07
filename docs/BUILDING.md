@@ -56,7 +56,32 @@ deadlock. Children get the variable set on their own process.
 
 ### On real hardware
 
-Not yet. The DRM/KMS backend lands in M1; see [../ROADMAP.md](../ROADMAP.md).
+From a TTY — **Ctrl+Alt+F3**, log in, then:
+
+```sh
+sudo ./scripts/run-tty.sh              # compositor, shell and a terminal
+sudo ./scripts/run-tty.sh ghostty      # ...with exactly these applications
+```
+
+Quit with **Super+Shift+E**. The log is `/run/user/0/bitui-tty.log`, and it
+names the card, the connector and the mode it chose — which is the first
+thing to read if the screen stays black.
+
+`sudo`, because modesetting needs DRM master and BitUI has no seat manager
+yet. That arrives with the login manager (M8), and with it unprivileged
+start-up and VT switching; until then, switching VT away from BitUI and back
+is not supported, so quit first.
+
+| Variable | Effect |
+|---|---|
+| `BITUI_BACKEND=drm` | Use the hardware backend. The default is `nested`. |
+| `BITUI_DRM_CARD=1` | Use a particular GPU — `1`, `card1` or `/dev/dri/card1`. The default is the first card with a display connected to it. |
+| `BITUI_DRM_CONNECTOR=eDP-1` | Use a particular display. The default is the first connected one. |
+| `BITUI_CONFIG=/path/to.toml` | Use this configuration instead of the one in `~/.config/bitui/`. |
+| `BITUI_DBUS_NAME=org.bitui.CompositorTest1` | Claim a different bus name, so a second compositor started beside a running one is reachable rather than silently talking to the first. |
+
+It refuses to start from inside a graphical session, because the display is
+already taken; use the nested backend there.
 
 ## Logging
 
