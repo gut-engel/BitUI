@@ -13,14 +13,17 @@
 //! is the order Smithay's damage tracker expects.
 
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
-use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
+use smithay::backend::renderer::element::surface::{
+    render_elements_from_surface_tree, WaylandSurfaceRenderElement,
+};
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
 use smithay::backend::renderer::element::AsRenderElements;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
-use smithay::desktop::layer_map_for_output;
+use smithay::desktop::{layer_map_for_output, PopupManager};
 use smithay::output::Output;
 use smithay::utils::{Physical, Point, Scale};
+use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::shell::wlr_layer::Layer;
 
 use super::rounded;
@@ -310,14 +313,53 @@ pub fn output_elements(
         }
 
         let render_location = location - window.geometry().loc;
+
+        // The window's own surfaces and its popups are collected
+        // apart, because only the first kind may go through the
+        // corner shader. That shader cuts everything to the
+        // *toplevel's* rectangle, and a popup — a menu, a tooltip,
+        // a combo box — is its own surface that nearly always hangs
+        // outside it. Rounding the whole lot together did not round
+        // the menus; it erased them, which is why an application's
+        // menu could open and show nothing at all.
         let surfaces: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
-            AsRenderElements::<GlesRenderer>::render_elements(
-                window,
-                renderer,
-                render_location.to_physical_precise_round(scale),
-                Scale::from(scale),
-                1.0,
-            );
+            match window.wl_surface() {
+                Some(surface) => render_elements_from_surface_tree(
+                    renderer,
+                    &surface,
+                    render_location.to_physical_precise_round(scale),
+                    Scale::from(scale),
+                    1.0,
+                    smithay::backend::renderer::element::Kind::Unspecified,
+                ),
+                None => AsRenderElements::<GlesRenderer>::render_elements(
+                    window,
+                    renderer,
+                    render_location.to_physical_precise_round(scale),
+                    Scale::from(scale),
+                    1.0,
+                ),
+            };
+
+        // Popups, drawn plain and in front. A client draws its own
+        // menu corners; the compositor has no business reshaping
+        // them, and every menu is above the window it belongs to.
+        if let Some(surface) = window.wl_surface() {
+            for (popup, popup_offset) in PopupManager::popups_for_surface(&surface) {
+                let offset = window.geometry().loc + popup_offset - popup.geometry().loc;
+                let at = (location + offset).to_physical_precise_round(scale);
+                let popup_elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+                    render_elements_from_surface_tree(
+                        renderer,
+                        popup.wl_surface(),
+                        at,
+                        Scale::from(scale),
+                        1.0,
+                        smithay::backend::renderer::element::Kind::Unspecified,
+                    );
+                elements.extend(popup_elements.into_iter().map(BitUiRenderElement::Surface));
+            }
+        }
 
         // Cut the window's own corners, unless it is fullscreen — a
         // fullscreen window owns the whole output, and a rounded corner there

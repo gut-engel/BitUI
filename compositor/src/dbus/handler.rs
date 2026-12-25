@@ -99,6 +99,13 @@ impl BitUiState {
             } => {
                 let _ = reply.send(self.dbus_pointer(x, y, vertical, horizontal));
             }
+            Request::Click {
+                button,
+                pressed,
+                reply,
+            } => {
+                let _ = reply.send(self.dbus_click(button, pressed));
+            }
             Request::OpenMenu { name, reply } => {
                 let _ = reply.send(self.dbus_open_menu(&name));
             }
@@ -164,6 +171,42 @@ impl BitUiState {
                 (notches_v != 0.0).then_some(notches_v),
             );
         }
+        Ok(())
+    }
+
+    /// Press or release a pointer button where the pointer is.
+    fn dbus_click(&mut self, button: u32, pressed: bool) -> Result<(), String> {
+        use smithay::backend::input::ButtonState;
+        use smithay::input::pointer::ButtonEvent;
+        use smithay::utils::SERIAL_COUNTER;
+
+        let time = self.start_time.elapsed().as_millis() as u32;
+        let serial = SERIAL_COUNTER.next_serial();
+        let state = if pressed {
+            ButtonState::Pressed
+        } else {
+            ButtonState::Released
+        };
+        // Focus follows a press, as it does for a real button, or a
+        // click would land in a window that is not the one in front.
+        if pressed {
+            if let Some((window, _)) = self.window_under(self.pointer_location) {
+                self.focus_window(&window, serial);
+            }
+        }
+        let Some(pointer) = self.seat.get_pointer() else {
+            return Err("no pointer".to_owned());
+        };
+        pointer.button(
+            self,
+            &ButtonEvent {
+                button,
+                state,
+                serial,
+                time,
+            },
+        );
+        pointer.frame(self);
         Ok(())
     }
 

@@ -699,16 +699,28 @@ impl BitUiState {
                 })
         };
 
-        layer_hit(&upper)
-            .or_else(|| {
-                self.space.element_under(point).and_then(|(window, loc)| {
-                    window
-                        .surface_under(point - loc.to_f64(), WindowSurfaceType::ALL)
-                        .map(|(surface, offset)| {
-                            (FocusTarget::window(surface), (loc + offset).to_f64())
-                        })
-                })
+        // Windows are searched front to back by hand rather than
+        // through `Space::element_under`, which first asks whether
+        // the point is in the *toplevel's* input region. A popup is
+        // its own surface and usually hangs outside its toplevel, so
+        // that question is answered "no" for every menu that drops
+        // below its window — and the menu then received no pointer
+        // input at all. Asking each window's whole tree instead,
+        // popups included, is what makes an application's own menus
+        // work.
+        let window_hit = || {
+            self.space.elements().rev().find_map(|window| {
+                let loc = self.space.element_location(window)?;
+                window
+                    .surface_under(point - loc.to_f64(), WindowSurfaceType::ALL)
+                    .map(|(surface, offset)| {
+                        (FocusTarget::window(surface), (loc + offset).to_f64())
+                    })
             })
+        };
+
+        layer_hit(&upper)
+            .or_else(window_hit)
             .or_else(|| layer_hit(&lower))
     }
 
@@ -802,6 +814,25 @@ impl CompositorHandler for BitUiState {
             window.on_commit();
         }
         self.popups.commit(surface);
+
+        // A popup has to be told its size before the client will put
+        // anything in it. Without this it is tracked, positioned and
+        // even rendered — of nothing, because the client never
+        // attached a buffer and never will. Every menu an
+        // application drew itself was silently empty.
+        if let Some(popup) = self.popups.find_popup(surface) {
+            match popup {
+                smithay::desktop::PopupKind::Xdg(ref xdg) => {
+                    if !xdg.is_initial_configure_sent() {
+                        // Cannot fail: the initial configure is the
+                        // first one, so there is no protocol error to
+                        // report here.
+                        let _ = xdg.send_configure();
+                    }
+                }
+                smithay::desktop::PopupKind::InputMethod(_) => {}
+            }
+        }
 
         crate::shell::xdg::handle_commit(self, surface);
         crate::shell::layer::handle_commit(self, surface);

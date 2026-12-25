@@ -134,6 +134,18 @@ impl Compositor {
         .map_err(zbus::fdo::Error::Failed)
     }
 
+    /// Press or release a pointer button, for tests.
+    ///
+    /// `button` is an evdev code: 272 is left, 273 right.
+    async fn click(&self, button: u32, pressed: bool) -> zbus::fdo::Result<()> {
+        self.ask(|reply| Request::Click {
+            button,
+            pressed,
+            reply,
+        })?
+        .map_err(zbus::fdo::Error::Failed)
+    }
+
     /// Open one of the menu bar's menus, or close whatever is open.
     ///
     /// `menu` is `bitui`, `app`, `window`, `control-centre` or `none`.

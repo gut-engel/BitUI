@@ -139,6 +139,16 @@ pub enum Request {
         horizontal: f64,
         reply: mpsc::Sender<Result<(), String>>,
     },
+    /// Press or release a pointer button where the pointer is.
+    ///
+    /// The other half of the pointer test hook: with it a drag, a
+    /// click on a menu and a click through to a client can all be
+    /// exercised, none of which can be synthesised otherwise.
+    Click {
+        button: u32,
+        pressed: bool,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
     /// Open one of the menu bar's own menus, or close whatever is open.
     ///
     /// `name` is `bitui`, `app`, `window`, `control-centre`, or `none` to
