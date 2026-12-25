@@ -753,14 +753,25 @@ pub const STEP_LABEL_WIDTH: i32 = 150;
 pub const REMOVE_WIDTH: i32 = 76;
 pub const TEXT_WIDTH: i32 = 260;
 
-fn row_height(row: &Row) -> i32 {
+fn row_height(row: &Row, inner_width: i32) -> i32 {
     if matches!(row.control, Control::Preview) {
         return PREVIEW_HEIGHT;
     }
-    if row.detail.is_empty() {
-        ROW_HEIGHT
-    } else {
+    let detailed = !row.detail.is_empty();
+    if stacks(&row.control, inner_width) {
+        // Text, then the control under it, then the same breathing
+        // space at the foot that every other row has.
+        let height = match row.control {
+            Control::Toggle { .. } => TOGGLE_H,
+            Control::Slider { .. } => 20,
+            _ => SEGMENT_HEIGHT,
+        };
+        return text_block(detailed) + height + 14;
+    }
+    if detailed {
         ROW_HEIGHT_DETAILED
+    } else {
+        ROW_HEIGHT
     }
 }
 
@@ -780,7 +791,12 @@ pub fn layout(within: Size, rows: &[Row], scroll: i32) -> Layout {
 
     let content_x = SIDEBAR;
     let content_w = window.w - SIDEBAR;
-    let content_height: i32 = rows.iter().map(row_height).sum::<i32>() + PAD * 2;
+    let inner_width = (content_w - PAD * 2).max(1);
+    let content_height: i32 = rows
+        .iter()
+        .map(|row| row_height(row, inner_width))
+        .sum::<i32>()
+        + PAD * 2;
     // The height actually on screen, not the floored one. Rows are
     // laid out against `window`, which never goes below MIN_HEIGHT so
     // the page keeps its shape, but how much of them a person can see
@@ -794,9 +810,14 @@ pub fn layout(within: Size, rows: &[Row], scroll: i32) -> Layout {
     let mut laid = Vec::with_capacity(rows.len());
     let mut y = HEADING + PAD - scroll;
     for row in rows {
-        let height = row_height(row);
-        let bounds = rect(content_x + PAD, y, (content_w - PAD * 2).max(1), height);
-        let (control, segments) = control_layout(&row.control, bounds, !row.detail.is_empty());
+        let height = row_height(row, inner_width);
+        let bounds = rect(content_x + PAD, y, inner_width, height);
+        let (control, segments) = control_layout(
+            &row.control,
+            bounds,
+            !row.detail.is_empty(),
+            stacks(&row.control, inner_width),
+        );
         laid.push(RowLayout {
             row: bounds,
             control,
@@ -815,14 +836,111 @@ pub fn layout(within: Size, rows: &[Row], scroll: i32) -> Layout {
     }
 }
 
+/// The least room a label needs beside its control before the row
+/// has to give up and stack them.
+pub const MIN_LABEL_ROOM: i32 = 140;
+
+/// The gap kept between a label and the control to its right.
+pub const LABEL_GAP: i32 = 24;
+
+/// How wide a control is. Font-independent, like [`segment_width`]:
+/// the layout holds no font, and every control's width is either a
+/// constant or built from that estimate.
+fn control_width(control: &Control) -> i32 {
+    match control {
+        Control::Toggle { .. } => TOGGLE_W,
+        Control::Choice { options, .. } => {
+            segment_width(options) * options.len().max(1) as i32
+        }
+        Control::Slider { .. } => SLIDER_WIDTH,
+        Control::Stepper { .. } => STEP_WIDTH * 2 + STEP_LABEL_WIDTH,
+        Control::Text { .. } => TEXT_WIDTH,
+        Control::Button { .. } => REMOVE_WIDTH,
+        Control::Preview | Control::None => 0,
+    }
+}
+
+/// Whether a row has to put its control on a line of its own.
+///
+/// A control is right-aligned beside its label, which works until the
+/// control is wide enough to leave the label no room. Three segments
+/// reading "All Displays", "Primary Only" and "Active Display" take
+/// almost the whole width of the page, and the label was drawn
+/// underneath them: "Show the Dock" with "All Displays" written
+/// across it. Below a floor the two stop sharing a line.
+fn stacks(control: &Control, inner_width: i32) -> bool {
+    if matches!(control, Control::Preview | Control::None) {
+        return false;
+    }
+    control_width(control) + LABEL_GAP + MIN_LABEL_ROOM > inner_width
+}
+
+/// How tall the text at the top of a row is: label, and description
+/// if it has one.
+fn text_block(detailed: bool) -> i32 {
+    if detailed {
+        64
+    } else {
+        34
+    }
+}
+
+/// A control on its own line, under the text, right-aligned.
+///
+/// Built from the same widths as the side-by-side placement, so the
+/// two cannot come to disagree about how wide a control is.
+fn stacked_control(
+    control: &Control,
+    row: Rectangle,
+    top: i32,
+) -> (Rectangle, Vec<Rectangle>) {
+    let right = row.loc.x + row.size.w;
+    let width = control_width(control);
+    let height = match control {
+        Control::Toggle { .. } => TOGGLE_H,
+        Control::Slider { .. } => 20,
+        _ => SEGMENT_HEIGHT,
+    };
+    let box_rect = rect(right - width, top, width, height);
+    let segments = match control {
+        Control::Choice { options, .. } => {
+            let count = options.len().max(1) as i32;
+            let each = segment_width(options);
+            (0..count)
+                .map(|index| rect(box_rect.loc.x + index * each, top, each, height))
+                .collect()
+        }
+        Control::Stepper { .. } => vec![
+            rect(box_rect.loc.x, top, STEP_WIDTH, height),
+            rect(
+                box_rect.loc.x + STEP_WIDTH + STEP_LABEL_WIDTH,
+                top,
+                STEP_WIDTH,
+                height,
+            ),
+        ],
+        Control::Text { .. } | Control::Button { .. } => vec![box_rect],
+        _ => Vec::new(),
+    };
+    (box_rect, segments)
+}
+
 /// Where a row's control sits inside it, right-aligned and vertically
 /// centred.
 fn control_layout(
     control: &Control,
     row: Rectangle,
     detailed: bool,
+    stacked: bool,
 ) -> (Rectangle, Vec<Rectangle>) {
     let right = row.loc.x + row.size.w;
+    // Stacked: the control sits below the text, still right-aligned,
+    // and the text above it has the whole width.
+    if stacked {
+        let top = row.loc.y + text_block(detailed);
+        let (rect_of, segments) = stacked_control(control, row, top);
+        return (rect_of, segments);
+    }
     // A row with a description puts its control on the label's line
     // rather than in the middle of the row, because the description
     // runs the full width underneath it. Centring the control in the

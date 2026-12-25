@@ -407,7 +407,7 @@ impl BitUiState {
     ///
     /// The one path both kinds of pointer device end in, so a mouse and a
     /// touchpad cannot come to disagree about what hovering means.
-    fn move_pointer(&mut self, position: Point<f64, Logical>, time: u32) {
+    pub(crate) fn move_pointer(&mut self, position: Point<f64, Logical>, time: u32) {
         let serial = SERIAL_COUNTER.next_serial();
         self.pointer_location = position;
 
@@ -522,21 +522,46 @@ impl BitUiState {
         }
 
 
-        let mut frame = AxisFrame::new(event.time_msec()).source(event.source());
+        self.deliver_axis(
+            event.time_msec(),
+            event.source(),
+            horizontal.map(|h| h * sign),
+            vertical.map(|v| v * sign),
+            event.amount_v120(Axis::Horizontal).map(|d| d * sign),
+            event.amount_v120(Axis::Vertical).map(|d| d * sign),
+        );
+    }
+
+    /// Send a scroll to whatever the pointer is over.
+    ///
+    /// Split out so that the wheel and the test hook on the bus go
+    /// down one path: a hook that built its own frame could pass
+    /// while the real thing was broken, which is the opposite of
+    /// what it is for.
+    pub(crate) fn deliver_axis(
+        &mut self,
+        time: u32,
+        source: AxisSource,
+        horizontal: Option<f64>,
+        vertical: Option<f64>,
+        v120_h: Option<f64>,
+        v120_v: Option<f64>,
+    ) {
+        let mut frame = AxisFrame::new(time).source(source);
 
         if let Some(h) = horizontal {
-            frame = frame.value(Axis::Horizontal, h * sign);
-            if let Some(discrete) = event.amount_v120(Axis::Horizontal) {
-                frame = frame.v120(Axis::Horizontal, (discrete * sign) as i32);
+            frame = frame.value(Axis::Horizontal, h);
+            if let Some(discrete) = v120_h {
+                frame = frame.v120(Axis::Horizontal, discrete as i32);
             }
         }
         if let Some(v) = vertical {
-            frame = frame.value(Axis::Vertical, v * sign);
-            if let Some(discrete) = event.amount_v120(Axis::Vertical) {
-                frame = frame.v120(Axis::Vertical, (discrete * sign) as i32);
+            frame = frame.value(Axis::Vertical, v);
+            if let Some(discrete) = v120_v {
+                frame = frame.v120(Axis::Vertical, discrete as i32);
             }
         }
-        if event.source() == AxisSource::Finger {
+        if source == AxisSource::Finger {
             if horizontal == Some(0.0) {
                 frame = frame.stop(Axis::Horizontal);
             }

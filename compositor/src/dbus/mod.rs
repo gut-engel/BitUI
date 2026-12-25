@@ -125,6 +125,20 @@ pub enum Request {
         y: i32,
         reply: mpsc::Sender<Result<(), String>>,
     },
+    /// Put the pointer somewhere and optionally scroll there.
+    ///
+    /// A test hook. BitUI has no way to synthesise pointer input
+    /// otherwise, so faults that only appear under a real pointer —
+    /// a scroll that never reaches a client, a window that will not
+    /// bend while it is dragged — could be argued about but not
+    /// settled. It goes down the same paths a mouse does.
+    Pointer {
+        x: f64,
+        y: f64,
+        vertical: f64,
+        horizontal: f64,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
     /// Open one of the menu bar's own menus, or close whatever is open.
     ///
     /// `name` is `bitui`, `app`, `window`, `control-centre`, or `none` to

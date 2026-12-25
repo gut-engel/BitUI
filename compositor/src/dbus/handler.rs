@@ -90,6 +90,15 @@ impl BitUiState {
             Request::ActivateControl { id, control, reply } => {
                 let _ = reply.send(self.dbus_activate_control(id, &control));
             }
+            Request::Pointer {
+                x,
+                y,
+                vertical,
+                horizontal,
+                reply,
+            } => {
+                let _ = reply.send(self.dbus_pointer(x, y, vertical, horizontal));
+            }
             Request::OpenMenu { name, reply } => {
                 let _ = reply.send(self.dbus_open_menu(&name));
             }
@@ -125,6 +134,37 @@ impl BitUiState {
                 let _ = reply.send(self.dbus_activate_window(id));
             }
         }
+    }
+
+    /// Put the pointer somewhere, then scroll there if asked.
+    ///
+    /// Goes through `move_pointer` and `deliver_axis`, the same two
+    /// the real devices use, so what this exercises is what a mouse
+    /// exercises.
+    fn dbus_pointer(&mut self, x: f64, y: f64, vertical: f64, horizontal: f64) -> Result<(), String> {
+        use smithay::backend::input::AxisSource;
+
+        let time = self.start_time.elapsed().as_millis() as u32;
+        self.move_pointer((x, y).into(), time);
+
+        if vertical != 0.0 || horizontal != 0.0 {
+            // A wheel, so the client sees the notches it would from a
+            // mouse rather than a touchpad's pixel drizzle.
+            let notches_v = (vertical / 15.0) * 120.0;
+            let notches_h = (horizontal / 15.0) * 120.0;
+            if self.shell_scroll(vertical, horizontal, Some(notches_v)) {
+                return Ok(());
+            }
+            self.deliver_axis(
+                time,
+                AxisSource::Wheel,
+                (horizontal != 0.0).then_some(horizontal),
+                (vertical != 0.0).then_some(vertical),
+                (notches_h != 0.0).then_some(notches_h),
+                (notches_v != 0.0).then_some(notches_v),
+            );
+        }
+        Ok(())
     }
 
     fn dbus_move_window(&mut self, id: u32, x: i32, y: i32) -> Result<(), String> {

@@ -258,8 +258,15 @@ fn paint_rows(
         } else {
             bounds.loc.x
         };
+        // A stacked row has its control on a line of its own below,
+        // so its text starts at the top rather than being centred
+        // against a control that is not beside it.
+        let stacked = laid.control.loc.y >= bounds.loc.y + 30
+            && !matches!(row.control, Control::Preview);
         let label_y = if has_detail {
             bounds.loc.y + 26
+        } else if stacked {
+            bounds.loc.y + 22
         } else {
             bounds.loc.y + bounds.size.h / 2 + (LABEL * 0.35) as i32
         };
@@ -277,7 +284,16 @@ fn paint_rows(
         // this row has to fit inside it: the control is drawn after
         // the text and would otherwise have a sentence running under
         // it.
-        let room = (laid.control.loc.x - text_x - 24).max(80);
+        // Beside the control, or the whole row when the control is
+        // on its own line below. The old floor of 80 pixels was the
+        // bug the user saw: where there was less room than that, it
+        // handed the label 80 pixels anyway and the control was
+        // painted straight over the result.
+        let room = if stacked {
+            (bounds.size.w - (text_x - bounds.loc.x)).max(1)
+        } else {
+            (laid.control.loc.x - text_x - ui::LABEL_GAP).max(1)
+        };
 
         // Shortened rather than allowed to overrun. A label has no
         // second line to continue onto, so the only alternatives are
@@ -292,7 +308,7 @@ fn paint_rows(
             // nothing to its right to run into — and confining it to
             // the column left of the control is what cut sentences
             // off after four words.
-            let wide = (bounds.loc.x + bounds.size.w - text_x - 24).max(80);
+            let wide = (bounds.loc.x + bounds.size.w - text_x).max(1);
             let lines = fonts.regular.wrap(&row.detail, DETAIL, wide);
             // Two lines fit in a detailed row. Past that the last one
             // shown is shortened, so a long sentence ends in an
@@ -724,7 +740,10 @@ mod tests {
     #[test]
     fn every_page_renders_for_review() {
         let Some(mut fonts) = fonts() else { return };
-        let (w, h) = (860, 620);
+        // The narrowest the window can be, which is where rows run
+        // out of room. Reviewing at a comfortable width was why a
+        // control painted over its own label went unnoticed.
+        let (w, h) = (ui::MIN_WIDTH, 620);
         let pictures = vec![std::path::PathBuf::from("/usr/share/backgrounds/x.png")];
         let apps = vec![("firefox.desktop".to_owned(), "Firefox".to_owned())];
         for dark in [true, false] {
@@ -785,21 +804,44 @@ mod tests {
         let (w, h) = (ui::MIN_WIDTH, 400);
         let long = "Supercalifragilistic window management preferences for the \
                     discerning desktop operator who reads every word";
-        let rows = vec![
-            Row {
-                id: ui::Id::Panels,
-                label: long.to_owned(),
-                detail: String::new(),
-                control: Control::Toggle { on: true },
-            },
-            Row {
-                id: ui::Id::LiquidGlass,
-                label: "Short".to_owned(),
-                detail: format!("{long} {long}"),
-                control: Control::Toggle { on: false },
-            },
-        ];
-        let layout = layout(ui_size(w, h), &rows, 0);
+        // Two made-up rows with text no window could fit, *and*
+        // every real row of every page. Checking only invented rows
+        // with a narrow switch beside them was how a three-segment
+        // control wide enough to cover its own label went unseen:
+        // the fault was never in the rows the test painted.
+        let mut cases: Vec<(Pane, Vec<Row>)> = vec![(
+            Pane::Desktop,
+            vec![
+                Row {
+                    id: ui::Id::Panels,
+                    label: long.to_owned(),
+                    detail: String::new(),
+                    control: Control::Toggle { on: true },
+                },
+                Row {
+                    id: ui::Id::LiquidGlass,
+                    label: "Short".to_owned(),
+                    detail: format!("{long} {long}"),
+                    control: Control::Toggle { on: false },
+                },
+            ],
+        )];
+        let settings = Settings::default();
+        let pictures = vec![std::path::PathBuf::from("/usr/share/backgrounds/x.png")];
+        let apps = vec![("firefox.desktop".to_owned(), "Firefox".to_owned())];
+        let screens = vec!["DP-1".to_owned(), "HDMI-A-1".to_owned()];
+        let catalogue = ui::Catalogue {
+            screens: &screens,
+            pictures: &pictures,
+            apps: &apps,
+            draft: None,
+        };
+        for pane in Pane::ALL {
+            cases.push((pane, ui::rows(&settings, pane, &catalogue)));
+        }
+
+        for (pane, rows) in &cases {
+        let layout = layout(ui_size(w, h), rows, 0);
         let mut data = canvas_of(w, h);
         let mut canvas = Canvas::new(&mut data, w, h).expect("a canvas");
         let palette = Palette::for_dark(true);
@@ -807,8 +849,8 @@ mod tests {
             &mut canvas,
             &mut fonts,
             &palette,
-            Pane::Desktop,
-            &rows,
+            *pane,
+            rows,
             &layout,
             None,
             None,
@@ -838,7 +880,8 @@ mod tests {
                         + (pixel.b - palette.content.b).abs();
                     assert!(
                         lift < 0.12,
-                        "text reached ({x},{y}), {lift:.3} away from the page colour"
+                        "on {pane:?}, text reached ({x},{y}), \
+                         {lift:.3} away from the page colour"
                     );
                 }
             }
@@ -856,10 +899,12 @@ mod tests {
                     + (pixel.b - palette.content.b).abs();
                 assert!(
                     lift < 0.12,
-                    "text reached the divider at ({x},{}), {lift:.3} away from the page colour",
+                    "on {pane:?}, text reached the divider at ({x},{}), \
+                     {lift:.3} away from the page colour",
                     bottom - 1
                 );
             }
+        }
         }
     }
 

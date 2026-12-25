@@ -120,6 +120,20 @@ impl Compositor {
             .map_err(zbus::fdo::Error::Failed)
     }
 
+    /// Put the pointer at a point, and scroll there if asked.
+    ///
+    /// For tests: there is otherwise no way to synthesise a pointer.
+    async fn pointer(&self, x: f64, y: f64, vertical: f64, horizontal: f64) -> zbus::fdo::Result<()> {
+        self.ask(|reply| Request::Pointer {
+            x,
+            y,
+            vertical,
+            horizontal,
+            reply,
+        })?
+        .map_err(zbus::fdo::Error::Failed)
+    }
+
     /// Open one of the menu bar's menus, or close whatever is open.
     ///
     /// `menu` is `bitui`, `app`, `window`, `control-centre` or `none`.
