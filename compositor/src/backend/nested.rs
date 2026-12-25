@@ -38,6 +38,37 @@ fn clear_colour(state: &crate::state::BitUiState) -> [f32; 4] {
         .background(state.desktop_is_dark())
 }
 
+/// What a nested screen is called. The first keeps the name it has always
+/// had, so existing configuration and existing tests still address it.
+fn nested_name(index: usize) -> String {
+    if index == 0 {
+        "BitUI-nested".to_owned()
+    } else {
+        format!("BitUI-nested-{}", index + 1)
+    }
+}
+
+/// How many screens to pretend the host window is.
+///
+/// Capped: each one is a full set of panels and a damage tracker, and
+/// nobody is testing a sixteen-headed desktop nested in one window.
+fn outputs_wanted() -> usize {
+    std::env::var("BITUI_OUTPUTS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 4)
+}
+
+/// Which screen the host window draws, counted from zero.
+fn shown_output(wanted: usize) -> usize {
+    std::env::var("BITUI_SHOW_OUTPUT")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(wanted - 1)
+}
+
 pub fn run(event_loop: &mut EventLoop<'static, BitUiState>, state: &mut BitUiState) -> Result<()> {
     let (mut graphics, mut winit_events) =
         winit::init::<GlesRenderer>().map_err(|e| anyhow!("winit backend init failed: {e}"))?;
@@ -56,52 +87,99 @@ pub fn run(event_loop: &mut EventLoop<'static, BitUiState>, state: &mut BitUiSta
         refresh: 60_000,
     };
 
-    // The nested window is one screen, named so the configuration can reach
-    // it: `[[outputs]] name = "BitUI-nested"` sets its scale like any other.
-    // Several screens nested in one host window is not possible — a winit
-    // window is one surface and one framebuffer — so multi-screen behaviour
-    // is exercised by the unit tests in `shell::outputs` and on the DRM
-    // backend, which drives every connector the card has.
-    const NESTED: &str = "BitUI-nested";
-    let scale = crate::shell::outputs::scale_for(NESTED, &state.config.outputs);
+    // The nested window is one screen, named so the configuration can
+    // reach it: `[[outputs]] name = "BitUI-nested"` sets its scale like
+    // any other.
+    //
+    // It can be several screens. One winit window is one framebuffer, so
+    // only one of them can be *shown* at a time — but a screen is mostly
+    // not its framebuffer. It is an entry in the space, a position in the
+    // layout, somewhere panels are placed and windows are put, and all of
+    // that is real whether or not the host window is displaying it. So
+    // `BITUI_OUTPUTS` makes as many as asked for, side by side in the
+    // order a real pair would be, and `BITUI_SHOW_OUTPUT` picks which one
+    // the host window draws.
+    //
+    // This is what lets the suite capture a frame of the *second* screen
+    // and assert on it. Before it existed, every rendered-frame assertion
+    // BitUI had ran on a single screen, and "multi-screen support" rested
+    // entirely on unit tests of the arithmetic.
+    let wanted = outputs_wanted();
+    let shown = shown_output(wanted);
 
-    let output = Output::new(
-        NESTED.to_owned(),
-        PhysicalProperties {
-            size: (0, 0).into(),
-            subpixel: Subpixel::Unknown,
-            make: "BitUI".into(),
-            model: "Nested".into(),
-        },
-    );
-    output.create_global::<BitUiState>(&state.display_handle);
-    output.change_current_state(
-        Some(mode),
-        Some(Transform::Flipped180),
-        Some(smithay::output::Scale::Fractional(scale)),
-        Some((0, 0).into()),
-    );
-    output.set_preferred(mode);
-    state.space.map_output(&output, (0, 0));
+    let mut outputs: Vec<Output> = Vec::new();
+    for index in 0..wanted {
+        let name = nested_name(index);
+        let scale = crate::shell::outputs::scale_for(&name, &state.config.outputs);
+        let output = Output::new(
+            name,
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "BitUI".into(),
+                model: "Nested".into(),
+            },
+        );
+        output.create_global::<BitUiState>(&state.display_handle);
+        output.change_current_state(
+            Some(mode),
+            Some(Transform::Flipped180),
+            Some(smithay::output::Scale::Fractional(scale)),
+            Some((0, 0).into()),
+        );
+        output.set_preferred(mode);
+        // Laid out left to right. `outputs_changed` reflows everything
+        // that depends on where they are.
+        let logical_width = (size.w as f64 / scale).round() as i32;
+        state.space.map_output(&output, (index as i32 * logical_width, 0));
+        outputs.push(output);
+    }
     state.outputs_changed();
 
+    if wanted > 1 {
+        tracing::info!(
+            "nested backend: {wanted} screens, showing {} ({})",
+            shown + 1,
+            nested_name(shown)
+        );
+    }
+
+    // The one the host window draws. Every other screen is live in the
+    // space but off the glass, exactly as a monitor that is switched off
+    // would be.
+    let output = outputs[shown].clone();
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
     // Only ever Some when a developer asked for a frame with BITUI_CAPTURE.
     let mut capture = Capture::from_env();
+    // Moved into the render closure so a resize can reach every screen.
+    let all_outputs = outputs;
 
     // Pump winit and render on a timer, rather than spinning: an idle BitUI
     // must not burn CPU.
     event_loop
         .handle()
         .insert_source(Timer::immediate(), move |_, _, state| {
+            // Collected inside the event closure, applied after it: the
+            // closure cannot touch `state`'s space and the window list at
+            // the same time.
+            let resized = &all_outputs;
+            let mut moved: Vec<(Output, i32)> = Vec::new();
             let status = winit_events.dispatch_new_events(|event| match event {
                 WinitEvent::Resized { size, .. } => {
                     let mode = Mode {
                         size,
                         refresh: 60_000,
                     };
-                    output.change_current_state(Some(mode), None, None, None);
-                    output.set_preferred(mode);
+                    // Every screen follows the host window, and they are
+                    // laid out again: a resize changes how wide each one
+                    // is, so where the next one starts moves too.
+                    for (index, output) in resized.iter().enumerate() {
+                        output.change_current_state(Some(mode), None, None, None);
+                        output.set_preferred(mode);
+                        let scale = output.current_scale().fractional_scale();
+                        let logical_width = (size.w as f64 / scale).round() as i32;
+                        moved.push((output.clone(), index as i32 * logical_width));
+                    }
                 }
                 WinitEvent::Input(event) => state.process_input_event(event),
                 WinitEvent::CloseRequested => state.loop_signal.stop(),
@@ -111,6 +189,13 @@ pub fn run(event_loop: &mut EventLoop<'static, BitUiState>, state: &mut BitUiSta
             if let PumpStatus::Exit(_) = status {
                 state.loop_signal.stop();
                 return TimeoutAction::Drop;
+            }
+
+            if !moved.is_empty() {
+                for (output, x) in moved {
+                    state.space.map_output(&output, (x, 0));
+                }
+                state.outputs_changed();
             }
 
             // Repaint the compositor's own surfaces before collecting

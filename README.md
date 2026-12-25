@@ -34,7 +34,27 @@ absent, not faked.
 
 ## Installing
 
-On Arch:
+One command, on a fresh Arch install:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/gut-engel/BitUI/main/scripts/bootstrap.sh | bash
+```
+
+That installs the packages BitUI needs, builds it, and installs it. Add
+`--greeter --start` to set up BitUI's own login screen, enable it and
+start it:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/gut-engel/BitUI/main/scripts/bootstrap.sh | bash -s -- --greeter --start
+```
+
+**`--start` ends your current graphical session**, because starting the
+login manager is what that means. It asks first, and tells you the two
+commands that undo it. Add `--dry-run` to any of this to see every
+command it would run without running one of them — piping a script from
+the internet into a shell deserves that much.
+
+Or with `makepkg`, which is the same build as a package:
 
 ```sh
 git clone https://github.com/gut-engel/BitUI

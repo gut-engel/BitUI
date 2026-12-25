@@ -18,6 +18,7 @@ DO_GREETER=0
 UNINSTALL=0
 ASSUME_YES=0
 SKIP_TESTS=0
+START_GREETER=0
 
 BINARIES=(bitui-compositor bitui-settings bitui-terminal bitui-greeter)
 
@@ -30,6 +31,8 @@ Usage: scripts/install.sh [options]
   --uninstall    remove what this script installed.
   --prefix DIR   install under DIR instead of /usr/local.
   --skip-tests   install without running the test suite first.
+  --start        with --greeter, start the login manager now. This ends
+                 your current graphical session.
   --yes          do not ask for confirmation.
   --help         this.
 
@@ -44,6 +47,7 @@ while [[ $# -gt 0 ]]; do
     --uninstall) UNINSTALL=1 ;;
     --prefix) PREFIX="$2"; BINDIR="$PREFIX/bin"; SESSIONDIR="$PREFIX/share/wayland-sessions"; shift ;;
     --skip-tests) SKIP_TESTS=1 ;;
+    --start) START_GREETER=1 ;;
     --yes|-y) ASSUME_YES=1 ;;
     --help|-h) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -58,7 +62,20 @@ warn() { printf '\033[33m  %s\033[0m\n' "$*"; }
 confirm() {
   (( ASSUME_YES )) && return 0
   local answer
-  read -r -p "$1 [y/N] " answer
+  # Read from the terminal, not stdin. When this script is piped into
+  # bash — which is how the one-line install runs it — stdin is the
+  # script itself, so `read` would swallow the next line of the script
+  # and treat it as the answer.
+  if [[ -r /dev/tty ]]; then
+    read -r -p "$1 [y/N] " answer </dev/tty
+  elif [[ -t 0 ]]; then
+    read -r -p "$1 [y/N] " answer
+  else
+    # Nothing to ask with. Refusing is the safe answer: everything that
+    # asks here changes how the machine logs in.
+    echo "$1 [y/N] (no terminal to ask on, assuming no)" >&2
+    return 1
+  fi
   [[ "$answer" == [yY] || "$answer" == [yY][eE][sS] ]]
 }
 
@@ -292,6 +309,40 @@ run_root systemctl enable greetd
 
 echo
 say "The login screen is set up"
-warn "Before rebooting, check it works: 'sudo systemctl start greetd' from"
-warn "another TTY, or keep a TTY open so you can undo it. To go back,"
-warn "restore the backup above and re-enable your old login manager."
+note "greetd is enabled, so it will take over at the next boot."
+
+if (( ! START_GREETER )); then
+  warn "Before rebooting, check it works: 'sudo systemctl start greetd'"
+  warn "from another TTY, or keep a TTY open so you can undo it. To go"
+  warn "back, restore the backup above and re-enable your old login"
+  warn "manager."
+  exit 0
+fi
+
+# Starting it is not like enabling it. greetd takes VT1 and starts a
+# fresh session there; whatever is running on that VT now goes away.
+echo
+warn "Starting greetd now will END YOUR CURRENT GRAPHICAL SESSION."
+warn "Unsaved work in any open application will be lost, and this"
+warn "script will be killed along with the terminal it is running in."
+warn ""
+warn "If BitUI does not come up, switch to a TTY with Ctrl+Alt+F2 and"
+warn "run:  sudo systemctl disable --now greetd"
+warn "then restore the backup listed above."
+echo
+
+if ! confirm "Start greetd now and end this session?"; then
+  note "Not started. It is still enabled for the next boot."
+  note "Start it yourself with: sudo systemctl start greetd"
+  exit 0
+fi
+
+note "starting greetd"
+# Detached, because this script is about to be killed by what it is
+# starting: systemd would otherwise report a failure that is really just
+# the terminal going away.
+run_root systemctl start greetd &
+disown 2>/dev/null || true
+sleep 2
+note "greetd started. If you are reading this, the session did not change"
+note "— check 'systemctl status greetd'."

@@ -217,6 +217,42 @@ impl<'a> Canvas<'a> {
     }
 
     /// Fill an axis-aligned rectangle.
+    /// Source-over blend of one already-premultiplied pixel, each channel
+    /// 0..=255.
+    ///
+    /// For blitting a decoded picture, where going back to straight alpha
+    /// per pixel and letting [`Self::blend`] premultiply it again costs two
+    /// divisions a pixel and loses a little precision each way. A wallpaper
+    /// is two million pixels; the round trip is worth avoiding.
+    pub fn blend_premultiplied(&mut self, x: i32, y: i32, pixel: [f32; 4]) {
+        let fade = self.alpha;
+        let src_a = (pixel[3] / 255.0).clamp(0.0, 1.0) * fade;
+        if src_a <= 0.0 {
+            return;
+        }
+        let Some(offset) = self.offset(x, y) else {
+            return;
+        };
+        // Opaque and not fading is the common case by far — every pixel of
+        // a photograph — and it is a straight copy.
+        if src_a >= 1.0 {
+            for channel in 0..4 {
+                self.data[offset + channel] =
+                    (pixel[channel].clamp(0.0, 255.0) + 0.5) as u8;
+            }
+            return;
+        }
+        let inv = 1.0 - src_a;
+        for channel in 0..4 {
+            // The source is premultiplied against its own alpha already, so
+            // the fade is the only thing left to apply to it.
+            let src = (pixel[channel] / 255.0).clamp(0.0, 1.0) * fade;
+            let dst = self.data[offset + channel] as f32 / 255.0;
+            let out = src + dst * inv;
+            self.data[offset + channel] = (out.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        }
+    }
+
     pub fn fill_rect(&mut self, rect: Rectangle<i32, Logical>, colour: Rgba) {
         for y in rect.loc.y..rect.loc.y + rect.size.h {
             for x in rect.loc.x..rect.loc.x + rect.size.w {

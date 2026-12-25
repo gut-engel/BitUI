@@ -13,4 +13,5 @@
 //! is the point of it being a crate rather than a module.
 
 pub mod canvas;
+pub mod picture;
 pub mod text;

@@ -26,9 +26,23 @@ license = "GPL-3.0-or-later"
 # so none of it is built into a shipping binary.
 testing = []
 
+# Decoding a photograph for the wallpaper. Off by default: the terminal
+# links this crate too and has no use for a JPEG decoder, and the feature
+# is the difference between a small dependency tree and a large one.
+images = ["dep:image"]
+
 [dependencies]
 # Only `smithay::utils` — the geometry types both ends already speak. No
 # features, so none of the compositor machinery is built for a client.
 smithay = { version = "0.7", default-features = false }
 ab_glyph = "0.2"
 tracing = "0.1"
+
+# Only the formats a person is likely to point at a wallpaper. The default
+# feature set of this crate is enormous and most of it decodes things no
+# one has as a desktop picture.
+[dependencies.image]
+version = "0.25"
+optional = true
+default-features = false
+features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"]
