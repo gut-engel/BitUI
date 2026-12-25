@@ -198,11 +198,40 @@ impl Wobble {
             .fold(0.0, f64::max)
     }
 
+    /// Hold the offsets inside the limit **without flattening the
+    /// shape they describe**.
+    ///
+    /// Clamping each corner on its own was wrong, and wrong in a way
+    /// that hid the whole effect. A quick drag pushes every corner
+    /// past the limit, and clamping each one separately then sets
+    /// them all to exactly the limit — four equal offsets, which is a
+    /// pure translation. The window slid about inside its own frame
+    /// and never bent at all, which is precisely what was reported.
+    ///
+    /// Scaling the whole set by one factor keeps the differences
+    /// between corners, which is the bend, and only reduces how far
+    /// it goes.
     fn clamp(&mut self, strength: f64) {
         let limit = MAX_OFFSET * strength.clamp(0.0, 1.0);
-        for index in 0..4 {
-            self.offset[index].x = self.offset[index].x.clamp(-limit, limit);
-            self.offset[index].y = self.offset[index].y.clamp(-limit, limit);
+        if limit <= 0.0 {
+            self.offset = Default::default();
+            return;
+        }
+        // The furthest any one corner has gone, measured as a
+        // distance rather than per axis: clamping x and y apart would
+        // square off a diagonal pull.
+        let furthest = self
+            .offset
+            .iter()
+            .map(|offset| offset.x.hypot(offset.y))
+            .fold(0.0_f64, f64::max);
+        if furthest <= limit || !furthest.is_finite() {
+            return;
+        }
+        let scale = limit / furthest;
+        for offset in &mut self.offset {
+            offset.x *= scale;
+            offset.y *= scale;
         }
     }
 }
@@ -547,6 +576,64 @@ mod tests {
             "the corner should have leaned"
         );
         assert!(wobble.reach() > 0.0, "a wobbling window is drawn inset");
+    }
+
+    /// A drag far enough to push every corner past the limit still
+    /// bends the window.
+    ///
+    /// This is the one that was broken in use. The earlier test
+    /// dragged a short distance, so no corner reached the limit and
+    /// the lag between them survived. A real drag is not short: it
+    /// pushed every corner past the limit, each was clamped on its
+    /// own to exactly the limit, and four equal offsets are a
+    /// translation, not a bend. The window slid inside its frame and
+    /// never wobbled.
+    #[test]
+    fn a_long_drag_bends_the_window_instead_of_sliding_it() {
+        let size = size(680, 470);
+        let mut wobble = Wobble::default();
+        // Far enough that the uncapped lag of every corner is well
+        // past MAX_OFFSET.
+        wobble.dragged((0, 0).into(), (0, 400).into(), size, point(340.0, 0.0), 1.0);
+
+        let offsets = wobble.offsets();
+        let near = offsets[TOP_LEFT].y.abs();
+        let far = offsets[BOTTOM_LEFT].y.abs();
+        assert!(near > 0.0, "the near corner should have moved");
+        assert!(
+            far > near * 1.2,
+            "a drag from the top should leave the bottom trailing: \
+             near {near:.1}, far {far:.1}"
+        );
+
+        // And still within the limit it is given.
+        for offset in offsets {
+            assert!(
+                offset.x.hypot(offset.y) <= MAX_OFFSET + 0.001,
+                "a corner reached {:.1}, past the limit of {MAX_OFFSET}",
+                offset.x.hypot(offset.y),
+            );
+        }
+    }
+
+    /// However far it is dragged, the shape stays the same shape.
+    #[test]
+    fn the_limit_scales_the_bend_rather_than_squaring_it_off() {
+        let size = size(680, 470);
+        let ratio_at = |distance: i32| {
+            let mut wobble = Wobble::default();
+            wobble.dragged((0, 0).into(), (0, distance).into(), size, point(340.0, 0.0), 1.0);
+            let offsets = wobble.offsets();
+            offsets[BOTTOM_LEFT].y.abs() / offsets[TOP_LEFT].y.abs()
+        };
+        // Short enough not to reach the limit, and long enough to go
+        // far past it.
+        let gentle = ratio_at(20);
+        let hard = ratio_at(600);
+        assert!(
+            (gentle - hard).abs() < 0.01,
+            "the bend changed shape when it hit the limit: {gentle:.3} then {hard:.3}"
+        );
     }
 
     #[test]

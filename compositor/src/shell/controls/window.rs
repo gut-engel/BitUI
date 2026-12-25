@@ -44,23 +44,37 @@ impl BitUiState {
     /// corner there shows the desktop through a hole rather than reading as a
     /// rounded window.
     pub fn corner_radius(&self, window: &Window) -> f32 {
-        let fullscreen = window
+        if self.is_fullscreen(window) {
+            return 0.0;
+        }
+        self.config.appearance.window_corner_radius.max(0) as f32
+    }
+
+    /// Whether this window has been given the whole output.
+    pub fn is_fullscreen(&self, window: &Window) -> bool {
+        window
             .toplevel()
             .map(|toplevel| {
                 toplevel.current_state().states.contains(
                     smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State::Fullscreen,
                 )
             })
-            .unwrap_or(false);
-        if fullscreen {
-            return 0.0;
-        }
-        self.config.appearance.window_corner_radius.max(0) as f32
+            .unwrap_or(false)
     }
 
     /// Where this window's controls are drawn, in global coordinates.
     pub fn controls_rect(&self, window: &Window) -> Option<Rectangle<i32, Logical>> {
         if !self.is_decorated(window) {
+            return None;
+        }
+        // Nothing for a fullscreen window. The notch is this
+        // window's own top-left corner, drawn by the compositor so
+        // there is one curve there rather than two — and a
+        // fullscreen window has no rounded corner to stand in for.
+        // Drawing it anyway hung the notch over the corner of the
+        // screen, above a window that reaches the edge, which is
+        // where it looked wrong.
+        if self.is_fullscreen(window) {
             return None;
         }
         let geometry = self.space.element_geometry(window)?;
