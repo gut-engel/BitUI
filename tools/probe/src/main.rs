@@ -226,7 +226,13 @@ fn main() -> Result<()> {
         }
     }
 
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    // Two different clocks, and conflating them made `hold` a lie. The
+    // timeout is how long to wait for the compositor to configure the
+    // surface at all; the hold is how long to stay mapped once it has.
+    // While there was only one, `hold=25000` with the default four-second
+    // timeout exited after four seconds — and a test capturing a frame at
+    // about that moment got the window roughly half the time.
+    let mut deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut settled_at: Option<Instant> = None;
     while Instant::now() < deadline && !probe.closed {
         queue
@@ -234,7 +240,11 @@ fn main() -> Result<()> {
             .context("dispatch failed")?;
 
         if probe.configures > 0 && probe.drawn && settled_at.is_none() {
-            settled_at = Some(Instant::now());
+            let now = Instant::now();
+            settled_at = Some(now);
+            // From here the hold decides how long to stay, not the
+            // timeout that was only ever about getting this far.
+            deadline = now + Duration::from_millis(hold_ms.max(250)) + Duration::from_secs(1);
         }
         // Once the surface is up, linger only as long as asked, so the probe
         // can be used both as a quick check and as a surface that stays
