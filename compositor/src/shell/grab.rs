@@ -166,7 +166,14 @@ impl PointerGrab<BitUiState> for MoveGrab {
         // titlebar is unreachable (`BitUiState::clamp_window_location`).
         let location = (event.location - self.offset).to_i32_round();
         let location = data.clamp_window_location(&self.window, location);
+        let before = data
+            .space
+            .element_location(&self.window)
+            .unwrap_or(location);
         data.space.map_element(self.window.clone(), location, true);
+        // After the move, not before: the wobble is a drawing effect
+        // laid over wherever the window actually ended up.
+        data.window_dragged(&self.window, before, location, self.offset);
     }
 
     fn button(
@@ -178,6 +185,11 @@ impl PointerGrab<BitUiState> for MoveGrab {
         handle.button(data, event);
         // Grab ends when every button is released.
         if handle.current_pressed().is_empty() {
+            // Let go of what was being sat on, so the next drag bumps
+            // these windows again rather than treating them as already
+            // touched. The springs carry on; only the contact list is
+            // forgotten.
+            data.window_drag_finished();
             handle.unset_grab(self, data, event.serial, event.time, true);
         }
     }

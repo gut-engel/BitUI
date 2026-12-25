@@ -6,9 +6,11 @@
 //! does. [`ui`] decides what goes where; this only puts pixels down.
 
 use bitui_draw::canvas::{Canvas, Corners, Rgba};
+use bitui_draw::picture::{self, Picture};
 use bitui_draw::text::Font;
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
+use crate::icons;
 use crate::ui::{self, Control, Layout, Pane, Row};
 
 /// Every colour the window uses.
@@ -30,6 +32,17 @@ pub struct Palette {
     pub control_edge: Rgba,
     pub knob: Rgba,
     pub groove: Rgba,
+    /// A control the pointer is over.
+    pub control_hover: Rgba,
+    /// A button that takes something away.
+    pub danger: Rgba,
+    /// The gradient shown when there is no picture, matching the one
+    /// the desktop actually draws.
+    pub preview_top: Rgba,
+    pub preview_bottom: Rgba,
+    pub preview_text: Rgba,
+    /// The sidebar icons.
+    pub icon: Rgba,
 }
 
 impl Palette {
@@ -48,6 +61,12 @@ impl Palette {
                 control_edge: Rgba::hexa(0xFFFFFF, 0.12),
                 knob: Rgba::hexa(0xFFFFFF, 1.0),
                 groove: Rgba::hexa(0xFFFFFF, 0.14),
+                control_hover: Rgba::hexa(0xFFFFFF, 0.17),
+                danger: Rgba::hexa(0xD2453E, 1.0),
+                preview_top: Rgba::hexa(0x1B2A4A, 1.0),
+                preview_bottom: Rgba::hexa(0x0B1020, 1.0),
+                preview_text: Rgba::hexa(0xFFFFFF, 0.80),
+                icon: Rgba::hexa(0xC8CCD4, 1.0),
             }
         } else {
             Self {
@@ -63,6 +82,12 @@ impl Palette {
                 control_edge: Rgba::hexa(0x000000, 0.10),
                 knob: Rgba::hexa(0xFFFFFF, 1.0),
                 groove: Rgba::hexa(0x000000, 0.14),
+                control_hover: Rgba::hexa(0x000000, 0.12),
+                danger: Rgba::hexa(0xC9372F, 1.0),
+                preview_top: Rgba::hexa(0x2E4C84, 1.0),
+                preview_bottom: Rgba::hexa(0x16203A, 1.0),
+                preview_text: Rgba::hexa(0xFFFFFF, 0.88),
+                icon: Rgba::hexa(0x5A6069, 1.0),
             }
         }
     }
@@ -74,6 +99,10 @@ const DETAIL: f32 = 11.5;
 const SIDEBAR_TEXT: f32 = 13.0;
 const HEADING_TEXT: f32 = 15.0;
 const CONTROL_TEXT: f32 = 12.0;
+const SEGMENT_TEXT: f32 = 12.0;
+
+/// How many lines of the sentence under a label are shown.
+const DETAIL_LINES: usize = 2;
 
 /// The fonts Settings draws with.
 pub struct Fonts {
@@ -97,6 +126,9 @@ fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
 }
 
 /// Draw the whole window.
+// A painter: each argument is an independent part of the drawing,
+// and bundling them would only move the argument list to the caller.
+#[allow(clippy::too_many_arguments)]
 pub fn paint(
     canvas: &mut Canvas<'_>,
     fonts: &mut Fonts,
@@ -105,6 +137,8 @@ pub fn paint(
     rows: &[Row],
     layout: &Layout,
     hovered: Option<&ui::Hit>,
+    // The chosen picture, already decoded, for the Wallpaper page.
+    preview: Option<&Picture>,
 ) {
     let width = canvas.width();
     let height = canvas.height();
@@ -121,7 +155,7 @@ pub fn paint(
     // The heading sits over the content and the content scrolls under it,
     // so it is drawn after the rows would be clipped — which is why the
     // rows are drawn first and the heading's band is repainted over them.
-    paint_rows(canvas, fonts, palette, rows, layout, hovered);
+    paint_rows(canvas, fonts, palette, rows, layout, hovered, preview);
 
     canvas.fill_rect(
         rect(ui::SIDEBAR + 1, 0, width - ui::SIDEBAR - 1, ui::HEADING),
@@ -132,9 +166,19 @@ pub fn paint(
         palette.divider,
     );
     let baseline = ui::HEADING / 2 + (HEADING_TEXT * 0.36) as i32;
+    // The page's own mark beside its name, in the accent colour: the
+    // heading then says which page this is twice over, once in a word
+    // and once in the shape that was clicked to get here.
+    icons::draw(
+        canvas,
+        pane,
+        ui::SIDEBAR + ui::PAD,
+        (ui::HEADING - icons::SIZE) / 2,
+        palette.accent,
+    );
     fonts.strong.draw(
         canvas,
-        ui::SIDEBAR + ui::PAD,
+        ui::SIDEBAR + ui::PAD + icons::SIZE + 9,
         baseline,
         pane.title(),
         HEADING_TEXT,
@@ -161,10 +205,23 @@ fn paint_sidebar(
         }
         let colour = if chosen { palette.accent_text } else { palette.text };
         let baseline = entry.loc.y + entry.size.h / 2 + (SIDEBAR_TEXT * 0.35) as i32;
+
+        // The icon first, then the name beside it. A chosen row's icon
+        // takes the same colour as its text, so the pair reads as one
+        // thing rather than a label with a decoration next to it.
+        let icon_colour = if chosen { palette.accent_text } else { palette.icon };
+        icons::draw(
+            canvas,
+            this,
+            entry.loc.x + 9,
+            entry.loc.y + (entry.size.h - icons::SIZE) / 2,
+            icon_colour,
+        );
+
         let font = if chosen { &mut fonts.strong } else { &mut fonts.regular };
         font.draw(
             canvas,
-            entry.loc.x + 11,
+            entry.loc.x + 9 + icons::SIZE + 8,
             baseline,
             this.title(),
             SIDEBAR_TEXT,
@@ -173,6 +230,7 @@ fn paint_sidebar(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_rows(
     canvas: &mut Canvas<'_>,
     fonts: &mut Fonts,
@@ -180,6 +238,7 @@ fn paint_rows(
     rows: &[Row],
     layout: &Layout,
     hovered: Option<&ui::Hit>,
+    preview: Option<&Picture>,
 ) {
     for (row, laid) in rows.iter().zip(&layout.rows) {
         let bounds = laid.row;
@@ -189,30 +248,62 @@ fn paint_rows(
         }
 
         let has_detail = !row.detail.is_empty();
+
+        // A mark beside the row, and the text shifted over to make
+        // room for it. Rows that are only a line of prose get no mark
+        // and no indent, so a note reads as a note.
+        let marked = icons::has_row_icon(&row.id) && !matches!(row.control, Control::Preview);
+        let text_x = if marked {
+            bounds.loc.x + icons::ROW_SIZE + 11
+        } else {
+            bounds.loc.x
+        };
         let label_y = if has_detail {
             bounds.loc.y + 23
         } else {
             bounds.loc.y + bounds.size.h / 2 + (LABEL * 0.35) as i32
         };
-        fonts.regular.draw(
-            canvas,
-            bounds.loc.x,
-            label_y,
-            &row.label,
-            LABEL,
-            palette.text,
-        );
+        if marked {
+            icons::row(
+                canvas,
+                &row.id,
+                bounds.loc.x,
+                bounds.loc.y + (bounds.size.h - icons::ROW_SIZE) / 2,
+                palette.icon,
+            );
+        }
+
+        // The room to the left of the control. Everything written in
+        // this row has to fit inside it: the control is drawn after
+        // the text and would otherwise have a sentence running under
+        // it.
+        let room = (laid.control.loc.x - text_x - 24).max(80);
+
+        // Shortened rather than allowed to overrun. A label has no
+        // second line to continue onto, so the only alternatives are
+        // an ellipsis and a word sliding under a switch.
+        let label = fit(&mut fonts.regular, &row.label, LABEL, room);
+        fonts.regular
+            .draw(canvas, text_x, label_y, &label, LABEL, palette.text);
+
         if has_detail {
-            // Wrapped to the space left of the control, so a long sentence
-            // never runs under a switch.
-            let room = (laid.control.loc.x - bounds.loc.x - 24).max(80);
             let lines = fonts.regular.wrap(&row.detail, DETAIL, room);
-            if let Some(first) = lines.first() {
+            // Two lines fit in a detailed row. Past that the last one
+            // shown is shortened, so a long sentence ends in an
+            // ellipsis instead of simply stopping mid-word with the
+            // rest of it nowhere.
+            for (index, line) in lines.iter().take(DETAIL_LINES).enumerate() {
+                let last_shown = index + 1 == DETAIL_LINES && lines.len() > DETAIL_LINES;
+                let line = if last_shown {
+                    fit(&mut fonts.regular, &format!("{line}\u{2026}"), DETAIL, room)
+                } else {
+                    line.clone()
+                };
                 fonts.regular.draw(
                     canvas,
-                    bounds.loc.x,
-                    label_y + 17,
-                    first,
+                    text_x,
+                    label_y + 17 + index as i32 * 15,
+                    &line,
                     DETAIL,
                     palette.dim,
                 );
@@ -236,6 +327,35 @@ fn paint_rows(
                 max,
                 unit,
             } => paint_slider(canvas, fonts, palette, laid.control, *value, *min, *max, unit),
+            Control::Stepper {
+                value,
+                index,
+                count,
+            } => paint_stepper(
+                canvas,
+                fonts,
+                palette,
+                laid,
+                value,
+                *index,
+                *count,
+                matches!(hovered, Some(ui::Hit::Segment(id, _)) if *id == row.id),
+            ),
+            Control::Preview => paint_preview(canvas, fonts, palette, laid.control, preview),
+            Control::Button { label, danger } => paint_button(
+                canvas,
+                fonts,
+                palette,
+                laid.control,
+                label,
+                *danger,
+                matches!(hovered, Some(ui::Hit::Segment(id, _)) if *id == row.id),
+            ),
+            Control::Text {
+                value,
+                placeholder,
+                focused,
+            } => paint_text(canvas, fonts, palette, laid.control, value, placeholder, *focused),
             Control::None => {}
         }
 
@@ -387,8 +507,200 @@ fn fit(font: &mut Font, text: &str, size: f32, room: i32) -> String {
     "…".to_owned()
 }
 
+
+/// `[<]  name  [>]`, for a list too long to be a row of buttons.
+#[allow(clippy::too_many_arguments)]
+fn paint_stepper(
+    canvas: &mut Canvas<'_>,
+    fonts: &mut Fonts,
+    palette: &Palette,
+    laid: &ui::RowLayout,
+    value: &str,
+    index: usize,
+    count: usize,
+    hover: bool,
+) {
+    let bounds = laid.control;
+    canvas.rounded_rect_with(bounds, 7, Corners::ALL, |_, _| {
+        if hover {
+            palette.control_hover
+        } else {
+            palette.control
+        }
+    });
+
+    let baseline = bounds.loc.y + bounds.size.h / 2 + 4;
+    for (slot, arrow) in laid.segments.iter().zip(["\u{2039}", "\u{203a}"]) {
+        let width = fonts.strong.measure(arrow, SEGMENT_TEXT + 3.0);
+        fonts.strong.draw(
+            canvas,
+            slot.loc.x + (slot.size.w - width) / 2,
+            baseline,
+            arrow,
+            SEGMENT_TEXT + 3.0,
+            palette.text,
+        );
+    }
+
+    // The name, between the arrows, shortened rather than allowed to run
+    // under them.
+    let room = ui::STEP_LABEL_WIDTH - 10;
+    let shown = fit(&mut fonts.regular, value, SEGMENT_TEXT, room);
+    let width = fonts.regular.measure(&shown, SEGMENT_TEXT);
+    let centre = bounds.loc.x + ui::STEP_WIDTH + ui::STEP_LABEL_WIDTH / 2;
+    fonts.regular.draw(
+        canvas,
+        centre - width / 2,
+        baseline,
+        &shown,
+        SEGMENT_TEXT,
+        palette.text,
+    );
+    let _ = (index, count);
+}
+
+/// The chosen picture, or a word saying there is none.
+fn paint_preview(
+    canvas: &mut Canvas<'_>,
+    fonts: &mut Fonts,
+    palette: &Palette,
+    bounds: Rectangle<i32, Logical>,
+    preview: Option<&Picture>,
+) {
+    if bounds.size.w <= 2 || bounds.size.h <= 2 {
+        return;
+    }
+    match preview {
+        Some(picture) => {
+            // Cropped the same way the compositor crops it, by the same
+            // code, so the preview is a preview and not an
+            // approximation of one.
+            let source = picture::cover_source(
+                Size::from((picture.width, picture.height)),
+                bounds.size,
+            );
+            picture::draw(canvas, picture, source, bounds);
+        }
+        None => {
+            // The gradient, drawn the way the desktop draws it, so
+            // "no picture" shows what it will actually look like.
+            canvas.rounded_rect_with(bounds, 10, Corners::ALL, |_, y| {
+                let down = y as f32 / bounds.size.h.max(1) as f32;
+                palette.preview_top.mix(palette.preview_bottom, down)
+            });
+            let text = "BitUI gradient";
+            let width = fonts.regular.measure(text, DETAIL);
+            fonts.regular.draw(
+                canvas,
+                bounds.loc.x + (bounds.size.w - width) / 2,
+                bounds.loc.y + bounds.size.h / 2,
+                text,
+                DETAIL,
+                palette.preview_text,
+            );
+        }
+    }
+}
+
+/// A button. `danger` turns it red under the pointer.
+#[allow(clippy::too_many_arguments)]
+fn paint_button(
+    canvas: &mut Canvas<'_>,
+    fonts: &mut Fonts,
+    palette: &Palette,
+    bounds: Rectangle<i32, Logical>,
+    text: &str,
+    danger: bool,
+    hover: bool,
+) {
+    canvas.rounded_rect_with(bounds, 7, Corners::ALL, |_, _| match (hover, danger) {
+        (true, true) => palette.danger,
+        (true, false) => palette.accent,
+        (false, _) => palette.control,
+    });
+    let colour = if hover { palette.accent_text } else { palette.text };
+    let text = fit(&mut fonts.regular, text, SEGMENT_TEXT, bounds.size.w - 10);
+    let text = text.as_str();
+    let width = fonts.regular.measure(text, SEGMENT_TEXT);
+    fonts.regular.draw(
+        canvas,
+        bounds.loc.x + (bounds.size.w - width) / 2,
+        bounds.loc.y + bounds.size.h / 2 + 4,
+        text,
+        SEGMENT_TEXT,
+        colour,
+    );
+}
+
+/// A line of text being typed, with a caret when it has the keyboard.
+#[allow(clippy::too_many_arguments)]
+fn paint_text(
+    canvas: &mut Canvas<'_>,
+    fonts: &mut Fonts,
+    palette: &Palette,
+    bounds: Rectangle<i32, Logical>,
+    value: &str,
+    placeholder: &str,
+    focused: bool,
+) {
+    canvas.rounded_rect_with(bounds, 7, Corners::ALL, |_, _| palette.control);
+    if focused {
+        canvas.rounded_rect_stroke(bounds, 7, Corners::ALL, 1.4, palette.accent);
+    }
+
+    let empty = value.is_empty();
+    let shown = if empty { placeholder } else { value };
+    // The end of a long command matters more than its start while it is
+    // being typed, so this keeps the tail in view rather than the head.
+    let room = bounds.size.w - 14;
+    let mut text = shown.to_owned();
+    while fonts.regular.measure(&text, SEGMENT_TEXT) > room && text.chars().count() > 1 {
+        let mut chars = text.chars();
+        chars.next();
+        text = chars.as_str().to_owned();
+    }
+    let colour = if empty { palette.dim } else { palette.text };
+    let baseline = bounds.loc.y + bounds.size.h / 2 + 4;
+    fonts
+        .regular
+        .draw(canvas, bounds.loc.x + 7, baseline, &text, SEGMENT_TEXT, colour);
+
+    if focused {
+        let width = if empty {
+            0
+        } else {
+            fonts.regular.measure(&text, SEGMENT_TEXT)
+        };
+        let caret = (bounds.loc.x + 8 + width).min(bounds.loc.x + bounds.size.w - 4);
+        canvas.fill_rect(
+            rect(caret, bounds.loc.y + 6, 1, bounds.size.h - 12),
+            palette.text,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// A catalogue with nothing in it, for the tests that do not care
+    /// what is installed.
+    fn empty() -> ui::Catalogue<'static> {
+        ui::Catalogue {
+            screens: &[],
+            pictures: &[],
+            apps: &[],
+            draft: None,
+        }
+    }
+
+    fn with_screens(screens: &[String]) -> ui::Catalogue<'_> {
+        ui::Catalogue {
+            screens,
+            pictures: &[],
+            apps: &[],
+            draft: None,
+        }
+    }
+
     use super::*;
     use crate::model::Settings;
     use crate::ui::{layout, rows, size as ui_size};
@@ -400,6 +712,127 @@ mod tests {
 
     fn canvas_of(w: i32, h: i32) -> Vec<u8> {
         vec![0u8; (w * h * 4) as usize]
+    }
+
+    /// Render every page for review, to a directory, when asked.
+    #[test]
+    fn every_page_renders_for_review() {
+        let Some(mut fonts) = fonts() else { return };
+        let (w, h) = (860, 620);
+        let pictures = vec![std::path::PathBuf::from("/usr/share/backgrounds/x.png")];
+        let apps = vec![("firefox.desktop".to_owned(), "Firefox".to_owned())];
+        for dark in [true, false] {
+            let settings = Settings {
+                wobbly: true,
+                shortcuts: vec![
+                    crate::model::Shortcut::parse("Super+f", "launch:firefox.desktop"),
+                    crate::model::Shortcut::parse(
+                        "Super+Shift+s",
+                        "spawn:grim -g \"$(slurp)\"",
+                    ),
+                    crate::model::Shortcut::parse("Super+l", "lock"),
+                ],
+                ..Settings::default()
+            };
+            for pane in Pane::ALL {
+                let catalogue = ui::Catalogue {
+                    screens: &[],
+                    pictures: &pictures,
+                    apps: &apps,
+                    draft: None,
+                };
+                let rows = rows(&settings, pane, &catalogue);
+                let layout = layout(ui_size(w, h), &rows, 0);
+                let mut data = canvas_of(w, h);
+                let mut canvas = Canvas::new(&mut data, w, h).expect("a canvas");
+                paint(
+                    &mut canvas,
+                    &mut fonts,
+                    &Palette::for_dark(dark),
+                    pane,
+                    &rows,
+                    &layout,
+                    None,
+                    None,
+                );
+                let shade = if dark { "dark" } else { "light" };
+                bitui_draw::canvas::dump_reference_image(
+                    &format!("settings-{}-{shade}", pane.key()),
+                    &data,
+                    w,
+                    h,
+                );
+            }
+        }
+    }
+
+    /// Nothing a row writes may reach the control on its right.
+    ///
+    /// This is the bug that put a sentence under a switch: the label
+    /// was drawn with no width limit at all, and the detail was
+    /// wrapped but only ever drew its first line, so the rest simply
+    /// vanished. Both are checked here by drawing text no window
+    /// could fit and looking at the pixels beside the control.
+    #[test]
+    fn no_row_text_runs_into_its_control() {
+        let Some(mut fonts) = fonts() else { return };
+        let (w, h) = (ui::MIN_WIDTH, 400);
+        let long = "Supercalifragilistic window management preferences for the \
+                    discerning desktop operator who reads every word";
+        let rows = vec![
+            Row {
+                id: ui::Id::Panels,
+                label: long.to_owned(),
+                detail: String::new(),
+                control: Control::Toggle { on: true },
+            },
+            Row {
+                id: ui::Id::LiquidGlass,
+                label: "Short".to_owned(),
+                detail: format!("{long} {long}"),
+                control: Control::Toggle { on: false },
+            },
+        ];
+        let layout = layout(ui_size(w, h), &rows, 0);
+        let mut data = canvas_of(w, h);
+        let mut canvas = Canvas::new(&mut data, w, h).expect("a canvas");
+        let palette = Palette::for_dark(true);
+        paint(
+            &mut canvas,
+            &mut fonts,
+            &palette,
+            Pane::Desktop,
+            &rows,
+            &layout,
+            None,
+            None,
+        );
+
+        for laid in &layout.rows {
+            // The strip just left of the control, where an overrunning
+            // word would land. A few pixels of margin either side, so
+            // this is about text running under the control rather
+            // than about exact kerning.
+            let x0 = laid.control.loc.x - 6;
+            let x1 = laid.control.loc.x - 1;
+            let y0 = laid.row.loc.y + 2;
+            let y1 = laid.row.loc.y + laid.row.size.h - 2;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let Some(pixel) = canvas.pixel(x, y) else {
+                        continue;
+                    };
+                    // The page is a flat colour; text is far lighter.
+                    let lift = (pixel.r - palette.content.r).abs()
+                        + (pixel.g - palette.content.g).abs()
+                        + (pixel.b - palette.content.b).abs();
+                    assert!(
+                        lift < 0.12,
+                        "text reached ({x},{y}), {lift:.3} away from the page colour"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -427,7 +860,7 @@ mod tests {
         };
         let (w, h) = (ui::MIN_WIDTH, ui::MIN_HEIGHT);
         let settings = Settings::default();
-        let rows = rows(&settings, Pane::Appearance, &[]);
+        let rows = rows(&settings, Pane::Appearance, &empty());
         let layout = layout(ui_size(w, h), &rows, 0);
         let mut data = canvas_of(w, h);
         let mut canvas = Canvas::new(&mut data, w, h).unwrap();
@@ -438,7 +871,8 @@ mod tests {
             Pane::Appearance,
             &rows,
             &layout,
-                        None,
+            None,
+            None,
         );
         for y in (0..h).step_by(13) {
             for x in (0..w).step_by(17) {
@@ -501,7 +935,7 @@ mod tests {
         let settings = Settings::default();
         for pane in Pane::ALL {
             for (w, h) in [(ui::MIN_WIDTH, ui::MIN_HEIGHT), (1100, 300), (700, 1200)] {
-                let rows = rows(&settings, pane, &["eDP-1".into(), "DP-2".into()]);
+                let rows = rows(&settings, pane, &with_screens(&["eDP-1".to_owned(), "DP-2".to_owned()]));
                 let layout = layout(ui_size(w, h), &rows, 40);
                 let (w, h) = (layout.size.w, layout.size.h);
                 let mut data = canvas_of(w, h);
@@ -514,8 +948,10 @@ mod tests {
                     &rows,
                     &layout,
                                         None,
+                                        None,
                 );
             }
         }
     }
 }
+

@@ -31,6 +31,7 @@ pub mod panel;
 pub mod placement;
 pub mod shadow;
 pub mod wallpaper;
+pub mod wobble;
 pub mod xdg;
 
 use smithay::{

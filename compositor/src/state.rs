@@ -233,6 +233,17 @@ pub struct BitUiState {
     /// normal state; its presence is what "locked" means, so there is
     /// no separate flag that could disagree with it.
     pub lock: Option<crate::shell::lock::Lock>,
+    /// Per-window wobble, for the windows that are currently wobbling.
+    ///
+    /// Only windows actually in motion have an entry: a settled one is
+    /// removed, so an idle desktop holds none of these.
+    pub wobbles: Vec<(Window, crate::shell::wobble::Wobble)>,
+    /// Which windows the dragged one already overlaps, so that a window
+    /// already sat on is not bumped again every frame — only the moment
+    /// of contact counts.
+    pub wobble_touching: Vec<Window>,
+    /// When the wobbles were last stepped.
+    pub wobble_clock: Option<std::time::Instant>,
     /// What the lock screen is drawn into, one buffer per screen.
     pub lock_surfaces: Vec<crate::shell::painted::Painted<crate::shell::lock::LockKeyFrame>>,
     /// The decoded desktop picture, when one is configured and loaded:
@@ -414,6 +425,9 @@ impl BitUiState {
             shadow: crate::shell::painted::Painted::new(),
             wallpaper: crate::shell::painted::Painted::new(),
             lock: None,
+            wobbles: Vec::new(),
+            wobble_touching: Vec::new(),
+            wobble_clock: None,
             lock_surfaces: Vec::new(),
             wallpaper_photo: None,
             wallpaper_size: None,

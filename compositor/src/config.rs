@@ -217,6 +217,10 @@ pub struct Appearance {
     ///
     /// Cropped to fill the screen, never stretched, and never letterboxed.
     pub wallpaper: Option<std::path::PathBuf>,
+    /// Whether windows pull out of shape as they are dragged.
+    pub wobbly_windows: bool,
+    /// How far out of shape, 0 to 100.
+    pub wobbly_strength: u8,
 }
 
 impl Default for Appearance {
@@ -241,6 +245,10 @@ impl Default for Appearance {
             dock: Placement::Active,
             bar_height: 28,
             wallpaper: None,
+            // Off by default. It is a lovely thing to turn on and a
+            // strange thing to be given without asking.
+            wobbly_windows: false,
+            wobbly_strength: 55,
         }
     }
 }

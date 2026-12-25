@@ -342,7 +342,30 @@ pub fn output_elements(
         } else {
             [radius; 4]
         };
-        match (state.corner_shader.as_ref(), radius > 0.0) {
+        // The wobble, in physical pixels, clockwise from the top-left.
+        // Zero for a window that is not wobbling, which is all of them
+        // most of the time.
+        let wobble = state
+            .wobble_of(window)
+            .map(|wobble| {
+                let offsets = wobble.offsets();
+                let mut xs = [0.0_f32; 4];
+                let mut ys = [0.0_f32; 4];
+                for (index, offset) in offsets.iter().enumerate() {
+                    xs[index] = (offset.x * scale) as f32;
+                    ys[index] = (offset.y * scale) as f32;
+                }
+                // The room the overshoot needs, in physical pixels.
+                let inset = (wobble.reach() * scale) as f32;
+                (xs, ys, inset)
+            })
+            .unwrap_or(([0.0; 4], [0.0; 4], 0.0));
+        let wobbling = wobble.0.iter().chain(&wobble.1).any(|value| *value != 0.0);
+
+        // The shader is needed for either job: rounding the corners, or
+        // bending the window. A square-cornered window that is
+        // wobbling still has to go through it.
+        match (state.corner_shader.as_ref(), radius > 0.0 || wobbling) {
             (Some(program), true) => {
                 let geometry = state
                     .space
@@ -355,6 +378,7 @@ pub fn output_elements(
                         program.clone(),
                         geometry,
                         radii,
+                        wobble,
                     ))
                 }));
             }
@@ -371,6 +395,26 @@ pub fn output_elements(
         if radius > 0.0 {
             if let Some(metrics) = shadow_metrics.as_ref() {
                 if let Some(geometry) = state.space.element_geometry(window) {
+                    // A wobbling window is drawn a little inside its own
+                    // rectangle and shifted by however its corners are
+                    // leaning. The shadow has to follow, or it sits at
+                    // the window's real position as a dark halo with
+                    // the window visibly adrift inside it.
+                    let geometry = match state.wobble_of(window) {
+                        Some(wobble) if !wobble.settled() => {
+                            let offsets = wobble.offsets();
+                            let mean_x = offsets.iter().map(|o| o.x).sum::<f64>() / 4.0;
+                            let mean_y = offsets.iter().map(|o| o.y).sum::<f64>() / 4.0;
+                            let inset = wobble.reach().round() as i32;
+                            let mut moved = geometry;
+                            moved.loc.x += mean_x.round() as i32 + inset;
+                            moved.loc.y += mean_y.round() as i32 + inset;
+                            moved.size.w = (moved.size.w - inset * 2).max(1);
+                            moved.size.h = (moved.size.h - inset * 2).max(1);
+                            moved
+                        }
+                        _ => geometry,
+                    };
                     let mut cast = |rect, alpha| {
                         for piece in shadow::pieces(rect, metrics) {
                             let location = piece.dst.loc.to_f64().to_physical(scale);

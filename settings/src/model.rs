@@ -201,6 +201,78 @@ impl BtBackend {
 }
 
 /// One screen's settings, as the config stores them.
+/// One custom shortcut: a key combination and what it starts.
+///
+/// BitUI has two ways to start something, and they are genuinely
+/// different rather than two spellings of one thing. A desktop entry is
+/// what the application itself says it is called and how it wants to be
+/// started, so it keeps working when the binary moves or the flags
+/// change. A shell command is the escape hatch for everything with no
+/// desktop entry, and for a pipeline nobody will ever package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shortcut {
+    /// As written in the file: `Super+Shift+f`.
+    pub keys: String,
+    pub action: ShortcutAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShortcutAction {
+    /// `launch:firefox.desktop`
+    Launch(String),
+    /// `spawn:grim -g "$(slurp)"`
+    Spawn(String),
+    /// Something BitUI does itself, such as `search`. Shown so the list
+    /// is the whole truth, but not editable here: these are what the
+    /// desktop is, not what the person added to it.
+    Builtin(String),
+}
+
+impl Shortcut {
+    /// How the action is spelled in the config file.
+    pub fn action_key(&self) -> String {
+        match &self.action {
+            ShortcutAction::Launch(id) => format!("launch:{id}"),
+            ShortcutAction::Spawn(cmd) => format!("spawn:{cmd}"),
+            ShortcutAction::Builtin(name) => name.clone(),
+        }
+    }
+
+    /// Read one, as it appears in `[keybindings]`.
+    pub fn parse(keys: &str, action: &str) -> Shortcut {
+        let action = action.trim();
+        let parsed = if let Some(id) = action.strip_prefix("launch:") {
+            ShortcutAction::Launch(id.trim().to_owned())
+        } else if let Some(cmd) = action.strip_prefix("spawn:") {
+            ShortcutAction::Spawn(cmd.trim().to_owned())
+        } else {
+            ShortcutAction::Builtin(action.to_owned())
+        };
+        Shortcut {
+            keys: keys.trim().to_owned(),
+            action: parsed,
+        }
+    }
+
+    /// Whether Settings will let this one be removed. A built-in is
+    /// left alone: deleting the key that opens the launcher from the
+    /// application that is meant to fix such problems is a trap.
+    pub fn is_custom(&self) -> bool {
+        !matches!(self.action, ShortcutAction::Builtin(_))
+    }
+
+    /// What to show as the description of what it does.
+    pub fn describe(&self, name_of: impl Fn(&str) -> Option<String>) -> String {
+        match &self.action {
+            ShortcutAction::Launch(id) => {
+                name_of(id).unwrap_or_else(|| id.trim_end_matches(".desktop").to_owned())
+            }
+            ShortcutAction::Spawn(cmd) => cmd.clone(),
+            ShortcutAction::Builtin(name) => name.replace('-', " "),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Screen {
     pub name: String,
@@ -246,6 +318,15 @@ pub struct Settings {
     pub invert_cursor: bool,
     pub network_backend: Backend,
     pub bluetooth_backend: BtBackend,
+    /// The desktop picture, shown on the desktop, the login screen and
+    /// the lock screen. `None` is BitUI's own gradient.
+    pub wallpaper: Option<PathBuf>,
+    /// Whether windows wobble when they are moved.
+    pub wobbly: bool,
+    /// How much, 0 to 100. Nobody agrees on the right amount of this,
+    /// so it is a number rather than a taste.
+    pub wobbly_strength: i32,
+    pub shortcuts: Vec<Shortcut>,
     pub screens: Vec<Screen>,
 }
 
@@ -265,6 +346,10 @@ impl Default for Settings {
             menu_bar: Placement::Every,
             dock: Placement::Active,
             bar_height: 28,
+            wallpaper: None,
+            wobbly: false,
+            wobbly_strength: 55,
+            shortcuts: Vec::new(),
             controls_reveal: Reveal::Hover,
             controls_notch: true,
             window_corner_radius: 10,
@@ -279,6 +364,8 @@ impl Default for Settings {
 
 /// How a setting is bounded, so the UI and the file agree on what is legal.
 pub const BAR_HEIGHT: (i32, i32) = (20, 48);
+/// How far a window may be pulled out of shape, as a percentage.
+pub const WOBBLY_STRENGTH: (i32, i32) = (0, 100);
 pub const CORNER_RADIUS: (i32, i32) = (0, 24);
 pub const CURSOR_HEIGHT: (i32, i32) = (12, 48);
 /// Scales BitUI offers. Fractional ones are legal in the file; these are the
@@ -343,6 +430,22 @@ impl Settings {
             if let Some(value) = integer("bar_height") {
                 settings.bar_height = clamp(value, BAR_HEIGHT);
             }
+            // An empty string means "no picture", which is how the
+            // picker says None without having to remove the key.
+            if let Some(value) = string("wallpaper") {
+                let trimmed = value.trim();
+                settings.wallpaper = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(trimmed))
+                };
+            }
+            if let Some(value) = boolean("wobbly_windows") {
+                settings.wobbly = value;
+            }
+            if let Some(value) = integer("wobbly_strength") {
+                settings.wobbly_strength = clamp(value, WOBBLY_STRENGTH);
+            }
             if let Some(value) = string("controls_reveal").as_deref().and_then(Reveal::parse) {
                 settings.controls_reveal = value;
             }
@@ -398,6 +501,21 @@ impl Settings {
                     primary: table.get("primary").and_then(|v| v.as_bool()).unwrap_or(false),
                 });
             }
+        }
+
+        // The shortcuts, in the order the file lists them. BTreeMap in
+        // the compositor means that order is the key's, which is at
+        // least stable; Settings shows custom ones first because those
+        // are the ones a person came here to look at.
+        if let Some(bindings) = document.get("keybindings").and_then(|item| item.as_table_like()) {
+            for (keys, action) in bindings.iter() {
+                if let Some(action) = action.as_str() {
+                    settings.shortcuts.push(Shortcut::parse(keys, action));
+                }
+            }
+            settings
+                .shortcuts
+                .sort_by_key(|shortcut| (!shortcut.is_custom(), shortcut.keys.clone()));
         }
 
         settings
@@ -460,6 +578,19 @@ impl Settings {
             appearance["menu_bar"] = value(self.menu_bar.key());
             appearance["dock"] = value(self.dock.key());
             appearance["bar_height"] = value(clamp(self.bar_height, BAR_HEIGHT) as i64);
+            // Written even when there is none, as an empty string: the
+            // compositor reads that as the gradient, and leaving the
+            // key out instead would make "I turned the picture off"
+            // indistinguishable from "I never set one".
+            appearance["wallpaper"] = value(
+                self.wallpaper
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default(),
+            );
+            appearance["wobbly_windows"] = value(self.wobbly);
+            appearance["wobbly_strength"] =
+                value(clamp(self.wobbly_strength, WOBBLY_STRENGTH) as i64);
             appearance["controls_reveal"] = value(self.controls_reveal.key());
             appearance["controls_notch"] = value(self.controls_notch);
             appearance["window_corner_radius"] =
@@ -513,6 +644,25 @@ impl Settings {
                 tables.push(entry);
             }
             document.insert("outputs", Item::ArrayOfTables(tables));
+        }
+
+        // The shortcuts, also rewritten wholesale, because removing one
+        // means the key has to actually disappear from the file.
+        //
+        // Only written when Settings has some: a Settings that loaded a
+        // file with no [keybindings] table must not write an empty one,
+        // because the compositor reads an empty table as "no shortcuts
+        // at all" rather than "use the defaults" and the person would
+        // lose every key on the desktop at once.
+        if !self.shortcuts.is_empty() {
+            let mut bindings = Table::new();
+            bindings.set_implicit(false);
+            let mut sorted: Vec<&Shortcut> = self.shortcuts.iter().collect();
+            sorted.sort_by(|a, b| a.keys.cmp(&b.keys));
+            for shortcut in sorted {
+                bindings[shortcut.keys.as_str()] = value(shortcut.action_key());
+            }
+            document.insert("keybindings", Item::Table(bindings));
         }
     }
 
@@ -576,6 +726,15 @@ mod tests {
 
     #[test]
     fn every_setting_survives_a_round_trip() {
+        // The shortcuts come back in the order Settings shows them —
+        // custom ones first, then by key — which is not the order they
+        // were written in. Nothing depends on the file's order, and a
+        // BTreeMap in the compositor discards it anyway, so the two
+        // lists are compared as the sets they are.
+        fn ordered(mut settings: Settings) -> Settings {
+            settings.shortcuts.sort_by(|a, b| a.keys.cmp(&b.keys));
+            settings
+        }
         let settings = Settings {
             theme: Theme::Light,
             panels: false,
@@ -588,6 +747,13 @@ mod tests {
             controls_notch: false,
             window_corner_radius: 0,
             cursor_height: 24,
+            wallpaper: Some(PathBuf::from("/tmp/a picture.png")),
+            wobbly: true,
+            wobbly_strength: 30,
+            shortcuts: vec![
+                Shortcut::parse("Super+f", "launch:firefox.desktop"),
+                Shortcut::parse("Super+Shift+s", "spawn:grim -g \"$(slurp)\""),
+            ],
             invert_cursor: true,
             network_backend: Backend::Iwd,
             bluetooth_backend: BtBackend::Bluez,
@@ -608,7 +774,7 @@ mod tests {
                 },
             ],
         };
-        assert_eq!(round_trip(&settings), settings);
+        assert_eq!(ordered(round_trip(&settings)), ordered(settings));
     }
 
     #[test]

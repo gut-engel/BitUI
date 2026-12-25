@@ -511,6 +511,7 @@ fn repaint_surfaces(state: &mut BitUiState) {
     let now = std::time::Instant::now();
     state.refresh_lock(now);
     state.refresh_lock_surfaces(now);
+    state.refresh_wobbles(now);
 }
 
 /// Draw one frame for one screen and, if anything changed, put it on screen.

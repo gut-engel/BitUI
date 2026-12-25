@@ -214,6 +214,7 @@ pub fn run(event_loop: &mut EventLoop<'static, BitUiState>, state: &mut BitUiSta
             let now_for_lock = std::time::Instant::now();
             state.refresh_lock(now_for_lock);
             state.refresh_lock_surfaces(now_for_lock);
+            state.refresh_wobbles(now_for_lock);
 
             if let Err(err) = render(
                 state,

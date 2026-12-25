@@ -1490,6 +1490,32 @@ impl BitUiState {
         self.hide_applications();
     }
 
+    /// Start an application by its desktop entry id, for a
+    /// `launch:` shortcut.
+    ///
+    /// Matched on the entry's file name, which is the stable thing: an
+    /// application's displayed name is translated and changes between
+    /// releases, and a shortcut that stops working because the person
+    /// switched their locale would be a mystery to debug.
+    pub fn launch_entry(&mut self, id: &str) -> Result<(), String> {
+        // Both spellings, because a person writing the shortcut by hand
+        // will write whichever they remember.
+        let wanted = id.trim();
+        let app = self
+            .panels
+            .apps
+            .entries
+            .iter()
+            .find(|app| app.id == wanted || app.id.trim_end_matches(".desktop") == wanted)
+            .cloned();
+        let Some(app) = app else {
+            return Err(format!("no application called {wanted} is installed"));
+        };
+        tracing::info!(app = %app.name, "launching from a shortcut");
+        self.spawn(&app.command);
+        Ok(())
+    }
+
     /// Rebuild and repaint the launcher, and take it away once its closing
     /// animation has finished.
     fn refresh_launcher(&mut self, elapsed: std::time::Duration) {

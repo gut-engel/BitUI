@@ -139,6 +139,14 @@ pub enum Action {
     /// GREEN: zoom / restore.
     ZoomWindow,
     Spawn(String),
+    /// Start an installed application by its desktop entry id, as
+    /// `launch:firefox.desktop`.
+    ///
+    /// Not the same as `Spawn` with the entry's command pasted in: the
+    /// entry says how the application wants to be started, including
+    /// whether it needs a terminal, and it keeps saying so when the
+    /// application is updated and its command line changes.
+    Launch(String),
     /// Open BitUI's own terminal.
     Terminal,
     /// Lock the screen.
@@ -148,6 +156,13 @@ pub enum Action {
 
 impl Action {
     pub fn parse(spec: &str) -> Option<Self> {
+        if let Some(id) = spec.strip_prefix("launch:") {
+            let id = id.trim();
+            if id.is_empty() {
+                return None;
+            }
+            return Some(Self::Launch(id.to_owned()));
+        }
         if let Some(cmd) = spec.strip_prefix("spawn:") {
             let cmd = cmd.trim();
             if cmd.is_empty() {

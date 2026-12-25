@@ -84,6 +84,9 @@ impl BitUiState {
                     .map(|window| self.window_info(&window));
                 let _ = reply.send(focused);
             }
+            Request::MoveWindow { id, x, y, reply } => {
+                let _ = reply.send(self.dbus_move_window(id, x, y));
+            }
             Request::ActivateControl { id, control, reply } => {
                 let _ = reply.send(self.dbus_activate_control(id, &control));
             }
@@ -122,6 +125,31 @@ impl BitUiState {
                 let _ = reply.send(self.dbus_activate_window(id));
             }
         }
+    }
+
+    fn dbus_move_window(&mut self, id: u32, x: i32, y: i32) -> Result<(), String> {
+        let window = self
+            .window_by_id(id)
+            .ok_or_else(|| format!("no window with id {id}"))?;
+        let from = self
+            .space
+            .element_location(&window)
+            .ok_or_else(|| format!("window {id} is not on any screen"))?;
+        // Clamped the same way a drag is, so this cannot put a window
+        // somewhere a person could not drag it back from.
+        let to = self.clamp_window_location(&window, (x, y).into());
+        self.space.map_element(window.clone(), to, false);
+        // Held along the top, where a person takes hold of a window.
+        //
+        // Not the middle. Every corner is the same distance from the
+        // centre, so a centre grab lags all four by the same amount,
+        // and four equal corner offsets are a translation rather than
+        // a bend: the window would slide inside its own frame without
+        // ever changing shape.
+        let size = window.geometry().size;
+        let grab = (size.w as f64 / 2.0, 0.0).into();
+        self.window_dragged(&window, from, to, grab);
+        Ok(())
     }
 
     fn dbus_activate_control(&mut self, id: u32, control: &str) -> Result<(), String> {

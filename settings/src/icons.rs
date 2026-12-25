@@ -1,0 +1,474 @@
+//! The sidebar icons.
+//!
+//! Drawn rather than loaded. BitUI ships no icon theme of its own, and
+//! borrowing the system's would mean a sidebar that changes shape
+//! depending on what is installed — or empty boxes where an icon is
+//! missing. Seven small shapes are cheaper than that, and they match
+//! the rest of the desktop because the same canvas draws both.
+//!
+//! Each takes a square box and keeps inside it. The box is small, so
+//! these are read at a glance rather than studied: a shape that says
+//! "screen" or "keyboard" at sixteen pixels, not a picture of one.
+
+use bitui_draw::canvas::{Canvas, Corners, Rgba};
+use smithay::utils::{Logical, Rectangle};
+
+use crate::ui::{Id, Pane};
+
+/// The side of the box a sidebar icon is drawn in.
+pub const SIZE: i32 = 17;
+/// The side of the smaller mark drawn beside each row.
+pub const ROW_SIZE: i32 = 16;
+
+
+fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+    Rectangle::new((x, y).into(), (w.max(0), h.max(0)).into())
+}
+
+/// Draw `pane`'s icon with its top-left corner at `x, y`.
+pub fn draw(canvas: &mut Canvas<'_>, pane: Pane, x: i32, y: i32, colour: Rgba) {
+    match pane {
+        Pane::Appearance => appearance(canvas, x, y, colour),
+        Pane::Wallpaper => wallpaper(canvas, x, y, colour),
+        Pane::Desktop => desktop(canvas, x, y, colour),
+        Pane::Shortcuts => shortcuts(canvas, x, y, colour),
+        Pane::Displays => displays(canvas, x, y, colour),
+        Pane::Network => network(canvas, x, y, colour),
+        Pane::About => about(canvas, x, y, colour),
+    }
+}
+
+/// A circle half filled: the light and dark of it.
+fn appearance(canvas: &mut Canvas<'_>, x: i32, y: i32, colour: Rgba) {
+    let centre = (x as f32 + SIZE as f32 / 2.0, y as f32 + SIZE as f32 / 2.0);
+    let radius = SIZE as f32 / 2.0 - 1.5;
+    canvas.stroke_circle(centre.0, centre.1, radius, 1.4, colour);
+    // The filled half, as a run of rows rather than a half-disc
+    // primitive the canvas does not have.
+    let r = radius - 0.6;
+    for step in 0..=(r * 2.0) as i32 {
+        let dy = step as f32 - r;
+        let half = (r * r - dy * dy).max(0.0).sqrt();
+        canvas.fill_rect(
+            rect(
+                centre.0 as i32,
+                (centre.1 + dy) as i32,
+                half.round() as i32,
+                1,
+            ),
+            colour,
+        );
+    }
+}
+
+/// A picture: a frame with a hill and a sun in it.
+fn wallpaper(canvas: &mut Canvas<'_>, x: i32, y: i32, colour: Rgba) {
+    let frame = rect(x + 1, y + 2, SIZE - 2, SIZE - 5);
+    canvas.rounded_rect_stroke(frame, 2, Corners::ALL, 1.3, colour);
+    // A hill, which is what says "picture" rather than "window".
+    let base = (frame.loc.y + frame.size.h - 2) as f32;
+    canvas.fill_polygon(
+        &[
+            ((frame.loc.x + 2) as f32, base),
+            ((frame.loc.x + 6) as f32, base - 4.0),
+            ((frame.loc.x + 10) as f32, base),
+        ],
+        colour,
+    );
+    canvas.fill_circle(
+        (frame.loc.x + frame.size.w - 4) as f32,
+        (frame.loc.y + 4) as f32,
+        1.6,
+        colour,
+    );
+}
+
+/// A screen with a row of dots under it: the Dock.
+fn desktop(canvas: &mut Canvas<'_>, x: i32, y: i32, colour: Rgba) {
+    canvas.rounded_rect_stroke(rect(x + 1, y + 2, SIZE - 2, SIZE - 7), 2, Corners::ALL, 1.3, colour);
+    for index in 0..3 {
+        canvas.fill_circle(
+            (x + 5 + index * 4) as f32,
+            (y + SIZE - 2) as f32,
+            1.3,
+            colour,
+        );
+    }
+}
+
+/// A keycap with a mark on it.
+fn shortcuts(canvas: &mut Canvas<'_>, x: i32, y: i32, colour: Rgba) {
+    let key = rect(x + 1, y + 3, SIZE - 2, SIZE - 6);
+    canvas.rounded_rect_stroke(key, 3, Corners::ALL, 1.3, colour);
+    // The command mark: a short bar, which reads as a keycap legend
+    // without pretending to be a particular key.
+    canvas.fill_rect(
+        rect(key.loc.x + 4, key.loc.y + key.size.h / 2 - 1, key.size.w - 8, 2),
+        colour,
+    );
+}
+
+/// Two screens, the second behind the first.
+fn displays(canvas: &mut Canvas<'_>, x: i32, y: i32, colour: Rgba) {
+    canvas.rounded_rect_stroke(rect(x + 4, y + 1, SIZE - 5, SIZE - 8), 2, Corners::ALL, 1.2, colour);
+    canvas.rounded_rect_stroke(rect(x, y + 5, SIZE - 5, SIZE - 8), 2, Corners::ALL, 1.3, colour);
+}
+
+/// Three arcs and a dot: a signal.
+fn network(canvas: &mut Canvas<'_>, x: i32, y: i32, colour: Rgba) {
+    let centre = (x as f32 + SIZE as f32 / 2.0, y as f32 + SIZE as f32 - 3.5);
+    // `stroke_arc` goes clockwise from the top and takes a sweep, not an
+    // end angle, so the fan is a quarter turn starting an eighth before
+    // the top. A negative sweep draws nothing at all.
+    let start = -std::f32::consts::FRAC_PI_4;
+    let sweep = std::f32::consts::FRAC_PI_2;
+    for (index, radius) in [3.0_f32, 5.5, 8.0].into_iter().enumerate() {
+        // A touch dimmer further out, the way a signal is drawn
+        // everywhere, so the shape reads even at this size.
+        let fade = 1.0 - index as f32 * 0.12;
+        canvas.stroke_arc(
+            centre.0,
+            centre.1,
+            radius,
+            start,
+            sweep,
+            1.3,
+            colour.with_alpha(colour.a * fade),
+        );
+    }
+    canvas.fill_circle(centre.0, centre.1, 1.5, colour);
+}
+
+/// A ring with a bar in it: information.
+fn about(canvas: &mut Canvas<'_>, x: i32, y: i32, colour: Rgba) {
+    let centre = (x as f32 + SIZE as f32 / 2.0, y as f32 + SIZE as f32 / 2.0);
+    canvas.stroke_circle(centre.0, centre.1, SIZE as f32 / 2.0 - 1.5, 1.3, colour);
+    canvas.fill_circle(centre.0, centre.1 - 3.0, 1.0, colour);
+    canvas.fill_rect(rect(centre.0 as i32, centre.1 as i32 - 1, 2, 5), colour);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn canvas_of(side: i32) -> Vec<u8> {
+        vec![0; (side * side * 4) as usize]
+    }
+
+    /// How many pixels the icon actually put down.
+    fn drawn(pane: Pane, side: i32, at: i32) -> usize {
+        let mut data = canvas_of(side);
+        let mut canvas = Canvas::new(&mut data, side, side).expect("a canvas");
+        draw(&mut canvas, pane, at, at, Rgba::hexa(0xFFFFFF, 1.0));
+        (0..side)
+            .flat_map(|y| (0..side).map(move |x| (x, y)))
+            .filter(|(x, y)| canvas.pixel(*x, *y).is_some_and(|pixel| pixel.a > 0.02))
+            .count()
+    }
+
+    #[test]
+    fn every_pane_draws_something() {
+        for pane in Pane::ALL {
+            let count = drawn(pane, 40, 8);
+            assert!(count > 12, "{pane:?} drew only {count} pixels");
+        }
+    }
+
+    #[test]
+    fn every_icon_stays_inside_its_box() {
+        // Drawn at the origin of a canvas exactly one pixel larger than
+        // the box on each side: anything outside lands in the margin,
+        // and the margin must stay empty.
+        let side = SIZE + 8;
+        for pane in Pane::ALL {
+            let mut data = canvas_of(side);
+            let mut canvas = Canvas::new(&mut data, side, side).expect("a canvas");
+            draw(&mut canvas, pane, 4, 4, Rgba::hexa(0xFFFFFF, 1.0));
+            for y in 0..side {
+                for x in 0..side {
+                    let inside = (4..4 + SIZE).contains(&x) && (4..4 + SIZE).contains(&y);
+                    if inside {
+                        continue;
+                    }
+                    let pixel = canvas.pixel(x, y).expect("in range");
+                    assert!(
+                        pixel.a <= 0.02,
+                        "{pane:?} drew outside its box at ({x},{y})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_icon_is_different() {
+        // Two panes with the same picture would be worse than no
+        // pictures: it would say they are the same page.
+        let mut seen: Vec<(Pane, usize)> = Vec::new();
+        for pane in Pane::ALL {
+            let count = drawn(pane, 40, 8);
+            if let Some((other, _)) = seen.iter().find(|(_, had)| *had == count) {
+                panic!("{pane:?} and {other:?} drew the same {count} pixels");
+            }
+            seen.push((pane, count));
+        }
+    }
+
+    #[test]
+    fn an_icon_drawn_off_the_canvas_does_not_panic() {
+        let mut data = canvas_of(20);
+        let mut canvas = Canvas::new(&mut data, 20, 20).expect("a canvas");
+        for pane in Pane::ALL {
+            draw(&mut canvas, pane, -30, -30, Rgba::hexa(0xFFFFFF, 1.0));
+            draw(&mut canvas, pane, 40, 40, Rgba::hexa(0xFFFFFF, 1.0));
+        }
+    }
+}
+
+/// Which mark goes beside a row.
+///
+/// Grouped by what the setting *is about* rather than by what kind of
+/// control it has: two sliders that change different things should not
+/// look like the same setting. Anything without a mark of its own gets
+/// none at all, which is better than a row of identical dots.
+pub fn row(canvas: &mut Canvas<'_>, id: &Id, x: i32, y: i32, colour: Rgba) {
+    let b = Box_ { x, y, side: ROW_SIZE };
+    match id {
+        Id::Theme => contrast(canvas, b, colour),
+        Id::Panels | Id::MenuBar => bar(canvas, b, colour),
+        Id::PanelGlass | Id::LiquidGlass => layers(canvas, b, colour),
+        Id::DockPlacement => dock(canvas, b, colour),
+        Id::BarHeight => ruler(canvas, b, colour),
+        Id::ControlsReveal => lights(canvas, b, colour),
+        Id::ControlsNotch => notch(canvas, b, colour),
+        Id::CornerRadius => corner(canvas, b, colour),
+        Id::CursorHeight | Id::InvertCursor => arrow(canvas, b, colour),
+        Id::Wobbly | Id::WobblyStrength => wave(canvas, b, colour),
+        Id::Wallpaper | Id::WallpaperPreview => frame(canvas, b, colour),
+        Id::NetworkBackend => signal(canvas, b, colour),
+        Id::BluetoothBackend => bluetooth(canvas, b, colour),
+        Id::ScreenScale(_) | Id::ScreenPrimary(_) | Id::ScreenEnabled(_) => {
+            screen(canvas, b, colour)
+        }
+        Id::Shortcut(_) | Id::ShortcutKeys | Id::ShortcutBuiltin => keycap(canvas, b, colour),
+        Id::ShortcutNew | Id::ShortcutSave => plus(canvas, b, colour),
+        Id::ShortcutCancel => cross(canvas, b, colour),
+        Id::ShortcutTarget => play(canvas, b, colour),
+        Id::ShortcutCommand => prompt(canvas, b, colour),
+        Id::Note => {}
+    }
+}
+
+/// Whether a row has a mark, so the layout knows whether to leave room.
+pub fn has_row_icon(id: &Id) -> bool {
+    !matches!(id, Id::Note)
+}
+
+/// The square an icon is drawn in, so each shape can be written in
+/// terms of its own box rather than of the caller's coordinates.
+#[derive(Clone, Copy)]
+struct Box_ {
+    x: i32,
+    y: i32,
+    side: i32,
+}
+
+impl Box_ {
+    fn rect(self, dx: i32, dy: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+        rect(self.x + dx, self.y + dy, w, h)
+    }
+    fn centre(self) -> (f32, f32) {
+        (
+            self.x as f32 + self.side as f32 / 2.0,
+            self.y as f32 + self.side as f32 / 2.0,
+        )
+    }
+}
+
+fn contrast(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    let (cx, cy) = b.centre();
+    let r = b.side as f32 / 2.0 - 1.5;
+    canvas.stroke_circle(cx, cy, r, 1.3, colour);
+    let inner = r - 0.6;
+    for step in 0..=(inner * 2.0) as i32 {
+        let dy = step as f32 - inner;
+        let half = (inner * inner - dy * dy).max(0.0).sqrt();
+        canvas.fill_rect(
+            rect(cx as i32, (cy + dy) as i32, half.round() as i32, 1),
+            colour,
+        );
+    }
+}
+
+fn bar(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    canvas.rounded_rect_stroke(b.rect(1, 3, b.side - 2, b.side - 6), 2, Corners::ALL, 1.2, colour);
+    canvas.fill_rect(b.rect(1, 3, b.side - 2, 3), colour);
+}
+
+fn layers(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    canvas.rounded_rect_stroke(b.rect(0, 2, b.side - 4, b.side - 8), 2, Corners::ALL, 1.2, colour);
+    canvas.rounded_rect_stroke(b.rect(4, 7, b.side - 4, b.side - 8), 2, Corners::ALL, 1.2, colour);
+}
+
+fn dock(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    canvas.rounded_rect_stroke(b.rect(0, 5, b.side, b.side - 8), 3, Corners::ALL, 1.2, colour);
+    for index in 0..3 {
+        canvas.fill_rect(b.rect(3 + index * 4, 8, 2, 2), colour);
+    }
+}
+
+fn ruler(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    canvas.rounded_rect_stroke(b.rect(1, 4, b.side - 2, b.side - 8), 2, Corners::ALL, 1.2, colour);
+    for index in 0..3 {
+        canvas.fill_rect(b.rect(4 + index * 4, 4, 1, 3), colour);
+    }
+}
+
+fn lights(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    for index in 0..3 {
+        canvas.fill_circle(
+            b.x as f32 + 3.0 + index as f32 * 5.0,
+            b.centre().1,
+            2.0,
+            colour.with_alpha(colour.a * (1.0 - index as f32 * 0.22)),
+        );
+    }
+}
+
+fn notch(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    canvas.rounded_rect_stroke(b.rect(0, 3, b.side, b.side - 6), 2, Corners::ALL, 1.2, colour);
+    // The notch itself: a tab hanging off the top edge, which is the
+    // one shape in BitUI that is not borrowed from anywhere.
+    canvas.fill_rect(b.rect(b.side / 2 - 3, 3, 6, 4), colour);
+}
+
+fn corner(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    canvas.rounded_rect_stroke(
+        b.rect(2, 2, b.side - 2, b.side - 2),
+        5,
+        Corners::ALL,
+        1.3,
+        colour,
+    );
+}
+
+fn arrow(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    canvas.fill_polygon(
+        &[
+            (b.x as f32 + 4.0, b.y as f32 + 2.0),
+            (b.x as f32 + 4.0, b.y as f32 + b.side as f32 - 3.0),
+            (b.x as f32 + 8.0, b.y as f32 + b.side as f32 - 7.0),
+            (b.x as f32 + 12.0, b.y as f32 + b.side as f32 - 7.0),
+        ],
+        colour,
+    );
+}
+
+fn wave(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    // A line with a kink in it: the shortest way to say "this bends".
+    let y = b.centre().1;
+    let left = b.x as f32 + 1.0;
+    let right = b.x as f32 + b.side as f32 - 1.0;
+    let mid = (left + right) / 2.0;
+    canvas.stroke_line(left, y + 3.0, mid - 1.0, y - 3.0, 1.3, colour);
+    canvas.stroke_line(mid - 1.0, y - 3.0, mid + 1.0, y + 3.0, 1.3, colour);
+    canvas.stroke_line(mid + 1.0, y + 3.0, right, y - 3.0, 1.3, colour);
+}
+
+fn frame(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    let f = b.rect(0, 2, b.side, b.side - 5);
+    canvas.rounded_rect_stroke(f, 2, Corners::ALL, 1.2, colour);
+    let base = (f.loc.y + f.size.h - 2) as f32;
+    canvas.fill_polygon(
+        &[
+            ((f.loc.x + 2) as f32, base),
+            ((f.loc.x + 6) as f32, base - 4.0),
+            ((f.loc.x + 10) as f32, base),
+        ],
+        colour,
+    );
+}
+
+fn signal(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    let (cx, _) = b.centre();
+    let cy = b.y as f32 + b.side as f32 - 3.0;
+    let start = -std::f32::consts::FRAC_PI_4;
+    let sweep = std::f32::consts::FRAC_PI_2;
+    for radius in [3.0_f32, 6.0] {
+        canvas.stroke_arc(cx, cy, radius, start, sweep, 1.2, colour);
+    }
+    canvas.fill_circle(cx, cy, 1.3, colour);
+}
+
+fn bluetooth(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    let (cx, _) = b.centre();
+    let top = b.y as f32 + 2.0;
+    let bottom = b.y as f32 + b.side as f32 - 2.0;
+    let mid = (top + bottom) / 2.0;
+    let w = 3.5;
+    canvas.stroke_line(cx, top, cx, bottom, 1.2, colour);
+    canvas.stroke_line(cx, top, cx + w, mid - 3.0, 1.2, colour);
+    canvas.stroke_line(cx + w, mid - 3.0, cx - w, mid + 3.0, 1.2, colour);
+    canvas.stroke_line(cx - w, mid - 3.0, cx + w, mid + 3.0, 1.2, colour);
+    canvas.stroke_line(cx + w, mid + 3.0, cx, bottom, 1.2, colour);
+}
+
+fn screen(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    canvas.rounded_rect_stroke(b.rect(0, 2, b.side, b.side - 7), 2, Corners::ALL, 1.2, colour);
+    canvas.fill_rect(b.rect(b.side / 2 - 3, b.side - 4, 6, 1), colour);
+}
+
+fn keycap(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    let key = b.rect(0, 3, b.side, b.side - 6);
+    canvas.rounded_rect_stroke(key, 3, Corners::ALL, 1.2, colour);
+    canvas.fill_rect(
+        rect(key.loc.x + 3, key.loc.y + key.size.h / 2 - 1, key.size.w - 6, 2),
+        colour,
+    );
+}
+
+fn plus(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    let (cx, cy) = b.centre();
+    canvas.fill_rect(rect(cx as i32 - 5, cy as i32 - 1, 11, 2), colour);
+    canvas.fill_rect(rect(cx as i32 - 1, cy as i32 - 5, 2, 11), colour);
+}
+
+fn cross(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    let (cx, cy) = b.centre();
+    canvas.stroke_line(cx - 4.0, cy - 4.0, cx + 4.0, cy + 4.0, 1.4, colour);
+    canvas.stroke_line(cx + 4.0, cy - 4.0, cx - 4.0, cy + 4.0, 1.4, colour);
+}
+
+fn play(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    let (cx, cy) = b.centre();
+    canvas.fill_polygon(
+        &[
+            (cx - 3.5, cy - 5.0),
+            (cx + 5.0, cy),
+            (cx - 3.5, cy + 5.0),
+        ],
+        colour,
+    );
+}
+
+fn prompt(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    canvas.rounded_rect_stroke(b.rect(0, 2, b.side, b.side - 5), 2, Corners::ALL, 1.2, colour);
+    // A chevron and a line: a prompt waiting for a command.
+    canvas.stroke_line(
+        b.x as f32 + 3.0,
+        b.y as f32 + 6.0,
+        b.x as f32 + 6.0,
+        b.y as f32 + 8.5,
+        1.2,
+        colour,
+    );
+    canvas.stroke_line(
+        b.x as f32 + 6.0,
+        b.y as f32 + 8.5,
+        b.x as f32 + 3.0,
+        b.y as f32 + 11.0,
+        1.2,
+        colour,
+    );
+    canvas.fill_rect(b.rect(8, 10, 5, 1), colour);
+}

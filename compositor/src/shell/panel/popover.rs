@@ -313,12 +313,17 @@ impl Shape {
     pub fn new(metrics: &Metrics) -> Self {
         let scale = |reference: i32| (reference * metrics.bar_height + 14) / 28;
         Self {
-            row_height: scale(24).max(12),
+            row_height: scale(26).max(14),
             divider: scale(9).max(4),
             padding: scale(6).max(2),
             margin: scale(12).max(6),
             radius: scale(10).max(4),
-            text: metrics.text,
+            // A menu sets its own type rather than borrowing the
+            // bar's. The bar's size is chosen to sit in a thin strip;
+            // a menu row is a target to be read and clicked, and the
+            // bar's 13 in a 24-pixel highlight leaves the word
+            // floating in the middle of a pill far bigger than it.
+            text: ((metrics.text * 18 + 6) / 13).max(12),
             tile: scale(62).max(24),
             tile_gap: scale(10).max(4),
             slider: scale(34).max(14),
@@ -1385,6 +1390,34 @@ mod tests {
     /// real one, so that looking at the menu never starts a discovery scan
     /// on the machine running the tests. Discovery competes for airtime
     /// with anything playing over a Bluetooth headset.
+    /// A menu row's type has to suit the highlight behind it.
+    ///
+    /// The bar's own 13-pixel text in a 24-pixel row left the word
+    /// floating in the middle of its pill with air above and below.
+    /// This fixes the proportion rather than the numbers, so the menu
+    /// still scales with the bar but cannot drift back to a label
+    /// swimming in its own highlight.
+    #[test]
+    fn menu_text_fills_its_highlight() {
+        for bar_height in [20, 24, 28, 36, 48, 64] {
+            let shape = Shape::new(&Metrics::new(bar_height));
+            let ratio = shape.text as f32 / shape.row_height as f32;
+            assert!(
+                (0.62..=0.80).contains(&ratio),
+                "at a {bar_height}px bar the menu sets {}px text in a {}px row ({ratio:.2})",
+                shape.text,
+                shape.row_height,
+            );
+            // And the row still has to be a comfortable target.
+            assert!(
+                shape.row_height >= shape.text + 6,
+                "a {}px row is too tight for {}px text",
+                shape.row_height,
+                shape.text,
+            );
+        }
+    }
+
     #[test]
     fn the_bluetooth_menu_renders_for_review() {
         let Some(mut body) = crate::shell::draw::text::Font::discover(None) else {

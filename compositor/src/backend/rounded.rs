@@ -39,6 +39,9 @@ use smithay::utils::{Buffer, Physical, Point, Rectangle, Scale, Transform};
 const WINDOW: &str = "bitui_window";
 const DEST: &str = "bitui_dest";
 const RADII: &str = "bitui_radii";
+const WOBBLE_X: &str = "bitui_wobble_x";
+const WOBBLE_Y: &str = "bitui_wobble_y";
+const WOBBLE_INSET: &str = "bitui_wobble_inset";
 
 /// The fragment shader: Smithay's own, with a rounded-rectangle cut added.
 const SHADER: &str = r#"#version 100
@@ -73,6 +76,16 @@ uniform vec4 bitui_dest;
 // same place is exactly the join this design is trying not to have.
 uniform vec4 bitui_radii;
 
+// The four corner offsets of the wobble, in physical pixels, clockwise
+// from the top-left: x components in one, y in the other. All zero when
+// the window is not wobbling, which is the overwhelmingly common case
+// and costs two multiply-adds to check.
+uniform vec4 bitui_wobble_x;
+uniform vec4 bitui_wobble_y;
+// How far the window is drawn inside its own rectangle while it
+// wobbles, in physical pixels, to leave room for the overshoot.
+uniform float bitui_wobble_inset;
+
 // Signed distance to a rounded rectangle: negative inside, positive outside.
 float rounded_box(vec2 point, vec2 half_size, float radius) {
     vec2 q = abs(point) - half_size + radius;
@@ -88,8 +101,68 @@ float radius_for(vec2 point, vec4 radii) {
     return point.y < 0.0 ? top : bottom;
 }
 
+// How far the surface is displaced at a point, from the four corner
+// offsets, bilinearly. This is what makes the window bend rather than
+// shear: every point between the corners moves by a blend of them.
+vec2 wobble_at(vec2 t) {
+    float top_x = mix(bitui_wobble_x.x, bitui_wobble_x.y, t.x);
+    float bottom_x = mix(bitui_wobble_x.w, bitui_wobble_x.z, t.x);
+    float top_y = mix(bitui_wobble_y.x, bitui_wobble_y.y, t.x);
+    float bottom_y = mix(bitui_wobble_y.w, bitui_wobble_y.z, t.x);
+    return vec2(mix(top_x, bottom_x, t.y), mix(top_y, bottom_y, t.y));
+}
+
 void main() {
-    vec4 color = texture2D(tex, v_coords);
+    vec2 coords = v_coords;
+
+    // Where this fragment is on the output.
+    vec2 here = bitui_dest.xy + v_coords * bitui_dest.zw;
+    // The position the colour is taken from, which is also where the
+    // rounded corners are measured. Without a wobble these are the
+    // same thing.
+    vec2 source = here;
+
+    bool wobbling = any(notEqual(bitui_wobble_x, vec4(0.0)))
+        || any(notEqual(bitui_wobble_y, vec4(0.0)));
+
+    if (wobbling) {
+        // The window is drawn very slightly smaller while it wobbles,
+        // leaving a margin inside its own rectangle for the corners to
+        // swing out into. Without this the overshoot — the part that
+        // actually reads as springy — would be clipped off at the
+        // window's edge, because an element is never drawn outside the
+        // rectangle it was given.
+        vec2 inset = vec2(bitui_wobble_inset);
+        vec2 inner_origin = bitui_window.xy + inset;
+        vec2 inner_size = max(bitui_window.zw - 2.0 * inset, vec2(1.0));
+
+        // An inverse warp: for the pixel being drawn, find where in the
+        // undistorted window its colour comes from. Solved by one step
+        // of fixed point rather than algebraically — the field is
+        // smooth and small, so a single correction lands well inside
+        // half a pixel, and the exact inverse of a bilinear map is a
+        // quadratic nobody needs here.
+        vec2 t = clamp((here - inner_origin) / inner_size, 0.0, 1.0);
+        vec2 guess = here - wobble_at(t);
+        vec2 t2 = clamp((guess - inner_origin) / inner_size, 0.0, 1.0);
+        vec2 flat_here = here - wobble_at(t2);
+
+        // Undo the inset, so the whole window still appears, just
+        // smaller: a point on the edge of the inner rectangle came
+        // from the edge of the real one.
+        vec2 within = (flat_here - inner_origin) / inner_size;
+        source = bitui_window.xy + within * bitui_window.zw;
+
+        coords = (source - bitui_dest.xy) / max(bitui_dest.zw, vec2(1.0));
+        // Outside this element's own texture there is nothing to show.
+        // Clamping instead would smear the edge pixel across the gap.
+        if (coords.x < 0.0 || coords.x > 1.0 || coords.y < 0.0 || coords.y > 1.0) {
+            gl_FragColor = vec4(0.0);
+            return;
+        }
+    }
+
+    vec4 color = texture2D(tex, coords);
 
 #if defined(NO_ALPHA)
     color = vec4(color.rgb, 1.0) * alpha;
@@ -103,9 +176,10 @@ void main() {
 #endif
 
     if (max(max(bitui_radii.x, bitui_radii.y), max(bitui_radii.z, bitui_radii.w)) > 0.0) {
-        // Where this fragment is on the output, from its position within the
-        // element being drawn.
-        vec2 position = bitui_dest.xy + v_coords * bitui_dest.zw;
+        // The fragment's position in the *undistorted* window, so the
+        // rounded corners bend with the rest of it rather than staying
+        // put while the content moves underneath them.
+        vec2 position = source;
         vec2 half_size = bitui_window.zw * 0.5;
         vec2 centre = bitui_window.xy + half_size;
         vec2 point = position - centre;
@@ -131,6 +205,9 @@ pub fn compile(renderer: &mut GlesRenderer) -> Option<GlesTexProgram> {
             UniformName::new(WINDOW, UniformType::_4f),
             UniformName::new(DEST, UniformType::_4f),
             UniformName::new(RADII, UniformType::_4f),
+            UniformName::new(WOBBLE_X, UniformType::_4f),
+            UniformName::new(WOBBLE_Y, UniformType::_4f),
+            UniformName::new(WOBBLE_INSET, UniformType::_1f),
         ],
     ) {
         Ok(program) => Some(program),
@@ -152,6 +229,11 @@ pub struct RoundedWindow {
     /// The whole window, in physical pixels — the shape being cut.
     window: Rectangle<i32, Physical>,
     radii: [f32; 4],
+    /// Corner offsets in physical pixels, clockwise from the top-left.
+    /// All zero when the window is not wobbling.
+    wobble_x: [f32; 4],
+    wobble_y: [f32; 4],
+    wobble_inset: f32,
 }
 
 impl RoundedWindow {
@@ -160,13 +242,24 @@ impl RoundedWindow {
         program: GlesTexProgram,
         window: Rectangle<i32, Physical>,
         radii: [f32; 4],
+        wobble: ([f32; 4], [f32; 4], f32),
     ) -> Self {
         Self {
             inner,
             program,
             window,
             radii,
+            wobble_x: wobble.0,
+            wobble_y: wobble.1,
+            wobble_inset: wobble.2,
         }
+    }
+}
+
+impl RoundedWindow {
+    /// Whether anything is actually bent right now.
+    fn wobbling(&self) -> bool {
+        self.wobble_x.iter().chain(&self.wobble_y).any(|v| *v != 0.0)
     }
 }
 
@@ -191,11 +284,22 @@ impl Element for RoundedWindow {
         self.inner.src()
     }
 
+    /// While it wobbles, the whole window is damaged every frame.
+    ///
+    /// The surface's own damage says which of *its* pixels changed.
+    /// That is the wrong question here: a wobble moves pixels that did
+    /// not change to places they were not, so a frame drawn only over
+    /// the surface's damage would leave the rest of the bend from the
+    /// previous frame on screen. The cost is repainting one window per
+    /// frame for the half-second it is moving.
     fn damage_since(
         &self,
         scale: Scale<f64>,
         commit: Option<CommitCounter>,
     ) -> DamageSet<i32, Physical> {
+        if self.wobbling() {
+            return DamageSet::from_slice(&[Rectangle::from_size(self.geometry(scale).size)]);
+        }
         self.inner.damage_since(scale, commit)
     }
 
@@ -255,6 +359,9 @@ impl RenderElement<GlesRenderer> for RoundedWindow {
                     ],
                 ),
                 Uniform::new(RADII, self.radii),
+                Uniform::new(WOBBLE_X, self.wobble_x),
+                Uniform::new(WOBBLE_Y, self.wobble_y),
+                Uniform::new(WOBBLE_INSET, self.wobble_inset),
             ],
         );
         let result = self.inner.draw(frame, src, dst, damage, opaque_regions);

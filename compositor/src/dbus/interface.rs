@@ -114,6 +114,12 @@ impl Compositor {
         .map_err(zbus::fdo::Error::Failed)
     }
 
+    /// Move a window, as a drag would.
+    async fn move_window(&self, id: u32, x: i32, y: i32) -> zbus::fdo::Result<()> {
+        self.ask(|reply| Request::MoveWindow { id, x, y, reply })?
+            .map_err(zbus::fdo::Error::Failed)
+    }
+
     /// Open one of the menu bar's menus, or close whatever is open.
     ///
     /// `menu` is `bitui`, `app`, `window`, `control-centre` or `none`.

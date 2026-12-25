@@ -42,22 +42,26 @@ pub const MIN_WIDTH: i32 = 680;
 pub const MIN_HEIGHT: i32 = 470;
 
 /// How wide the list of panes down the left is.
-pub const SIDEBAR: i32 = 176;
+pub const SIDEBAR: i32 = 194;
 
 /// One of the pages in the sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
     Appearance,
+    Wallpaper,
     Desktop,
+    Shortcuts,
     Displays,
     Network,
     About,
 }
 
 impl Pane {
-    pub const ALL: [Pane; 5] = [
+    pub const ALL: [Pane; 7] = [
         Pane::Appearance,
+        Pane::Wallpaper,
         Pane::Desktop,
+        Pane::Shortcuts,
         Pane::Displays,
         Pane::Network,
         Pane::About,
@@ -67,7 +71,9 @@ impl Pane {
     pub fn title(self) -> &'static str {
         match self {
             Pane::Appearance => "Appearance",
+            Pane::Wallpaper => "Wallpaper",
             Pane::Desktop => "Desktop & Dock",
+            Pane::Shortcuts => "Shortcuts",
             Pane::Displays => "Displays",
             Pane::Network => "Network & Bluetooth",
             Pane::About => "About",
@@ -79,7 +85,9 @@ impl Pane {
     pub fn key(self) -> &'static str {
         match self {
             Pane::Appearance => "appearance",
+            Pane::Wallpaper => "wallpaper",
             Pane::Desktop => "desktop",
+            Pane::Shortcuts => "shortcuts",
             Pane::Displays => "displays",
             Pane::Network => "network",
             Pane::About => "about",
@@ -97,6 +105,8 @@ impl Pane {
         // ...and the names a person would type rather than the keys.
         match name.as_str() {
             "dock" | "menu bar" | "menubar" | "desktop & dock" => Pane::Desktop,
+            "background" | "picture" | "wallpapers" => Pane::Wallpaper,
+            "keys" | "keyboard" | "keybindings" | "shortcut" => Pane::Shortcuts,
             "wifi" | "wi-fi" | "wlan" | "bluetooth" | "bt" => Pane::Network,
             "display" | "screens" | "screen" => Pane::Displays,
             _ => Pane::Appearance,
@@ -125,6 +135,27 @@ pub enum Id {
     InvertCursor,
     NetworkBackend,
     BluetoothBackend,
+    /// Which picture is on the desktop.
+    Wallpaper,
+    /// Not a setting: the large preview of it.
+    WallpaperPreview,
+    Wobbly,
+    WobblyStrength,
+    /// A custom shortcut, by the key that triggers it.
+    Shortcut(String),
+    /// One of the desktop's own, which is shown but not editable.
+    ShortcutBuiltin,
+    /// Open the form.
+    ShortcutNew,
+    /// The key combination being captured.
+    ShortcutKeys,
+    /// What the shortcut starts.
+    ShortcutTarget,
+    /// The command being typed.
+    ShortcutCommand,
+    /// Add the drafted shortcut, or abandon it.
+    ShortcutSave,
+    ShortcutCancel,
     /// A screen's scale, by connector name.
     ScreenScale(String),
     /// Which screen the menu bar calls primary.
@@ -152,6 +183,27 @@ pub enum Control {
         max: i32,
         /// What to write after the number, such as "px".
         unit: &'static str,
+    },
+    /// One of a list, stepped through with two arrows. For a list too
+    /// long to be a row of buttons — there may be two hundred
+    /// pictures, and `Choice` would draw two hundred of them.
+    Stepper {
+        value: String,
+        index: usize,
+        count: usize,
+    },
+    /// A picture of what is currently chosen. Tall, and the painter
+    /// fills it; nothing to click.
+    Preview,
+    /// A button. `danger` colours it as something that takes away.
+    Button { label: String, danger: bool },
+    /// A line of text being typed.
+    Text {
+        value: String,
+        /// What to show when nothing has been typed yet.
+        placeholder: String,
+        /// Whether keystrokes are going here.
+        focused: bool,
     },
     /// Nothing to change: the row is text only.
     None,
@@ -226,7 +278,37 @@ impl Row {
 /// invent that list — a screen it has never seen has no name to write into
 /// the file — so the Displays page falls back to whatever the file already
 /// mentions, and says so when there is nothing at all.
-pub fn rows(settings: &Settings, pane: Pane, screens: &[String]) -> Vec<Row> {
+pub struct Catalogue<'a> {
+    /// What the compositor reports it is driving.
+    pub screens: &'a [String],
+    /// Pictures the picker can reach, from [`crate::pictures`].
+    pub pictures: &'a [std::path::PathBuf],
+    /// Installed applications: desktop entry id, and the name to show.
+    pub apps: &'a [(String, String)],
+    /// The shortcut being put together, if the form is open.
+    pub draft: Option<&'a crate::shortcuts::Draft>,
+}
+
+impl Catalogue<'_> {
+    /// Where the current picture sits in the list, if it is in it at
+    /// all. A path typed into the file by hand usually is not, and that
+    /// is not an error: the stepper starts from the beginning and the
+    /// row still says what is actually set.
+    fn picture_index(&self, current: Option<&std::path::Path>) -> Option<usize> {
+        let current = current?;
+        self.pictures.iter().position(|path| path == current)
+    }
+
+    fn app_name(&self, id: &str) -> Option<String> {
+        self.apps
+            .iter()
+            .find(|(entry, _)| entry == id)
+            .map(|(_, name)| name.clone())
+    }
+}
+
+pub fn rows(settings: &Settings, pane: Pane, catalogue: &Catalogue<'_>) -> Vec<Row> {
+    let screens = catalogue.screens;
     match pane {
         Pane::Appearance => vec![
             Row::choice(
@@ -266,6 +348,20 @@ pub fn rows(settings: &Settings, pane: Pane, screens: &[String]) -> Vec<Row> {
                 settings.cursor_height,
                 model::CURSOR_HEIGHT,
                 "px",
+            ),
+            Row::toggle(
+                Id::Wobbly,
+                "Wobbly windows",
+                "Windows pull out of shape as you drag them, and settle when you let go.",
+                settings.wobbly,
+            ),
+            Row::slider(
+                Id::WobblyStrength,
+                "Wobbliness",
+                "How far out of shape. At zero a window does not wobble at all.",
+                settings.wobbly_strength,
+                model::WOBBLY_STRENGTH,
+                "%",
             ),
             Row::toggle(
                 Id::InvertCursor,
@@ -318,6 +414,199 @@ pub fn rows(settings: &Settings, pane: Pane, screens: &[String]) -> Vec<Row> {
                 settings.liquid_glass,
             ),
         ],
+        Pane::Wallpaper => {
+            let count = catalogue.pictures.len();
+            let chosen = catalogue.picture_index(settings.wallpaper.as_deref());
+            let name = match (&settings.wallpaper, chosen) {
+                (None, _) => "BitUI gradient".to_owned(),
+                (Some(path), Some(_)) => crate::pictures::label(path),
+                // Set, but not among the pictures that were found: say
+                // where it is rather than pretend it is not there.
+                (Some(path), None) => crate::pictures::label(path),
+            };
+            let mut rows = vec![
+                Row {
+                    id: Id::WallpaperPreview,
+                    label: String::new(),
+                    detail: String::new(),
+                    control: Control::Preview,
+                },
+                Row {
+                    id: Id::Wallpaper,
+                    label: "Picture".to_owned(),
+                    detail: if count == 0 {
+                        "No pictures found in Pictures or /usr/share/backgrounds.".to_owned()
+                    } else {
+                        format!("{count} found in your pictures and the system's.")
+                    },
+                    control: Control::Stepper {
+                        value: name,
+                        index: chosen.map_or(0, |index| index + 1),
+                        // One more than there are pictures: the first
+                        // position is the gradient, which is a real
+                        // choice and not the absence of one.
+                        count: count + 1,
+                    },
+                },
+            ];
+            if settings.wallpaper.is_some() {
+                rows.push(Row {
+                    id: Id::Wallpaper,
+                    label: "Use the gradient instead".to_owned(),
+                    detail: "BitUI's own background, which costs no memory worth measuring."
+                        .to_owned(),
+                    control: Control::Button {
+                        label: "Use gradient".to_owned(),
+                        danger: false,
+                    },
+                });
+            }
+            rows
+        }
+        Pane::Shortcuts => {
+            let mut rows = vec![Row {
+                id: Id::Note,
+                label: "Your shortcuts".to_owned(),
+                detail: "Add them under [keybindings] as launch:firefox.desktop for an \
+                         application, or spawn: for a command."
+                    .to_owned(),
+                control: Control::None,
+            }];
+            let custom: Vec<&model::Shortcut> = settings
+                .shortcuts
+                .iter()
+                .filter(|shortcut| shortcut.is_custom())
+                .collect();
+            if custom.is_empty() {
+                rows.push(Row {
+                    id: Id::Note,
+                    label: "Nothing added yet".to_owned(),
+                    detail: String::new(),
+                    control: Control::None,
+                });
+            }
+            for shortcut in custom {
+                rows.push(Row {
+                    id: Id::Shortcut(shortcut.keys.clone()),
+                    label: shortcut.keys.clone(),
+                    detail: shortcut.describe(|id| catalogue.app_name(id)),
+                    control: Control::Button {
+                        label: "Remove".to_owned(),
+                        danger: true,
+                    },
+                });
+            }
+            match catalogue.draft {
+                None => rows.push(Row {
+                    id: Id::ShortcutNew,
+                    label: "Add a shortcut".to_owned(),
+                    detail: "Press the keys you want, then say what they should start."
+                        .to_owned(),
+                    control: Control::Button {
+                        label: "Add".to_owned(),
+                        danger: false,
+                    },
+                }),
+                Some(draft) => {
+                    let typing_command = draft.is_command(catalogue.apps.len());
+                    rows.push(Row {
+                        id: Id::ShortcutKeys,
+                        label: "Keys".to_owned(),
+                        detail: match (&draft.keys, draft.focus) {
+                            (_, crate::shortcuts::Focus::Keys) => {
+                                "Listening — press the combination now.".to_owned()
+                            }
+                            (Some(_), _) => "Click to press a different combination.".to_owned(),
+                            (None, _) => "Click, then press the combination.".to_owned(),
+                        },
+                        control: Control::Button {
+                            label: draft
+                                .keys
+                                .clone()
+                                .unwrap_or_else(|| "Press keys".to_owned()),
+                            danger: false,
+                        },
+                    });
+                    // The applications, and one more position past the
+                    // end of them for a command typed by hand.
+                    let positions = catalogue.apps.len() + 1;
+                    let name = if typing_command {
+                        "A command".to_owned()
+                    } else {
+                        catalogue
+                            .apps
+                            .get(draft.target)
+                            .map(|(_, name)| name.clone())
+                            .unwrap_or_else(|| "A command".to_owned())
+                    };
+                    rows.push(Row {
+                        id: Id::ShortcutTarget,
+                        label: "Starts".to_owned(),
+                        detail: String::new(),
+                        control: Control::Stepper {
+                            value: name,
+                            index: draft.target.min(positions - 1),
+                            count: positions,
+                        },
+                    });
+                    if typing_command {
+                        rows.push(Row {
+                            id: Id::ShortcutCommand,
+                            label: "Command".to_owned(),
+                            detail: "Run by the shell, so pipes and quoting work.".to_owned(),
+                            control: Control::Text {
+                                value: draft.command.clone(),
+                                placeholder: "grim -g \"$(slurp)\"".to_owned(),
+                                focused: draft.focus == crate::shortcuts::Focus::Command,
+                            },
+                        });
+                    }
+                    if let Some(problem) = &draft.problem {
+                        rows.push(Row {
+                            id: Id::Note,
+                            label: problem.clone(),
+                            detail: String::new(),
+                            control: Control::None,
+                        });
+                    }
+                    rows.push(Row {
+                        id: Id::ShortcutSave,
+                        label: "Add it".to_owned(),
+                        detail: String::new(),
+                        control: Control::Button {
+                            label: "Add".to_owned(),
+                            danger: false,
+                        },
+                    });
+                    rows.push(Row {
+                        id: Id::ShortcutCancel,
+                        label: "Forget it".to_owned(),
+                        detail: String::new(),
+                        control: Control::Button {
+                            label: "Cancel".to_owned(),
+                            danger: false,
+                        },
+                    });
+                }
+            }
+
+            rows.push(Row {
+                id: Id::Note,
+                label: "Built in".to_owned(),
+                detail: "These are what the desktop is, and are not removed from here."
+                    .to_owned(),
+                control: Control::None,
+            });
+            for shortcut in settings.shortcuts.iter().filter(|s| !s.is_custom()) {
+                rows.push(Row {
+                    id: Id::ShortcutBuiltin,
+                    label: shortcut.keys.clone(),
+                    detail: shortcut.describe(|id| catalogue.app_name(id)),
+                    control: Control::None,
+                });
+            }
+            rows
+        }
         Pane::Displays => displays_rows(settings, screens),
         Pane::Network => vec![
             Row::choice(
@@ -450,8 +739,20 @@ pub const TOGGLE_W: i32 = 42;
 pub const TOGGLE_H: i32 = 24;
 pub const SLIDER_WIDTH: i32 = 180;
 pub const SEGMENT_HEIGHT: i32 = 26;
+/// The picture preview. Tall enough to be a picture rather than a
+/// swatch, and 16:9 at the width the content area usually has.
+pub const PREVIEW_HEIGHT: i32 = 200;
+/// Each arrow of a stepper.
+pub const STEP_WIDTH: i32 = 30;
+/// The readout between them.
+pub const STEP_LABEL_WIDTH: i32 = 150;
+pub const REMOVE_WIDTH: i32 = 76;
+pub const TEXT_WIDTH: i32 = 260;
 
 fn row_height(row: &Row) -> i32 {
+    if matches!(row.control, Control::Preview) {
+        return PREVIEW_HEIGHT;
+    }
     if row.detail.is_empty() {
         ROW_HEIGHT
     } else {
@@ -541,6 +842,59 @@ fn control_layout(control: &Control, row: Rectangle) -> (Rectangle, Vec<Rectangl
             rect(right - SLIDER_WIDTH, middle - 10, SLIDER_WIDTH, 20),
             Vec::new(),
         ),
+        Control::Stepper { .. } => {
+            // [<] [ name ] [>]. The two arrows are the segments, so a
+            // click lands on `Hit::Segment(id, 0 | 1)` and the painter
+            // and the hit test agree without a third kind of hit.
+            let width = STEP_WIDTH * 2 + STEP_LABEL_WIDTH;
+            let box_rect = rect(
+                right - width,
+                middle - SEGMENT_HEIGHT / 2,
+                width,
+                SEGMENT_HEIGHT,
+            );
+            let segments = vec![
+                rect(box_rect.loc.x, box_rect.loc.y, STEP_WIDTH, SEGMENT_HEIGHT),
+                rect(
+                    box_rect.loc.x + STEP_WIDTH + STEP_LABEL_WIDTH,
+                    box_rect.loc.y,
+                    STEP_WIDTH,
+                    SEGMENT_HEIGHT,
+                ),
+            ];
+            (box_rect, segments)
+        }
+        Control::Text { .. } => {
+            let box_rect = rect(
+                right - TEXT_WIDTH,
+                middle - SEGMENT_HEIGHT / 2,
+                TEXT_WIDTH,
+                SEGMENT_HEIGHT,
+            );
+            (box_rect, vec![box_rect])
+        }
+        Control::Preview => {
+            // The whole row, inset: this one is the picture, not a
+            // control beside a label.
+            (
+                rect(
+                    row.loc.x,
+                    row.loc.y + 6,
+                    row.size.w,
+                    (row.size.h - 12).max(1),
+                ),
+                Vec::new(),
+            )
+        }
+        Control::Button { .. } => {
+            let box_rect = rect(
+                right - REMOVE_WIDTH,
+                middle - SEGMENT_HEIGHT / 2,
+                REMOVE_WIDTH,
+                SEGMENT_HEIGHT,
+            );
+            (box_rect, vec![box_rect])
+        }
         Control::None => (rect(right, middle, 0, 0), Vec::new()),
     }
 }
@@ -594,6 +948,12 @@ pub fn hit(layout: &Layout, rows: &[Row], point: Point) -> Option<Hit> {
                     return Some(Hit::Toggle(row.id.clone()));
                 }
             }
+            Control::Stepper { .. } | Control::Button { .. } | Control::Text { .. } => {
+                if let Some(index) = laid.segments.iter().position(|rect| contains(*rect, point)) {
+                    return Some(Hit::Segment(row.id.clone(), index));
+                }
+            }
+            Control::Preview => {}
             Control::Choice { .. } => {
                 if let Some(index) = laid.segments.iter().position(|rect| contains(*rect, point)) {
                     return Some(Hit::Segment(row.id.clone(), index));
@@ -641,7 +1001,7 @@ fn contains(rect: Rectangle, point: Point) -> bool {
 ///
 /// Returns `true` when something actually changed, which is what tells the
 /// caller to repaint and to write the file.
-pub fn apply(settings: &mut Settings, hit: &Hit) -> bool {
+pub fn apply(settings: &mut Settings, hit: &Hit, catalogue: &Catalogue<'_>) -> bool {
     let before = settings.clone();
     match hit {
         Hit::Pane(_) => return false,
@@ -651,6 +1011,7 @@ pub fn apply(settings: &mut Settings, hit: &Hit) -> bool {
             Id::LiquidGlass => settings.liquid_glass = !settings.liquid_glass,
             Id::ControlsNotch => settings.controls_notch = !settings.controls_notch,
             Id::InvertCursor => settings.invert_cursor = !settings.invert_cursor,
+            Id::Wobbly => settings.wobbly = !settings.wobbly,
             Id::ScreenPrimary(name) => {
                 // Exactly one screen is the main one, so this chooses
                 // rather than toggles: turning the current one off would
@@ -696,6 +1057,40 @@ pub fn apply(settings: &mut Settings, hit: &Hit) -> bool {
                     Some(value) => settings.network_backend = *value,
                     None => return false,
                 },
+                Id::Wallpaper => {
+                    // Index 0 is the previous arrow and 1 the next one
+                    // for the stepper; the Remove row is a single
+                    // segment, which also arrives here as index 0. They
+                    // are told apart by the row's control, not by the
+                    // index, so the Remove row carries its own id.
+                    let count = catalogue.pictures.len();
+                    if count == 0 {
+                        return false;
+                    }
+                    // Position 0 is the gradient and 1..=count the
+                    // pictures, so there are count+1 positions and the
+                    // walk wraps round both ends.
+                    let positions = count as i32 + 1;
+                    let now = catalogue
+                        .picture_index(settings.wallpaper.as_deref())
+                        .map_or(0, |index| index as i32 + 1);
+                    let step = if *index == 0 { -1 } else { 1 };
+                    let next = (now + step).rem_euclid(positions);
+                    settings.wallpaper = if next == 0 {
+                        None
+                    } else {
+                        catalogue.pictures.get((next - 1) as usize).cloned()
+                    };
+                }
+                Id::Shortcut(keys) => {
+                    let before = settings.shortcuts.len();
+                    settings
+                        .shortcuts
+                        .retain(|shortcut| &shortcut.keys != keys || !shortcut.is_custom());
+                    if settings.shortcuts.len() == before {
+                        return false;
+                    }
+                }
                 Id::ScreenScale(name) => match model::SCALES.get(*index) {
                     Some(scale) => {
                         let mut screen = settings.screen(name);
@@ -714,6 +1109,7 @@ pub fn apply(settings: &mut Settings, hit: &Hit) -> bool {
                 Id::BarHeight => (model::BAR_HEIGHT, |s, v| s.bar_height = v),
                 Id::CornerRadius => (model::CORNER_RADIUS, |s, v| s.window_corner_radius = v),
                 Id::CursorHeight => (model::CURSOR_HEIGHT, |s, v| s.cursor_height = v),
+                Id::WobblyStrength => (model::WOBBLY_STRENGTH, |s, v| s.wobbly_strength = v),
                 _ => return false,
             };
             field(settings, value_at(bounds.0, bounds.1, *fraction));
@@ -724,6 +1120,137 @@ pub fn apply(settings: &mut Settings, hit: &Hit) -> bool {
 
 #[cfg(test)]
 mod tests {
+    fn with_pictures(pictures: &[std::path::PathBuf]) -> Catalogue<'_> {
+        Catalogue {
+            screens: &[],
+            pictures,
+            apps: &[],
+            draft: None,
+        }
+    }
+
+    fn three_pictures() -> Vec<std::path::PathBuf> {
+        ["/p/one.png", "/p/two.png", "/p/three.png"]
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .collect()
+    }
+
+    #[test]
+    fn stepping_forward_walks_the_pictures_and_comes_back_to_the_gradient() {
+        let pictures = three_pictures();
+        let catalogue = with_pictures(&pictures);
+        let mut settings = Settings::default();
+        assert_eq!(settings.wallpaper, None);
+
+        let forward = Hit::Segment(Id::Wallpaper, 1);
+        for expected in &pictures {
+            assert!(apply(&mut settings, &forward, &catalogue));
+            assert_eq!(settings.wallpaper.as_deref(), Some(expected.as_path()));
+        }
+        // Past the last one is the gradient again, not a stuck end.
+        assert!(apply(&mut settings, &forward, &catalogue));
+        assert_eq!(settings.wallpaper, None);
+    }
+
+    #[test]
+    fn stepping_back_from_the_gradient_reaches_the_last_picture() {
+        let pictures = three_pictures();
+        let catalogue = with_pictures(&pictures);
+        let mut settings = Settings::default();
+        assert!(apply(&mut settings, &Hit::Segment(Id::Wallpaper, 0), &catalogue));
+        assert_eq!(settings.wallpaper.as_deref(), Some(pictures[2].as_path()));
+    }
+
+    #[test]
+    fn stepping_with_no_pictures_changes_nothing() {
+        let mut settings = Settings::default();
+        assert!(!apply(&mut settings, &Hit::Segment(Id::Wallpaper, 1), &empty()));
+        assert_eq!(settings.wallpaper, None);
+    }
+
+    #[test]
+    fn a_picture_set_by_hand_that_is_not_in_the_list_is_still_shown() {
+        // Someone put a path in the file themselves. The page must say
+        // what is actually set, not pretend there is no picture.
+        let pictures = three_pictures();
+        let settings = Settings {
+            wallpaper: Some(std::path::PathBuf::from("/elsewhere/mine.jpg")),
+            ..Settings::default()
+        };
+        let rows = rows(&settings, Pane::Wallpaper, &with_pictures(&pictures));
+        let stepper = rows
+            .iter()
+            .find(|row| matches!(row.control, Control::Stepper { .. }))
+            .expect("a picture row");
+        let Control::Stepper { value, .. } = &stepper.control else {
+            unreachable!()
+        };
+        assert_eq!(value, "mine");
+    }
+
+    #[test]
+    fn removing_a_custom_shortcut_takes_it_out() {
+        let mut settings = Settings {
+            shortcuts: vec![
+                model::Shortcut::parse("Super+f", "launch:firefox.desktop"),
+                model::Shortcut::parse("Super+l", "lock"),
+            ],
+            ..Settings::default()
+        };
+        let hit = Hit::Segment(Id::Shortcut("Super+f".to_owned()), 0);
+        assert!(apply(&mut settings, &hit, &empty()));
+        assert_eq!(settings.shortcuts.len(), 1);
+        assert_eq!(settings.shortcuts[0].keys, "Super+l");
+    }
+
+    #[test]
+    fn a_built_in_shortcut_is_not_removed() {
+        // The row has no Remove button, but the hit must refuse as well:
+        // the two must not disagree about what is allowed.
+        let mut settings = Settings {
+            shortcuts: vec![model::Shortcut::parse("Super+l", "lock")],
+            ..Settings::default()
+        };
+        let hit = Hit::Segment(Id::Shortcut("Super+l".to_owned()), 0);
+        assert!(!apply(&mut settings, &hit, &empty()));
+        assert_eq!(settings.shortcuts.len(), 1);
+    }
+
+    #[test]
+    fn the_wobble_switch_and_slider_both_work() {
+        let mut settings = Settings::default();
+        let was = settings.wobbly;
+        assert!(apply(&mut settings, &Hit::Toggle(Id::Wobbly), &empty()));
+        assert_eq!(settings.wobbly, !was);
+        assert!(apply(
+            &mut settings,
+            &Hit::Slider(Id::WobblyStrength, 1.0),
+            &empty()
+        ));
+        assert_eq!(settings.wobbly_strength, model::WOBBLY_STRENGTH.1);
+    }
+
+    /// A catalogue with nothing in it, for the tests that do not care
+    /// what is installed.
+    fn empty() -> Catalogue<'static> {
+        Catalogue {
+            screens: &[],
+            pictures: &[],
+            apps: &[],
+            draft: None,
+        }
+    }
+
+    fn with_screens(screens: &[String]) -> Catalogue<'_> {
+        Catalogue {
+            screens,
+            pictures: &[],
+            apps: &[],
+            draft: None,
+        }
+    }
+
     use super::*;
     use crate::model::Screen;
 
@@ -754,9 +1281,14 @@ mod tests {
     fn every_pane_has_rows_and_every_row_has_a_label() {
         let settings = Settings::default();
         for pane in Pane::ALL {
-            let rows = rows(&settings, pane, &["eDP-1".into()]);
+            let rows = rows(&settings, pane, &with_screens(&["eDP-1".to_owned()]));
             assert!(!rows.is_empty(), "{pane:?} is an empty page");
             for row in rows {
+                // A preview is a picture of what is chosen, not a
+                // setting with a name: there is nothing to call it.
+                if matches!(row.control, Control::Preview) {
+                    continue;
+                }
                 assert!(!row.label.trim().is_empty(), "{pane:?} has a nameless row");
             }
         }
@@ -765,7 +1297,7 @@ mod tests {
     #[test]
     fn clicking_a_sidebar_entry_opens_that_pane() {
         let settings = Settings::default();
-        let rows = rows(&settings, Pane::Appearance, &[]);
+        let rows = rows(&settings, Pane::Appearance, &empty());
         let layout = layout(window(), &rows, 0);
         for (index, rect) in layout.sidebar.iter().enumerate() {
             let middle = at(rect.loc.x + rect.size.w / 2, rect.loc.y + rect.size.h / 2);
@@ -779,7 +1311,7 @@ mod tests {
     #[test]
     fn clicking_a_switch_flips_exactly_that_setting() {
         let mut settings = Settings::default();
-        let rows = rows(&settings, Pane::Desktop, &[]);
+        let rows = rows(&settings, Pane::Desktop, &empty());
         let layout = layout(window(), &rows, 0);
         let index = rows.iter().position(|r| r.id == Id::ControlsNotch);
         // ControlsNotch lives on Appearance, not Desktop.
@@ -792,7 +1324,7 @@ mod tests {
         assert_eq!(hit, Hit::Toggle(Id::LiquidGlass));
 
         assert!(!settings.liquid_glass);
-        assert!(apply(&mut settings, &hit));
+        assert!(apply(&mut settings, &hit, &empty()));
         assert!(settings.liquid_glass);
         // ...and nothing else moved.
         let expected = Settings {
@@ -805,7 +1337,7 @@ mod tests {
     #[test]
     fn choosing_a_segment_selects_that_option() {
         let mut settings = Settings::default();
-        let rows = rows(&settings, Pane::Appearance, &[]);
+        let rows = rows(&settings, Pane::Appearance, &empty());
         let layout = layout(window(), &rows, 0);
         let index = rows.iter().position(|r| r.id == Id::Theme).unwrap();
 
@@ -813,7 +1345,7 @@ mod tests {
             let point = at(rect.loc.x + rect.size.w / 2, rect.loc.y + rect.size.h / 2);
             let hit = hit(&layout, &rows, point).unwrap();
             assert_eq!(hit, Hit::Segment(Id::Theme, option));
-            apply(&mut settings, &hit);
+            apply(&mut settings, &hit, &empty());
             assert_eq!(settings.theme, Theme::ALL[option]);
         }
     }
@@ -823,7 +1355,7 @@ mod tests {
     #[test]
     fn a_slider_reaches_both_of_its_ends_and_neither_past() {
         let mut settings = Settings::default();
-        let rows = rows(&settings, Pane::Desktop, &[]);
+        let rows = rows(&settings, Pane::Desktop, &empty());
         let layout = layout(window(), &rows, 0);
         let index = rows.iter().position(|r| r.id == Id::BarHeight).unwrap();
         let control = layout.rows[index].control;
@@ -835,7 +1367,7 @@ mod tests {
             (control.loc.x + control.size.w + 400, model::BAR_HEIGHT.1),
         ] {
             let fraction = fraction_at(control, x);
-            apply(&mut settings, &Hit::Slider(Id::BarHeight, fraction));
+            apply(&mut settings, &Hit::Slider(Id::BarHeight, fraction), &empty());
             assert_eq!(settings.bar_height, expected, "at x={x}");
         }
     }
@@ -860,7 +1392,7 @@ mod tests {
     #[test]
     fn the_displays_page_lists_every_screen_the_compositor_is_driving() {
         let settings = Settings::default();
-        let rows = rows(&settings, Pane::Displays, &["DP-2".into(), "eDP-1".into()]);
+        let rows = rows(&settings, Pane::Displays, &with_screens(&["DP-2".to_owned(), "eDP-1".to_owned()]));
         let scales: Vec<_> = rows
             .iter()
             .filter_map(|r| match &r.id {
@@ -881,7 +1413,7 @@ mod tests {
             scale: Some(1.5),
             ..Screen::named("HDMI-A-1")
         });
-        let rows = rows(&settings, Pane::Displays, &["eDP-1".into()]);
+        let rows = rows(&settings, Pane::Displays, &with_screens(&["eDP-1".to_owned()]));
         let listed: Vec<_> = rows
             .iter()
             .filter_map(|r| match &r.id {
@@ -896,7 +1428,7 @@ mod tests {
     fn choosing_a_scale_writes_it_against_the_right_screen() {
         let mut settings = Settings::default();
         let screens = vec!["DP-2".to_owned(), "eDP-1".to_owned()];
-        let rows = rows(&settings, Pane::Displays, &screens);
+        let rows = rows(&settings, Pane::Displays, &with_screens(&screens));
         let layout = layout(window(), &rows, 0);
         let index = rows
             .iter()
@@ -905,7 +1437,7 @@ mod tests {
         let wanted = model::SCALES.iter().position(|s| *s == 1.5).unwrap();
         let rect = layout.rows[index].segments[wanted];
         let hit = hit(&layout, &rows, at(rect.loc.x + 2, rect.loc.y + 2)).unwrap();
-        assert!(apply(&mut settings, &hit));
+        assert!(apply(&mut settings, &hit, &empty()));
         assert_eq!(settings.screen("eDP-1").scale, Some(1.5));
         assert_eq!(settings.screen("DP-2").scale, None, "the other one moved");
     }
@@ -918,18 +1450,18 @@ mod tests {
         settings.set_primary("eDP-1");
         assert!(settings.screen("eDP-1").primary);
 
-        assert!(apply(&mut settings, &Hit::Toggle(Id::ScreenPrimary("DP-2".into()))));
+        assert!(apply(&mut settings, &Hit::Toggle(Id::ScreenPrimary("DP-2".into())), &empty()));
         assert!(settings.screen("DP-2").primary);
         assert!(!settings.screen("eDP-1").primary, "two main screens");
 
         // Pressing the one that is already main changes nothing.
-        assert!(!apply(&mut settings, &Hit::Toggle(Id::ScreenPrimary("DP-2".into()))));
+        assert!(!apply(&mut settings, &Hit::Toggle(Id::ScreenPrimary("DP-2".into())), &empty()));
     }
 
     #[test]
     fn nothing_outside_a_control_is_a_hit() {
         let settings = Settings::default();
-        let rows = rows(&settings, Pane::About, &[]);
+        let rows = rows(&settings, Pane::About, &empty());
         let layout = layout(window(), &rows, 0);
         // The About page is all text: nothing on it can be pressed.
         for y in (HEADING..MIN_HEIGHT).step_by(7) {
@@ -944,7 +1476,7 @@ mod tests {
     #[test]
     fn the_content_cannot_be_scrolled_past_its_own_end() {
         let settings = Settings::default();
-        let rows = rows(&settings, Pane::Appearance, &[]);
+        let rows = rows(&settings, Pane::Appearance, &empty());
         let tall = layout(size(MIN_WIDTH, 2000), &rows, 9999);
         assert_eq!(tall.scroll, 0, "a page that fits does not scroll at all");
 
@@ -955,7 +1487,7 @@ mod tests {
     #[test]
     fn the_window_never_lays_out_smaller_than_its_minimum() {
         let settings = Settings::default();
-        let rows = rows(&settings, Pane::Appearance, &[]);
+        let rows = rows(&settings, Pane::Appearance, &empty());
         let tiny = layout(size(10, 10), &rows, 0);
         assert_eq!(tiny.size.w, MIN_WIDTH);
         assert_eq!(tiny.size.h, MIN_HEIGHT);
@@ -970,13 +1502,16 @@ mod tests {
     fn every_control_on_every_page_can_be_hit() {
         let settings = Settings::default();
         for pane in Pane::ALL {
-            let rows = rows(&settings, pane, &["eDP-1".into()]);
+            let rows = rows(&settings, pane, &with_screens(&["eDP-1".to_owned()]));
             let layout = layout(size(MIN_WIDTH, 4000), &rows, 0);
             for (index, row) in rows.iter().enumerate() {
                 let laid = &layout.rows[index];
                 let point = match &row.control {
                     Control::None => continue,
-                    Control::Choice { .. } => {
+                    // Nothing to press: it shows what is chosen, and
+                    // the row below it does the choosing.
+                    Control::Preview => continue,
+                    Control::Choice { .. } | Control::Stepper { .. } | Control::Button { .. } | Control::Text { .. } => {
                         let rect = laid.segments[0];
                         at(rect.loc.x + rect.size.w / 2, rect.loc.y + rect.size.h / 2)
                     }

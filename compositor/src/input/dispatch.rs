@@ -262,6 +262,14 @@ impl BitUiState {
             Action::CycleWindows => self.cycle_windows(false, serial),
             Action::CycleWindowsBack => self.cycle_windows(true, serial),
             Action::Spawn(command) => self.spawn(&command),
+            Action::Launch(id) => {
+                // A shortcut that points at something uninstalled is a
+                // typo in a config file, not a reason to do nothing
+                // quietly: say which one, so it can be fixed.
+                if let Err(why) = self.launch_entry(&id) {
+                    tracing::error!("{why}");
+                }
+            }
             Action::ForceKillWindow => {
                 if let Some(window) = self.focused_window() {
                     self.request_force_kill(&window);

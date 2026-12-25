@@ -14,7 +14,10 @@
 //! up on the next run rather than immediately; the ones it watches for take
 //! effect as soon as the file is written.
 
+mod icons;
 mod model;
+mod pictures;
+mod shortcuts;
 mod paint;
 mod ui;
 
@@ -113,7 +116,16 @@ fn main() -> anyhow::Result<()> {
         path,
         pane,
         screens: Vec::new(),
+        pictures: pictures::discover(),
+        apps: shortcuts::installed(),
+        preview: None,
+        draft: None,
+        modifiers: Modifiers::default(),
     };
+
+    // Decoded before the first frame, so the Wallpaper page shows the
+    // picture the moment it is opened rather than a beat later.
+    app.refresh_preview();
 
     while !app.exit {
         event_loop.dispatch(std::time::Duration::from_millis(16), &mut app)?;
@@ -161,6 +173,58 @@ fn apply_now() {
     }
 }
 
+/// Whether this keysym is a modifier, which is never a shortcut by
+/// itself.
+fn is_modifier(keysym: Keysym) -> bool {
+    matches!(
+        keysym,
+        Keysym::Shift_L
+            | Keysym::Shift_R
+            | Keysym::Control_L
+            | Keysym::Control_R
+            | Keysym::Alt_L
+            | Keysym::Alt_R
+            | Keysym::Super_L
+            | Keysym::Super_R
+            | Keysym::Meta_L
+            | Keysym::Meta_R
+            | Keysym::Caps_Lock
+            | Keysym::Num_Lock
+            | Keysym::ISO_Level3_Shift
+    )
+}
+
+/// Name a combination the way the compositor writes it.
+///
+/// This has to match `Binding::describe` in the compositor exactly,
+/// because what Settings writes here is what the compositor parses
+/// back: modifiers in the order Ctrl, Alt, Shift, Super, then the xkb
+/// name of the key, with a single letter capitalised.
+fn describe_key(keysym: Keysym, held: Modifiers) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for (down, name) in [
+        (held.ctrl, "Ctrl"),
+        (held.alt, "Alt"),
+        (held.shift, "Shift"),
+        (held.logo, "Super"),
+    ] {
+        if down {
+            parts.push(name.to_owned());
+        }
+    }
+    let name = xkbcommon::xkb::keysym_get_name(xkbcommon::xkb::Keysym::new(keysym.raw()));
+    if name.is_empty() || name == "NoSymbol" {
+        return None;
+    }
+    let name = if name.chars().count() == 1 {
+        name.to_uppercase()
+    } else {
+        name
+    };
+    parts.push(name);
+    Some(parts.join("+"))
+}
+
 struct App {
     registry_state: RegistryState,
     seat_state: SeatState,
@@ -192,11 +256,257 @@ struct App {
     pane: Pane,
     /// The screens the session is driving, by connector name.
     screens: Vec<String>,
+    /// Pictures the picker can offer. Found once, at startup: a desktop
+    /// that rescans the filesystem on every repaint is a desktop that
+    /// stutters, and new pictures are rare enough to need a restart.
+    pictures: Vec<std::path::PathBuf>,
+    /// Installed applications, for naming what a shortcut starts.
+    apps: Vec<(String, String)>,
+    /// The chosen picture, decoded small, to show on the Wallpaper
+    /// page. `None` until something is chosen, and reloaded only when
+    /// the choice changes rather than per frame.
+    preview: Option<(std::path::PathBuf, bitui_draw::picture::Picture)>,
+    /// The shortcut being put together, if the form is open.
+    draft: Option<shortcuts::Draft>,
+    /// What is held down, for naming a captured combination.
+    modifiers: Modifiers,
 }
 
 impl App {
+    /// Act on a hit: the shortcut form first, then the settings.
+    ///
+    /// Returns whether the window needs repainting. Only a change the
+    /// file should keep is written and sent to the compositor.
+    fn handle(&mut self, hit: &ui::Hit) -> bool {
+        if let Some((dirty, save)) = self.shortcut_hit(hit) {
+            if save {
+                self.save();
+            }
+            return dirty;
+        }
+        self.apply(hit)
+    }
+
+    /// Handle a hit that belongs to the shortcut form, if it is one.
+    ///
+    /// Returns whether anything changed, and whether the settings need
+    /// saving: opening the form changes the page but not the file, and
+    /// writing the file for a keystroke would be absurd.
+    fn shortcut_hit(&mut self, hit: &ui::Hit) -> Option<(bool, bool)> {
+        use crate::shortcuts::{Draft, Focus};
+        let ui::Hit::Segment(id, index) = hit else {
+            return None;
+        };
+        match id {
+            ui::Id::ShortcutNew => {
+                self.draft = Some(Draft::default());
+                Some((true, false))
+            }
+            ui::Id::ShortcutCancel => {
+                self.draft = None;
+                Some((true, false))
+            }
+            ui::Id::ShortcutKeys => {
+                if let Some(draft) = &mut self.draft {
+                    draft.focus = Focus::Keys;
+                    draft.problem = None;
+                }
+                Some((true, false))
+            }
+            ui::Id::ShortcutCommand => {
+                if let Some(draft) = &mut self.draft {
+                    draft.focus = Focus::Command;
+                }
+                Some((true, false))
+            }
+            ui::Id::ShortcutTarget => {
+                let positions = self.apps.len() as i32 + 1;
+                if let Some(draft) = &mut self.draft {
+                    let step = if *index == 0 { -1 } else { 1 };
+                    draft.target =
+                        (draft.target as i32 + step).rem_euclid(positions) as usize;
+                    // Choosing a command puts the cursor in the field,
+                    // because that is the only reason to choose it.
+                    draft.focus = if draft.target >= self.apps.len() {
+                        Focus::Command
+                    } else {
+                        Focus::Nothing
+                    };
+                    draft.problem = None;
+                }
+                Some((true, false))
+            }
+            ui::Id::ShortcutSave => {
+                let Some(draft) = self.draft.clone() else {
+                    return Some((false, false));
+                };
+                let Some(shortcut) = draft.build(&self.apps) else {
+                    if let Some(draft) = &mut self.draft {
+                        draft.problem = Some(if draft.keys.is_none() {
+                            "Press a key combination first.".to_owned()
+                        } else {
+                            "Type the command to run.".to_owned()
+                        });
+                    }
+                    return Some((true, false));
+                };
+                // A key already in use is replaced rather than
+                // duplicated: two bindings on one key is a file the
+                // compositor cannot act on sensibly, and silently
+                // keeping both would be worse than saying so.
+                self.settings
+                    .shortcuts
+                    .retain(|existing| existing.keys != shortcut.keys);
+                self.settings.shortcuts.push(shortcut);
+                self.settings
+                    .shortcuts
+                    .sort_by_key(|s| (!s.is_custom(), s.keys.clone()));
+                self.draft = None;
+                Some((true, true))
+            }
+            _ => None,
+        }
+    }
+
+    /// A key pressed while the form is listening for one.
+    ///
+    /// Returns true if the key was taken by the form, which is what
+    /// stops Escape from closing the window mid-capture and stops `q`
+    /// from quitting while a command is being typed.
+    fn draft_key(&mut self, event: &KeyEvent) -> bool {
+        use crate::shortcuts::{self, Focus};
+        let held = self.modifiers;
+        let Some(draft) = &mut self.draft else {
+            return false;
+        };
+        match draft.focus {
+            Focus::Nothing => false,
+            Focus::Keys => {
+                // A modifier on its own is not a shortcut; keep
+                // listening until a real key arrives.
+                if is_modifier(event.keysym) {
+                    return true;
+                }
+                if event.keysym == Keysym::Escape {
+                    draft.focus = Focus::Nothing;
+                    self.dirty = true;
+                    return true;
+                }
+                let Some(keys) = describe_key(event.keysym, held) else {
+                    return true;
+                };
+                if shortcuts::is_refused(&keys) {
+                    draft.problem =
+                        Some(format!("{keys} on its own is needed elsewhere."));
+                } else {
+                    draft.problem = shortcuts::clashes_with(&self.settings.shortcuts, &keys)
+                        .map(|clash| format!("{keys} already does: {}", clash.action_key()))
+                        .or_else(|| {
+                            shortcuts::is_bare(&keys).then(|| {
+                                format!("{keys} has no modifier, so it will be caught everywhere.")
+                            })
+                        });
+                    draft.keys = Some(keys);
+                    draft.focus = Focus::Nothing;
+                }
+                self.dirty = true;
+                true
+            }
+            Focus::Command => {
+                match event.keysym {
+                    Keysym::Escape | Keysym::Return | Keysym::KP_Enter => {
+                        draft.focus = Focus::Nothing;
+                    }
+                    Keysym::BackSpace => {
+                        draft.command.pop();
+                    }
+                    _ => {
+                        // Only what the key actually produced, so a
+                        // modifier combination does not leave stray
+                        // letters in the command.
+                        let Some(text) = &event.utf8 else {
+                            return true;
+                        };
+                        if held.ctrl || held.logo || held.alt {
+                            return true;
+                        }
+                        for ch in text.chars() {
+                            // A command is one line. Control characters
+                            // in it would be invisible and would change
+                            // what the shell does.
+                            if !ch.is_control() && draft.command.chars().count() < 512 {
+                                draft.command.push(ch);
+                            }
+                        }
+                    }
+                }
+                self.dirty = true;
+                true
+            }
+        }
+    }
+
+    /// Apply a hit, split-borrowing so the catalogue can be read while
+    /// the settings are written.
+    fn apply(&mut self, hit: &ui::Hit) -> bool {
+        let App {
+            settings,
+            screens,
+            pictures,
+            apps,
+            draft,
+            ..
+        } = self;
+        let catalogue = ui::Catalogue {
+            screens,
+            pictures,
+            apps,
+            draft: draft.as_ref(),
+        };
+        let changed = ui::apply(settings, hit, &catalogue);
+        if changed {
+            // The preview follows the choice, and only when it changes.
+            self.refresh_preview();
+        }
+        changed
+    }
+
+    fn catalogue(&self) -> ui::Catalogue<'_> {
+        ui::Catalogue {
+            screens: &self.screens,
+            pictures: &self.pictures,
+            apps: &self.apps,
+            draft: self.draft.as_ref(),
+        }
+    }
+
+    /// Decode the chosen picture for the preview, if it is not already
+    /// the one in hand.
+    ///
+    /// Capped small deliberately. This is a thumbnail in a settings
+    /// window, and decoding a 60-megapixel photograph at full size to
+    /// show it 200 pixels tall would make Settings cost more than the
+    /// compositor it configures.
+    fn refresh_preview(&mut self) {
+        let Some(path) = self.settings.wallpaper.clone() else {
+            self.preview = None;
+            return;
+        };
+        if self.preview.as_ref().is_some_and(|(have, _)| *have == path) {
+            return;
+        }
+        let cap = smithay::utils::Size::from((640, 400));
+        match bitui_draw::picture::load(&path, cap) {
+            Ok(picture) => self.preview = Some((path, picture)),
+            Err(why) => {
+                tracing::warn!("cannot show {}: {why}", path.display());
+                self.preview = None;
+            }
+        }
+    }
+
     fn rows(&self) -> Vec<ui::Row> {
-        ui::rows(&self.settings, self.pane, &self.screens)
+        ui::rows(&self.settings, self.pane, &self.catalogue())
     }
 
     fn layout(&self) -> ui::Layout {
@@ -238,13 +548,13 @@ impl App {
             }
             Hit::Slider(id, _) => {
                 self.dragging = Some(id.clone());
-                if ui::apply(&mut self.settings, &hit) {
+                if self.handle(&hit) {
                     self.save();
                     self.dirty = true;
                 }
             }
             _ => {
-                if ui::apply(&mut self.settings, &hit) {
+                if self.handle(&hit) {
                     self.save();
                     self.dirty = true;
                 }
@@ -264,7 +574,7 @@ impl App {
             if let Some(index) = rows.iter().position(|row| row.id == id) {
                 let control = layout.rows[index].control;
                 let hit = Hit::Slider(id, ui::fraction_at(control, point.x));
-                if ui::apply(&mut self.settings, &hit) {
+                if self.handle(&hit) {
                     self.save();
                     self.dirty = true;
                 }
@@ -302,6 +612,20 @@ impl App {
             }
         };
 
+        // Worked out before the buffer is taken: `pool.canvas` borrows
+        // the pool mutably for as long as the pixels live, and the rows
+        // need to read the settings, the pictures and the screens.
+        let rows = ui::rows(&self.settings, self.pane, &self.catalogue());
+        let layout = ui::layout(ui::size(width, height), &rows, self.scroll);
+        let palette = paint::Palette::for_dark(matches!(
+            self.settings.theme,
+            model::Theme::Dark | model::Theme::Auto
+        ));
+        let preview = self.preview.as_ref().map(|(_, picture)| picture);
+        let pane = self.pane;
+        let hovered = self.hovered.clone();
+        let fonts = &mut self.fonts;
+
         let mut buffer = buffer;
         let data = match self.pool.canvas(&buffer) {
             Some(data) => data,
@@ -325,21 +649,16 @@ impl App {
             }
         };
 
-        let rows = ui::rows(&self.settings, self.pane, &self.screens);
-        let layout = ui::layout(ui::size(width, height), &rows, self.scroll);
-        let palette = paint::Palette::for_dark(matches!(
-            self.settings.theme,
-            model::Theme::Dark | model::Theme::Auto
-        ));
         if let Some(mut canvas) = Canvas::new(data, width, height) {
             paint::paint(
                 &mut canvas,
-                &mut self.fonts,
+                fonts,
                 &palette,
-                self.pane,
+                pane,
                 &rows,
                 &layout,
-                self.hovered.as_ref(),
+                hovered.as_ref(),
+                preview,
             );
         }
 
@@ -564,6 +883,11 @@ impl KeyboardHandler for App {
         _: u32,
         event: KeyEvent,
     ) {
+        // The form first. While it is listening, Escape means "stop
+        // listening" and `q` is a key to bind, not a reason to quit.
+        if self.draft_key(&event) {
+            return;
+        }
         match event.keysym {
             Keysym::Escape | Keysym::q | Keysym::w => self.exit = true,
             // Up and down walk the sidebar, so Settings is usable without a
@@ -614,10 +938,11 @@ impl KeyboardHandler for App {
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _: u32,
-        _: Modifiers,
+        modifiers: Modifiers,
         _: RawModifiers,
         _: u32,
     ) {
+        self.modifiers = modifiers;
     }
 }
 

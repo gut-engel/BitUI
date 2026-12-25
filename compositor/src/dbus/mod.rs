@@ -113,6 +113,18 @@ pub enum Request {
         control: String,
         reply: mpsc::Sender<Result<(), String>>,
     },
+    /// Move a window to a position on the desktop.
+    ///
+    /// The same path a drag takes, clamping included, so a window can
+    /// never be put where its own controls cannot be reached. It
+    /// wobbles on the way if wobbling is on, because a window moved by
+    /// a script is still a window being moved.
+    MoveWindow {
+        id: u32,
+        x: i32,
+        y: i32,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
     /// Open one of the menu bar's own menus, or close whatever is open.
     ///
     /// `name` is `bitui`, `app`, `window`, `control-centre`, or `none` to
