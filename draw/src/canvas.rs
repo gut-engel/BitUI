@@ -436,6 +436,57 @@ impl<'a> Canvas<'a> {
 
     /// An antialiased filled circle in one flat colour. The modern
     /// traffic-light controls are matte, so this is what draws them.
+    /// Outline a squircle. The stroked twin of [`Self::squircle_with`],
+    /// so an outline and a fill of the same shape agree at the corners.
+    pub fn squircle_stroke(
+        &mut self,
+        rect: Rectangle<i32, Logical>,
+        radius: i32,
+        corners: Corners,
+        thickness: f32,
+        colour: Rgba,
+    ) {
+        if rect.size.w <= 0 || rect.size.h <= 0 || thickness <= 0.0 {
+            return;
+        }
+        let radius = radius.clamp(0, rect.size.w.min(rect.size.h) / 2) as f32;
+        let inset = thickness.ceil() as i32;
+        let inner = Rectangle::new(
+            Point::from((rect.loc.x + inset, rect.loc.y + inset)),
+            Size::from((
+                (rect.size.w - 2 * inset).max(0),
+                (rect.size.h - 2 * inset).max(0),
+            )),
+        );
+        let inner_radius = (radius - thickness).max(0.0);
+
+        for y in rect.loc.y..rect.loc.y + rect.size.h {
+            for x in rect.loc.x..rect.loc.x + rect.size.w {
+                let outside = if radius <= 0.0 {
+                    1.0
+                } else {
+                    squircle_coverage(rect, radius, corners, x, y)
+                };
+                let empty_inside = inner.size.w <= 0
+                    || inner.size.h <= 0
+                    || !inner.contains(Point::from((x, y)));
+                let inside = if empty_inside {
+                    0.0
+                } else if inner_radius <= 0.0 {
+                    1.0
+                } else {
+                    squircle_coverage(inner, inner_radius, corners, x, y)
+                };
+                let coverage = (outside - inside).clamp(0.0, 1.0);
+                if coverage > 0.0 {
+                    self.blend_with_coverage(x, y, colour, coverage);
+                }
+            }
+        }
+    }
+
+    /// An antialiased filled circle in one flat colour. The modern
+    /// traffic-light controls are matte, so this is what draws them.
     pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, colour: Rgba) {
         self.circle_with(cx, cy, radius, |_| colour);
     }
@@ -745,6 +796,16 @@ impl Corners {
         top_right: true,
         bottom_left: true,
         bottom_right: true,
+    };
+
+    /// Only the top two, for a band drawn across the top of a shape
+    /// that must follow its corners and end square where it meets the
+    /// rest of it.
+    pub const TOP: Corners = Corners {
+        top_left: true,
+        top_right: true,
+        bottom_left: false,
+        bottom_right: false,
     };
 }
 

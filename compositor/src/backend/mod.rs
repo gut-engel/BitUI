@@ -27,6 +27,7 @@ pub mod backdrop;
 pub mod capture;
 pub mod drm;
 pub mod edge;
+pub mod modes;
 pub mod nested;
 pub mod render;
 pub mod rounded;

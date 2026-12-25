@@ -1791,6 +1791,22 @@ impl BitUiState {
         let shape = self.panels.shape;
         let size = self.popover_size(&shape, &content);
         let on_dark = self.desktop_is_dark();
+        // The screen this menu is on, so a menu that grows can be
+        // kept on it.
+        let screen = self
+            .panels
+            .open
+            .as_ref()
+            .map(|open| open.rect.loc)
+            .and_then(|at| {
+                self.space
+                    .outputs()
+                    .find_map(|output| {
+                        self.space
+                            .output_geometry(output)
+                            .filter(|geometry| geometry.contains(at))
+                    })
+            });
 
         let mut body = self.font.take();
         let mut strong = self.font_strong.take();
@@ -1806,6 +1822,17 @@ impl BitUiState {
             open.appearance.height = size.h;
             open.appearance.on_dark = on_dark;
             open.rect.size = size;
+            // Re-clamped, not just resized. The content is rebuilt
+            // every frame and can grow — a window list gains a
+            // window, a network list gains a network — and a menu
+            // that was placed on screen at its old width can hang off
+            // the right edge at its new one.
+            if let Some(screen) = screen {
+                let gap = shape.padding;
+                let furthest = (screen.loc.x + screen.size.w - size.w - gap)
+                    .max(screen.loc.x + gap);
+                open.rect.loc.x = open.rect.loc.x.clamp(screen.loc.x + gap, furthest);
+            }
             let appearance = open.appearance.clone();
             open.surface.ensure(size.w, size.h, &appearance, |canvas| {
                 popover::paint(canvas, &shape, &appearance, &mut fonts)

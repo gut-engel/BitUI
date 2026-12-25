@@ -365,6 +365,33 @@ impl BitUiState {
         self.wobble_touching.clear();
     }
 
+    /// How far the drawn top-left of a window has moved from its real
+    /// top-left, in logical pixels.
+    ///
+    /// Anything drawn as a continuation of that corner has to move by
+    /// the same amount or the join opens up. The notch is exactly
+    /// that: it is not decoration beside the window, it is the
+    /// window's own top-left corner, supplied by the compositor so
+    /// there is one curve there instead of two. A notch that stays
+    /// put while the window leans is a seam, which is the one thing
+    /// the notch exists to avoid.
+    ///
+    /// Both halves of the drawing are in here: the corner's own
+    /// offset, and the inset every wobbling window is drawn with to
+    /// leave itself room to overshoot.
+    pub fn wobble_corner_shift(
+        &self,
+        window: &smithay::desktop::Window,
+    ) -> Option<Point<f64, Logical>> {
+        let wobble = self.wobble_of(window)?;
+        if wobble.settled() {
+            return None;
+        }
+        let corner = wobble.offsets()[TOP_LEFT];
+        let inset = wobble.reach();
+        Some((corner.x + inset, corner.y + inset).into())
+    }
+
     /// The wobble for a window, if it has one, for drawing.
     pub fn wobble_of(&self, window: &smithay::desktop::Window) -> Option<&Wobble> {
         self.wobbles
@@ -505,6 +532,21 @@ mod tests {
                 "a centre grab should lag every corner alike: {offsets:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_wobbling_window_is_both_leaning_and_inset() {
+        // The two things anything joined to the window's corner — the
+        // notch above all — has to follow. Following only the lean
+        // would still leave the notch parted from the window by the
+        // width of the inset.
+        let mut wobble = Wobble::default();
+        wobble.dragged((0, 0).into(), (0, 40).into(), size(600, 400), point(300.0, 0.0), 1.0);
+        assert!(
+            wobble.offsets()[TOP_LEFT].y.abs() > 0.0,
+            "the corner should have leaned"
+        );
+        assert!(wobble.reach() > 0.0, "a wobbling window is drawn inset");
     }
 
     #[test]

@@ -297,10 +297,13 @@ pub fn output_elements(
             let data = window_data(window);
             let data = data.borrow();
             if let Some(controls) = data.controls.as_ref().filter(|c| c.reveal > 0.0) {
-                if let Some(element) = controls
-                    .surface
-                    .element(renderer, rect.loc.to_f64().to_physical(scale))
-                {
+                // The notch is the window's own top-left corner, so it
+                // goes wherever that corner has gone. Without this it
+                // stays behind while a wobbling window leans away,
+                // and the join it exists to remove opens up.
+                let shift = state.wobble_corner_shift(window).unwrap_or_default();
+                let at = rect.loc.to_f64() + shift;
+                if let Some(element) = controls.surface.element(renderer, at.to_physical(scale)) {
                     elements.push(BitUiRenderElement::Painted(element));
                 }
             }

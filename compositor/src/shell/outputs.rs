@@ -157,6 +157,19 @@ pub fn is_disabled(name: &str, config: &[OutputConfig]) -> bool {
         .is_some_and(|entry| entry.disabled)
 }
 
+/// The refresh rate this screen is pinned to, if the config pins one.
+///
+/// A rate that is zero or negative is treated as not set: it can only
+/// be a mistake, and refusing to drive the screen over it would turn a
+/// typo into a dark monitor.
+pub fn refresh_for(name: &str, config: &[OutputConfig]) -> Option<f64> {
+    config
+        .iter()
+        .find(|entry| entry.name == name)
+        .and_then(|entry| entry.refresh)
+        .filter(|rate| *rate > 0.0 && rate.is_finite())
+}
+
 /// The far edge of a rectangle, as the furthest point still *on* it.
 ///
 /// A pixel short of the boundary, so the pointer can still reach the last
@@ -329,6 +342,7 @@ mod tests {
             scale: None,
             disabled: false,
             primary: false,
+                    refresh: None,
         }];
         let placed = arrange(&[head("DP-1", 1920, 1080), head("DP-2", 1920, 1080)], &config);
         assert_eq!(placed[0].rect, rect(0, 0, 1920, 1080), "DP-1 still flows");
@@ -349,6 +363,7 @@ mod tests {
             scale: None,
             disabled: false,
             primary: false,
+                    refresh: None,
         }];
         let placed = arrange(&[head("DP-1", 1920, 1080), head("DP-2", 1280, 1024)], &config);
         assert_eq!(placed[1].rect, rect(0, 0, 1280, 1024));
@@ -362,6 +377,7 @@ mod tests {
             scale: Some(1.5),
             disabled: true,
             primary: false,
+                    refresh: None,
         }];
         assert_eq!(scale_for("eDP-1", &config), 1.5);
         assert_eq!(scale_for("DP-9", &config), 1.0, "unnamed screens are 1x");
@@ -377,6 +393,7 @@ mod tests {
             scale: Some(0.0),
             disabled: false,
             primary: false,
+                    refresh: None,
         }];
         assert_eq!(scale_for("eDP-1", &config), 1.0);
 
@@ -395,6 +412,7 @@ mod tests {
             scale: None,
             disabled: false,
             primary: true,
+                    refresh: None,
         }];
         assert_eq!(primary(&names, &config).as_deref(), Some("eDP-1"));
 

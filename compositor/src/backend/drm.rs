@@ -675,20 +675,53 @@ fn discover(device: &DrmDevice, config: &[OutputConfig]) -> Result<Vec<Choice>> 
             continue;
         }
 
-        // The preferred mode is the panel's native one. Taking the largest
-        // instead, as an earlier version did, can pick an interpolated mode
-        // that the panel scales — a soft picture on exactly the hardware
-        // where sharpness is most obvious.
-        let Some(drm_mode) = info
+        // The panel's own resolution, at the fastest rate it will do
+        // that resolution. See `backend::modes` for why the display's
+        // "preferred" flag is trusted about the one and not the other.
+        let wanted = crate::shell::outputs::refresh_for(&name, config);
+        let candidates: Vec<crate::backend::modes::Candidate> = info
             .modes()
             .iter()
-            .find(|mode| mode.mode_type().contains(ModeTypeFlags::PREFERRED))
-            .or_else(|| info.modes().first())
-            .copied()
-        else {
+            .map(|mode| crate::backend::modes::Candidate {
+                width: mode.size().0 as i32,
+                height: mode.size().1 as i32,
+                refresh: mode_refresh_mhz(mode),
+                preferred: mode.mode_type().contains(ModeTypeFlags::PREFERRED),
+            })
+            .collect();
+        let Some(pick) = crate::backend::modes::choose(&candidates, wanted) else {
             tracing::warn!(connector = %name, "connected, but reports no mode");
             continue;
         };
+        if crate::backend::modes::unmet(&candidates, wanted, &pick) {
+            tracing::warn!(
+                connector = %name,
+                asked = wanted.unwrap_or_default(),
+                offered = ?crate::backend::modes::rates_at(&candidates, &pick),
+                "that refresh rate is not offered; using the fastest there is"
+            );
+        }
+        // Back to the DRM mode the pick came from.
+        let Some(drm_mode) = info
+            .modes()
+            .iter()
+            .find(|mode| {
+                mode.size().0 as i32 == pick.width
+                    && mode.size().1 as i32 == pick.height
+                    && mode_refresh_mhz(mode) == pick.refresh
+            })
+            .copied()
+        else {
+            tracing::warn!(connector = %name, "the chosen mode vanished between reads");
+            continue;
+        };
+        tracing::info!(
+            connector = %name,
+            "{}x{} at {:.2} Hz",
+            pick.width,
+            pick.height,
+            pick.refresh as f64 / 1000.0
+        );
 
         // A CRTC that can drive this connector and is not already spoken
         // for. Without the second half, two connectors whose encoders share

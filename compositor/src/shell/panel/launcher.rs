@@ -15,7 +15,7 @@ use smithay::utils::{Logical, Point, Rectangle, Size};
 use super::apps::{App, IconCache};
 use super::backdrop::Glassware;
 use super::paint::Fonts;
-use crate::shell::draw::canvas::{Canvas, Corners, Rgba};
+use crate::shell::draw::canvas::{Canvas, Corners};
 
 /// How the grid is proportioned. Everything is derived from the screen, so
 /// the launcher fills a small display and does not become a wall of icons
@@ -261,39 +261,31 @@ fn paint_tile(
                 1.0,
             );
         }
-        // Nothing installed an icon: the same lettered tile the Dock draws
-        // for a window it has no icon for.
+        // Nothing installed an icon: the lettered tile the Dock
+        // draws, drawn by the Dock's own painter rather than a second
+        // copy of it. The copy that used to live here was a plain
+        // rounded rectangle, so the same application had one corner
+        // in the Dock and a different one in Launchpad.
         None => {
             let face = super::paint::hue_colour(
                 super::paint::hue_for(&tile.name),
                 appearance.on_dark,
             );
             let rect = Rectangle::new(icon_at, Size::from((icon_size, icon_size)));
-            canvas.rounded_rect_gradient(
+            let letter: String = tile
+                .name
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "?".to_owned());
+            super::paint::paint_lettered_tile(
+                canvas,
+                fonts,
                 rect,
-                (icon_size as f32 * 0.22).round() as i32,
-                Corners::ALL,
-                face.lighten(0.08),
+                super::paint::icon_radius(icon_size),
                 face,
+                &letter,
             );
-            if let Some(font) = fonts.strong.as_deref_mut().or(fonts.body.as_deref_mut()) {
-                let letter: String = tile
-                    .name
-                    .chars()
-                    .next()
-                    .map(|c| c.to_uppercase().to_string())
-                    .unwrap_or_else(|| "?".to_owned());
-                let size = icon_size as f32 * 0.46;
-                let width = font.measure(&letter, size);
-                font.draw(
-                    canvas,
-                    rect.loc.x + (icon_size - width) / 2,
-                    rect.loc.y + (icon_size + font.ascent(size).round() as i32) / 2 - 1,
-                    &letter,
-                    size,
-                    Rgba::hexa(0xFFFFFF, 0.92),
-                );
-            }
         }
     }
 

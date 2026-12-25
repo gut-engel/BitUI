@@ -312,23 +312,33 @@ pub struct Shape {
 impl Shape {
     pub fn new(metrics: &Metrics) -> Self {
         let scale = |reference: i32| (reference * metrics.bar_height + 14) / 28;
+        // A menu sets its own type rather than borrowing the bar's.
+        // The bar's size is chosen to sit in a thin strip; a menu row
+        // is a target to be read and clicked, and the bar's 13 in a
+        // 24-pixel highlight leaves the word floating in the middle
+        // of a pill far bigger than it. It stays in proportion to the
+        // bar's own text, so the menus still belong to the shell.
+        let text = ((metrics.text * 15 + 6) / 13).max(12);
         Self {
-            row_height: scale(26).max(14),
+            // Derived from the type, never chosen beside it: a row
+            // shorter than its own text clips it, which is what a
+            // floor set independently here used to do once the floor
+            // on `text` reached above it.
+            row_height: scale(24).max(text + 7),
             divider: scale(9).max(4),
             padding: scale(6).max(2),
             margin: scale(12).max(6),
             radius: scale(10).max(4),
-            // A menu sets its own type rather than borrowing the
-            // bar's. The bar's size is chosen to sit in a thin strip;
-            // a menu row is a target to be read and clicked, and the
-            // bar's 13 in a 24-pixel highlight leaves the word
-            // floating in the middle of a pill far bigger than it.
-            text: ((metrics.text * 18 + 6) / 13).max(12),
+            text,
             tile: scale(62).max(24),
             tile_gap: scale(10).max(4),
             slider: scale(34).max(14),
             slider_label: scale(18).max(9),
-            centre_width: scale(300).max(160),
+            // Floored against its own type, not a bare number. The
+            // sheet shrinks with the bar but `text` stops at 12, so a
+            // short bar used to leave a tile narrower than the words
+            // on it — "Do Not Disturb" needed 63 px in 60.
+            centre_width: scale(300).max(text * 19),
         }
     }
 }
@@ -747,6 +757,18 @@ pub fn bluetooth_menu(bluetooth: &crate::bt::Bluetooth) -> Vec<Row> {
 
 // --- painting -------------------------------------------------------------
 
+/// Where a Control Centre tile's two lines of text start, and how
+/// much width they have.
+///
+/// Shared with the test that checks nothing escapes a tile: a test
+/// that worked this out for itself would be checking its own
+/// arithmetic rather than the painter's.
+fn tile_text_room(shape: &Shape, rect: &Rectangle<i32, Logical>) -> (i32, i32) {
+    let icon_size = (shape.tile as f32 * 0.42).round() as i32;
+    let x = rect.loc.x + shape.padding * 2 + icon_size + shape.padding;
+    (x, rect.loc.x + rect.size.w - shape.padding - x)
+}
+
 /// How wide a menu of these rows has to be.
 pub fn menu_width(shape: &Shape, rows: &[Row], fonts: &mut Fonts<'_>) -> i32 {
     let size = shape.text as f32;
@@ -1003,22 +1025,18 @@ fn paint_centre(
             Switch::Appearance => half_disc(canvas, glyph_box, glyph_colour),
         }
 
+        // The sheet is a fixed width, so these two have to be cut to
+        // the tile rather than trusted to fit: see `paint::fit`.
+        let (x, room) = tile_text_room(shape, rect);
         if let Some(font) = fonts.strong.as_deref_mut().or(fonts.body.as_deref_mut()) {
-            let x = icon_box.loc.x + icon_size + shape.padding;
             let baseline = rect.loc.y + rect.size.h / 2 - 1;
-            font.draw(canvas, x, baseline, switch.name(), size, dress.label);
+            let label = super::paint::fit(font, switch.name(), size, room);
+            font.draw(canvas, x, baseline, &label, size, dress.label);
         }
         if let Some(font) = fonts.body.as_deref_mut() {
-            let x = icon_box.loc.x + icon_size + shape.padding;
             let baseline = rect.loc.y + rect.size.h / 2 + (size * 1.15) as i32;
-            font.draw(
-                canvas,
-                x,
-                baseline,
-                centre.detail(*switch),
-                size - 1.0,
-                dress.secondary,
-            );
+            let detail = super::paint::fit(font, centre.detail(*switch), size - 1.0, room);
+            font.draw(canvas, x, baseline, &detail, size - 1.0, dress.secondary);
         }
     }
 
@@ -1397,13 +1415,100 @@ mod tests {
     /// This fixes the proportion rather than the numbers, so the menu
     /// still scales with the bar but cannot drift back to a label
     /// swimming in its own highlight.
+    ///
+    /// The band has an upper end as well as a lower one. Type that
+    /// fills its highlight too completely stops matching the bar and
+    /// the Dock around it, which is the other way this goes wrong.
+    /// Nothing a Control Centre tile draws may be wider than the
+    /// tile.
+    ///
+    /// The sheet is a fixed width while the labels are set from the
+    /// bar's text size, so raising that size pushed "Do Not Disturb"
+    /// straight across the tile beside it. Both halves are checked:
+    /// the names the Centre actually uses have to fit on their own,
+    /// and a name far too long for any tile has to come back cut
+    /// rather than drawn over the neighbour.
+    #[test]
+    fn nothing_a_control_centre_tile_draws_is_wider_than_the_tile() {
+        let Some(mut font) = bitui_draw::text::Font::discover(None) else {
+            eprintln!("no font; skipping");
+            return;
+        };
+        let centre = centre();
+        for bar_height in [20, 24, 28, 36, 48, 64] {
+            let shape = Shape::new(&Metrics::new(bar_height));
+            let layout = centre_layout(&shape, &centre);
+            let size = shape.text as f32;
+            for (tile, switch) in layout.tiles.iter().zip(Switch::ORDER.iter()) {
+                let (_, room) = tile_text_room(&shape, tile);
+                assert!(room > 0, "a {bar_height}px bar leaves a tile no room for text");
+
+                // The real label, untouched, at its own size.
+                let name = switch.name();
+                assert!(
+                    font.measure(name, size) <= room,
+                    "at a {bar_height}px bar \"{name}\" needs {} px in {room}",
+                    font.measure(name, size),
+                );
+
+                // And a label no tile could ever hold.
+                let absurd = "Do Not Disturb Until Tomorrow Afternoon";
+                let cut = super::super::paint::fit(&mut font, absurd, size, room);
+                assert!(
+                    font.measure(&cut, size) <= room,
+                    "at a {bar_height}px bar an over-long label came back at {} px in {room}",
+                    font.measure(&cut, size),
+                );
+                assert!(cut.ends_with('…'), "an over-long label should say it was cut");
+            }
+        }
+    }
+
+    /// A menu that grows after it is placed still has to be on the
+    /// screen.
+    ///
+    /// `place` clamps at open time, but the content is rebuilt every
+    /// frame and can grow — a window list gains a window — so the
+    /// same clamp has to hold afterwards. This checks the arithmetic
+    /// that `refresh_popover` applies.
+    #[test]
+    fn a_menu_that_grows_stays_on_its_screen() {
+        let shape = shape();
+        let screen = Rectangle::new(Point::from((0, 0)), Size::from((1280, 800)));
+        let anchor = Rectangle::new(Point::from((1180, 0)), Size::from((80, 28)));
+
+        // Placed narrow, against the right-hand end of the bar.
+        let narrow = Size::from((160, 200));
+        let placed = place(&shape, screen, anchor, narrow, true);
+        assert!(placed.loc.x + narrow.w <= screen.size.w);
+
+        // Now it grows. The clamp `refresh_popover` applies.
+        let wide: Size<i32, Logical> = Size::from((420, 200));
+        let gap = shape.padding;
+        let furthest = (screen.loc.x + screen.size.w - wide.w - gap).max(screen.loc.x + gap);
+        let x = placed.loc.x.clamp(screen.loc.x + gap, furthest);
+        assert!(
+            x + wide.w <= screen.size.w,
+            "a grown menu reached {} on an {}px screen",
+            x + wide.w,
+            screen.size.w,
+        );
+
+        // And a menu wider than the screen starts at the near edge
+        // rather than off it.
+        let huge: Size<i32, Logical> = Size::from((2000, 200));
+        let furthest = (screen.loc.x + screen.size.w - huge.w - gap).max(screen.loc.x + gap);
+        let x = placed.loc.x.clamp(screen.loc.x + gap, furthest);
+        assert_eq!(x, screen.loc.x + gap);
+    }
+
     #[test]
     fn menu_text_fills_its_highlight() {
         for bar_height in [20, 24, 28, 36, 48, 64] {
             let shape = Shape::new(&Metrics::new(bar_height));
             let ratio = shape.text as f32 / shape.row_height as f32;
             assert!(
-                (0.62..=0.80).contains(&ratio),
+                (0.58..=0.78).contains(&ratio),
                 "at a {bar_height}px bar the menu sets {}px text in a {}px row ({ratio:.2})",
                 shape.text,
                 shape.row_height,
@@ -1467,6 +1572,42 @@ mod tests {
             paint(&mut canvas, &shape, &appearance, &mut fonts);
         }
         bitui_draw::canvas::dump_reference_image("bluetooth-menu", &data, width, height);
+    }
+
+    /// The Control Centre, for a person to look at. Its sheet is a
+    /// fixed width while its labels are set from the bar's text size,
+    /// so this is where a change to that size shows up as clipping.
+    #[test]
+    fn the_control_centre_renders_for_review() {
+        let Some(mut body) = bitui_draw::text::Font::discover(None) else {
+            eprintln!("no font; skipping the review render");
+            return;
+        };
+        let mut strong = bitui_draw::text::Font::discover_strong(None);
+        let shape = shape();
+        let centre = centre();
+        let layout = centre_layout(&shape, &centre);
+        let width = shape.centre_width;
+        let height = layout.height;
+        let appearance = Appearance {
+            width,
+            height,
+            content: Content::Centre(centre),
+            hovered: None,
+            pressed: None,
+            on_dark: true,
+            fade: STEPS,
+        };
+        let mut fonts = Fonts {
+            body: Some(&mut body),
+            strong: strong.as_mut(),
+        };
+        let mut data = vec![0u8; (width * height * 4) as usize];
+        {
+            let mut canvas = Canvas::new(&mut data, width, height).unwrap();
+            paint(&mut canvas, &shape, &appearance, &mut fonts);
+        }
+        bitui_draw::canvas::dump_reference_image("control-centre", &data, width, height);
     }
 
     /// The speaker points right, and its sound comes out of the cone.

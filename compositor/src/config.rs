@@ -54,6 +54,18 @@ pub struct OutputConfig {
     /// set to `primary`, and where a new window lands when the pointer is
     /// not on any screen yet.
     pub primary: bool,
+    /// Refresh rate in hertz, as `refresh = 144.0`.
+    ///
+    /// Omitted, BitUI runs the screen at the fastest rate it offers at
+    /// its own resolution, which is what almost everyone wants and is
+    /// not what the display's "preferred" flag says: a 180 Hz monitor
+    /// usually flags 60.
+    ///
+    /// A rate the screen does not offer is not an error — it falls
+    /// back to the fastest and logs what was available instead, since
+    /// refusing to light up a screen over a number in a file is the
+    /// worse failure.
+    pub refresh: Option<f64>,
 }
 
 /// Which daemon the Wi-Fi menu asks.

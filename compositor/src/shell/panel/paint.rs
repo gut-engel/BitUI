@@ -105,6 +105,106 @@ fn icon_shadow(
     }
 }
 
+/// The tile for an application that installed no icon.
+///
+/// It has to sit in a Dock beside real application icons without
+/// looking like a placeholder, which a flat square with a letter on it
+/// very much does. Real icons are lit: brighter across the top, deeper
+/// at the bottom, with a bright lip just inside the top edge where the
+/// surface turns. This does the same three things, at a strength that
+/// reads at Dock size without becoming a glass button from 2008.
+pub fn paint_lettered_tile(
+    canvas: &mut Canvas<'_>,
+    fonts: &mut Fonts<'_>,
+    rect: Rectangle<i32, Logical>,
+    radius: i32,
+    face: Rgba,
+    letter: &str,
+) {
+    let side = rect.size.w.max(1);
+    icon_shadow(canvas, rect, radius, 1.0);
+
+    // The body. A touch of colour shift as well as brightness, because
+    // a face lit from above goes slightly warmer at the top rather
+    // than simply paler.
+    canvas.squircle_with(rect, radius, Corners::ALL, |_, y| {
+        let down = (y - rect.loc.y) as f32 / side as f32;
+        // Eased, so the gradient has no visible middle.
+        let eased = down * down * (3.0 - 2.0 * down);
+        face.lighten(0.14 * (1.0 - eased)).darken(0.10 * eased)
+    });
+
+    // The lip: a bright band just inside the top edge, fading out over
+    // the first fifth of the tile. Cut to the same squircle, so it
+    // follows the corners instead of ending in two bright points.
+    let lip = (side / 5).max(1);
+    let band = Rectangle::new(rect.loc, Size::from((side, lip)));
+    canvas.squircle_with(band, radius, Corners::TOP, |_, y| {
+        let down = (y - rect.loc.y) as f32 / lip as f32;
+        Rgba::hexa(0xFFFFFF, 0.16 * (1.0 - down) * (1.0 - down))
+    });
+
+    // A hairline inside the edge, so the tile has a boundary of its
+    // own against a bright wallpaper rather than melting into it.
+    canvas.squircle_stroke(rect, radius, Corners::ALL, 1.0, Rgba::hexa(0x000000, 0.18));
+
+    let Some(font) = fonts.strong.as_deref_mut().or(fonts.body.as_deref_mut()) else {
+        return;
+    };
+    let size = side as f32 * 0.44;
+    let width = font.measure(letter, size);
+    let ascent = font.ascent(size);
+    let x = rect.loc.x + (side - width) / 2;
+    let y = rect.loc.y + (side + ascent.round() as i32) / 2 - 1;
+    // Set into the face rather than laid on it: one dark pixel below
+    // carries the letter over the lighter top of the gradient.
+    font.draw(canvas, x, y + 1, letter, size, Rgba::hexa(0x000000, 0.22));
+    font.draw(canvas, x, y, letter, size, Rgba::hexa(0xFFFFFF, 0.96));
+}
+
+/// The corner radius of an application icon, as a share of its side.
+///
+/// Apple's own icon grid puts the radius at about 0.225 of the icon
+/// body, but that describes a continuous corner whose curvature eases
+/// in over a longer run of the edge than this construction uses:
+/// BitUI keeps the edges straight and turns the corner inside a box
+/// of exactly this radius. Matching the number therefore undershoots
+/// the look, and the corner reads as a rounded rectangle. A larger
+/// radius starts the curve earlier and lands where the eye expects.
+const ICON_RADIUS: f32 = 0.30;
+
+/// That radius in pixels, for an icon of this side.
+pub fn icon_radius(side: i32) -> i32 {
+    (side as f32 * ICON_RADIUS).round() as i32
+}
+
+/// `text` shortened until it fits in `room`, with an ellipsis if
+/// anything was dropped.
+///
+/// Every panel surface that draws a label it did not choose the width
+/// of needs this. A label that does not fit does not simply look
+/// wrong: it is drawn straight over whatever is beside it, which is
+/// how "Do Not Disturb" ended up across its neighbour in the Control
+/// Centre. Shortening is the lesser loss.
+pub fn fit(font: &mut Font, text: &str, size: f32, room: i32) -> String {
+    if room <= 0 {
+        return String::new();
+    }
+    if font.measure(text, size) <= room {
+        return text.to_string();
+    }
+    let mut short = text.to_string();
+    while !short.is_empty() {
+        short.pop();
+        let mut candidate = short.clone();
+        candidate.push('…');
+        if font.measure(&candidate, size) <= room {
+            return candidate;
+        }
+    }
+    String::new()
+}
+
 /// System green: a battery taking power in, and nothing else in the panels.
 pub const CHARGING: Rgba = Rgba::new(0.188, 0.820, 0.345, 1.0);
 
@@ -601,7 +701,7 @@ fn paint_tile(
     );
 
     let pressed = appearance.pressed == Some(tile.item);
-    let radius = (side as f32 * 0.24).round() as i32;
+    let radius = icon_radius(side);
 
     if tile.item == DockItem::Launchpad {
         paint_launchpad(canvas, rect, radius, pressed);
@@ -643,24 +743,7 @@ fn paint_tile(
             } else {
                 face
             };
-            icon_shadow(canvas, rect, radius, 1.0);
-            canvas.squircle_with(rect, radius, Corners::ALL, |_, y| {
-                let down = (y - rect.loc.y) as f32 / side.max(1) as f32;
-                face.lighten(0.08 * (1.0 - down))
-            });
-            if let Some(font) = fonts.strong.as_deref_mut().or(fonts.body.as_deref_mut()) {
-                let size = side as f32 * 0.46;
-                let width = font.measure(&tile.letter, size);
-                let ascent = font.ascent(size);
-                font.draw(
-                    canvas,
-                    rect.loc.x + (side - width) / 2,
-                    rect.loc.y + (side + ascent.round() as i32) / 2 - 1,
-                    &tile.letter,
-                    size,
-                    Rgba::hexa(0xFFFFFF, 0.92),
-                );
-            }
+            paint_lettered_tile(canvas, fonts, rect, radius, face, &tile.letter);
         }
     }
 
@@ -893,11 +976,51 @@ mod tests {
             for (index, (pixels, coverage, tint)) in found.iter().enumerate() {
                 let x = gap + index as i32 * (side + gap);
                 let rect = Rectangle::new(Point::from((x, gap)), Size::from((side, side)));
-                let radius = (side as f32 * 0.24).round() as i32;
+                let radius = icon_radius(side);
                 paint_app_icon(&mut canvas, rect, radius, pixels, *coverage, *tint, 1.0);
             }
         }
         bitui_draw::canvas::dump_reference_image("dock-icons", &data, width, height);
+    }
+
+    /// The tiles for applications that installed no icon, at every
+    /// hue, for a person to look at beside the real ones above.
+    #[test]
+    fn the_lettered_tiles_render_for_review() {
+        let Some(mut font) = bitui_draw::text::Font::discover_strong(None)
+            .or_else(|| bitui_draw::text::Font::discover(None))
+        else {
+            eprintln!("no font; skipping the review render");
+            return;
+        };
+        let side = 96;
+        let gap = 16;
+        let letters = ["A", "B", "F", "M", "W", "8"];
+        let width = (side + gap) * letters.len() as i32 + gap;
+        let height = side + gap * 2;
+        let mut data = vec![0u8; (width * height * 4) as usize];
+        {
+            let mut canvas = Canvas::new(&mut data, width, height).unwrap();
+            canvas.rounded_rect_gradient(
+                Rectangle::new(Point::from((0, 0)), Size::from((width, height))),
+                0,
+                Corners::ALL,
+                Rgba::new(0.17, 0.18, 0.20, 1.0),
+                Rgba::new(0.17, 0.18, 0.20, 1.0),
+            );
+            let mut fonts = Fonts {
+                body: None,
+                strong: Some(&mut font),
+            };
+            for (index, letter) in letters.iter().enumerate() {
+                let x = gap + index as i32 * (side + gap);
+                let rect = Rectangle::new(Point::from((x, gap)), Size::from((side, side)));
+                let radius = icon_radius(side);
+                let face = hue_colour((index as u16 * 59) % 360, true);
+                paint_lettered_tile(&mut canvas, &mut fonts, rect, radius, face, letter);
+            }
+        }
+        bitui_draw::canvas::dump_reference_image("lettered-tiles", &data, width, height);
     }
 
     #[test]
