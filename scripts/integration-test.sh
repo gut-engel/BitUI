@@ -835,6 +835,106 @@ else
   kill -TERM "-$TERM_PGID" 2>/dev/null; sleep 0.3; kill -KILL "-$TERM_PGID" 2>/dev/null
 fi
 
+# --- 6f. two screens ------------------------------------------------------
+#
+# Everything above this point, in every rendered-frame assertion BitUI has,
+# runs on a single screen. That is how the compositor shipped with a
+# multi-screen bug that no test could see: elements were positioned in the
+# global coordinate space — the one where the second monitor starts where
+# the first one ends — and handed to a framebuffer whose origin is its own
+# top-left corner. On the screen at the origin the two are the same thing,
+# so it looked right. On any other screen, windows were drawn at their
+# global position in *every* framebuffer — the same window on both
+# monitors, at the same place — while the wallpaper and the panels were
+# drawn off the right-hand edge and disappeared.
+#
+# `BITUI_OUTPUTS` makes the nested backend lay out several screens, and
+# `BITUI_SHOW_OUTPUT` picks which one the host window draws. Both are
+# captured and the second is checked for the two halves of that bug:
+# the window must *not* be on it, and its own furniture must be.
+
+echo
+echo "two screens: what the second monitor actually shows"
+
+if ! command -v ffmpeg >/dev/null; then
+  say "SKIP  no ffmpeg, so the rendered frames cannot be decoded"
+else
+  TWO_CONFIG="$RUNDIR/two-screens.toml"
+  cat >"$TWO_CONFIG" <<'CONFIG'
+[appearance]
+controls_reveal = "always"
+panels = true
+menu_bar = "every"
+dock = "every"
+CONFIG
+
+  two_captured=1
+  for which in 0 1; do
+    if ! BITUI_OUTPUTS=2 BITUI_SHOW_OUTPUT="$which" BITUI_CONFIG="$TWO_CONFIG"          BITUI_CAPTURE_FRAME=240 ./scripts/capture-frame.sh "$RUNDIR/screen$which.png"          -- "$PROBE" toplevel hold=25000 >"$RUNDIR/screen$which.log" 2>&1        || [[ ! -s "$RUNDIR/screen$which.png" ]]; then
+      bad "screen $((which + 1)) of two could not be captured"
+      two_captured=0
+    fi
+  done
+
+  if (( two_captured )); then
+    ok "both screens of a two-screen desktop were rendered"
+
+    screen_pixel() { # <file> <x> <y> -> "R G B"
+      ffmpeg -v error -i "$1" -vf "crop=1:1:$2:$3" \
+        -f rawvideo -pix_fmt rgb24 - 2>/dev/null | od -An -tu1 | tr -s ' ' | sed 's/^ //'
+    }
+
+    assert_screen() { # <file> <x> <y> <description> <awk condition>
+      local file=$1 x=$2 y=$3 what=$4 condition=$5
+      local rgb; rgb=$(screen_pixel "$file" "$x" "$y")
+      if [[ -n "$rgb" ]] && awk -v rgb="$rgb" "BEGIN{split(rgb,c,\" \"); r=c[1]; g=c[2]; b=c[3]; exit !($condition)}"; then
+        ok "$what"
+      else
+        bad "$what — rgb at $x,$y was \"${rgb:-nothing}\""
+      fi
+    }
+
+    ONE="$RUNDIR/screen0.png"
+    TWO="$RUNDIR/screen1.png"
+
+    # The probe paints itself a flat mid grey. On the screen it opened on
+    # it must be there; on the other one that exact grey must not be,
+    # because the window is not on that screen.
+    assert_screen "$ONE" 400 300 \
+      "the window is on the screen it opened on" \
+      "r > 80 && r < 115 && g > 80 && g < 115 && b > 80 && b < 115"
+    assert_screen "$TWO" 400 300 \
+      "the window is NOT duplicated onto the second screen" \
+      "!(r > 80 && r < 115 && g > 80 && g < 115 && b > 80 && b < 115)"
+
+    # Its controls likewise: the notch belongs to the window, so it is on
+    # one screen only.
+    assert_screen "$ONE" 43 66 \
+      "the window controls are on the screen the window is on" \
+      "r > 200 && g < 150 && b < 150"
+    assert_screen "$TWO" 43 66 \
+      "the window controls are not on the second screen either" \
+      "!(r > 200 && g < 150 && b < 150)"
+
+    # And the furniture that each screen draws for itself. With
+    # menu_bar = every and dock = every, the second screen gets both —
+    # these were being drawn past its right-hand edge.
+    assert_screen "$TWO" 300 14 \
+      "the second screen has its own menu bar" \
+      "r > 25 && r < 60 && g > 25 && g < 60 && b > 30 && b < 70"
+    assert_screen "$TWO" 640 755 \
+      "the second screen has its own Dock" \
+      "r > 15 && r < 55 && g > 15 && g < 55 && b > 15 && b < 60"
+
+    # The wallpaper is painted from the screen's own origin, so it was the
+    # first thing to vanish. Anything that is not the clear colour means
+    # it is being drawn.
+    assert_screen "$TWO" 900 400 \
+      "the second screen has its own wallpaper, not a bare clear colour" \
+      "r + g + b > 30"
+  fi
+fi
+
 # --- summary --------------------------------------------------------------
 
 echo

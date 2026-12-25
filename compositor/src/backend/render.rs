@@ -14,12 +14,13 @@
 
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
+use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
 use smithay::backend::renderer::element::AsRenderElements;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
 use smithay::desktop::layer_map_for_output;
 use smithay::output::Output;
-use smithay::utils::{Point, Rectangle, Scale, Size};
+use smithay::utils::{Physical, Point, Rectangle, Scale, Size};
 use smithay::wayland::shell::wlr_layer::Layer;
 
 use super::rounded;
@@ -49,7 +50,7 @@ pub fn output_elements(
     state: &BitUiState,
     renderer: &mut GlesRenderer,
     output: &Output,
-) -> Vec<BitUiRenderElement> {
+) -> Vec<RelocateRenderElement<BitUiRenderElement>> {
     let scale = output.current_scale().fractional_scale();
     let Some(output_geometry) = state.space.output_geometry(output) else {
         return Vec::new();
@@ -394,5 +395,33 @@ pub fn output_elements(
         }
     }
 
+    // Everything above is positioned in the *global* coordinate space —
+    // the one the space lays screens out in, where the second monitor
+    // starts where the first one ends. A framebuffer does not work that
+    // way: its origin is its own top-left corner, whatever the screen's
+    // position in the layout. So the whole list is shifted back by where
+    // this screen begins.
+    //
+    // Without this, every screen but the one at the origin was wrong in
+    // two directions at once, and it took a two-screen capture to see
+    // it: windows were drawn at their global position in *every*
+    // framebuffer, so the same window appeared on both monitors at the
+    // same place, while the wallpaper and the panels — which are
+    // positioned from the screen's own origin and so really were global
+    // — were drawn off the right-hand edge and vanished entirely. A
+    // second monitor showed duplicated windows on an empty background
+    // with no menu bar and no Dock.
+    //
+    // One subtraction here rather than at each of the dozen places that
+    // compute a position: the invariant is "this function thinks in
+    // global coordinates", and it is easier to keep one promise than
+    // twelve.
+    let origin = output_geometry.loc.to_physical_precise_round::<_, i32>(scale);
+    let shift = Point::<i32, Physical>::from((-origin.x, -origin.y));
     elements
+        .into_iter()
+        .map(|element| {
+            RelocateRenderElement::from_element(element, shift, Relocate::Relative)
+        })
+        .collect()
 }
