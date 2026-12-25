@@ -44,6 +44,7 @@ pub enum Action {
     OpenSettings,
     /// Open BitUI's own terminal.
     OpenTerminal,
+    LockScreen,
     /// Start Settings on its Network page.
     OpenNetworkSettings,
     ToggleDoNotDisturb,
@@ -517,7 +518,8 @@ pub fn system_menu(appearance: Appearances, shortcuts: &Shortcuts) -> Vec<Row> {
         // change how the desktop looks.
         Row::new("System Settings…", Action::OpenSettings),
         Row::new("Terminal", Action::OpenTerminal),
-        Row::new("Applications…", Action::ShowApplications).divider(),
+        Row::new("Applications…", Action::ShowApplications),
+        Row::new("Lock Screen", Action::LockScreen).divider(),
         Row::new("Light Appearance", Action::Appearance { dark: false })
             .checked(appearance == Appearances::Light),
         Row::new("Dark Appearance", Action::Appearance { dark: true })

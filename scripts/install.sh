@@ -114,6 +114,10 @@ if (( UNINSTALL )); then
     note "removing $SESSIONDIR/bitui.desktop"
     run_root rm -f "$SESSIONDIR/bitui.desktop"
   fi
+  if [[ -f /etc/pam.d/bitui ]]; then
+    note "removing /etc/pam.d/bitui"
+    run_root rm -f /etc/pam.d/bitui
+  fi
   warn "greetd's own config is left alone: check /etc/greetd/config.toml"
   warn "if you pointed it at BitUI, or you will have no login screen."
   exit 0
@@ -240,6 +244,52 @@ run_root install -m 0644 "$session_file" "$SESSIONDIR/bitui.desktop"
 say "Installed"
 note "Log out and pick BitUI from your login screen's session list."
 note "Or run 'bitui-compositor' from a TTY."
+
+# --- the lock screen's PAM service ----------------------------------------
+#
+# The lock screen asks PAM whether the password is right. PAM needs a
+# service file to know what "right" means, and without one it refuses
+# everything — so BitUI refuses to lock at all rather than put up a
+# screen that cannot be dismissed.
+#
+# This file delegates to the system's own policy. It decides nothing
+# about passwords itself; it says "whatever logging in requires".
+
+say "Setting up the lock screen"
+if [[ -f /etc/pam.d/bitui ]]; then
+  note "/etc/pam.d/bitui is already there, leaving it alone"
+elif [[ -f /etc/pam.d/system-auth ]]; then
+  pam_file=$(mktemp)
+  cat >"$pam_file" <<'PAM'
+# Written by BitUI's install script.
+#
+# The lock screen verifies the password of the user who is already
+# logged in. It runs unprivileged: pam_unix does the check through
+# unix_chkpwd, which is setuid. BitUI never runs as root.
+auth     include   system-auth
+account  include   system-auth
+PAM
+  run_root install -d /etc/pam.d
+  run_root install -m 0644 "$pam_file" /etc/pam.d/bitui
+  rm -f "$pam_file"
+  note "wrote /etc/pam.d/bitui"
+elif [[ -f /etc/pam.d/common-auth ]]; then
+  pam_file=$(mktemp)
+  cat >"$pam_file" <<'PAM'
+# Written by BitUI's install script.
+auth     include   common-auth
+account  include   common-account
+PAM
+  run_root install -d /etc/pam.d
+  run_root install -m 0644 "$pam_file" /etc/pam.d/bitui
+  rm -f "$pam_file"
+  note "wrote /etc/pam.d/bitui"
+else
+  warn "no system PAM policy found, so no /etc/pam.d/bitui was written."
+  warn "BitUI will fall back to the 'login' service, and if that is not"
+  warn "there either it will refuse to lock rather than put up a screen"
+  warn "it cannot unlock."
+fi
 
 # --- the login screen -----------------------------------------------------
 

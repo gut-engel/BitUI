@@ -15,6 +15,7 @@
 //! Window-management *policy* lives in these modules rather than in
 //! `state.rs`, so it can be read and changed in one place.
 
+pub mod lock;
 pub mod confirm;
 pub mod controls;
 pub mod cursor;

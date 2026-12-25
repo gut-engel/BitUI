@@ -935,6 +935,137 @@ CONFIG
   fi
 fi
 
+# --- 6g. the lock screen --------------------------------------------------
+#
+# The lock is drawn by the compositor, so there is no client to ask and
+# no way to type at it from a script. It is put up over D-Bus — which is
+# also how a session manager would lock on idle or on suspend — and the
+# frame is then checked for the two things that make a lock a lock:
+# the session must be gone, and the lock must be there.
+#
+# Nothing here types a password. Authentication goes through the real
+# PAM stack, and on most distributions that means pam_faillock: a test
+# that guessed wrong three times would lock the developer out of their
+# own account. The refusal path is covered by unit tests that never
+# reach PAM.
+
+echo
+echo "the lock screen"
+
+if ! command -v ffmpeg >/dev/null || ! command -v busctl >/dev/null; then
+  say "SKIP  needs ffmpeg and busctl"
+else
+  # A bus-name element may not begin with a digit, so the pid of
+  # this run gets a letter in front of it.
+  LOCK_NAME="org.bitui.LockTest.p$$"
+  LOCK_RUN="$RUNDIR/lock"
+  mkdir -p "$LOCK_RUN"
+  LOCK_CONFIG="$LOCK_RUN/config.toml"
+  cat >"$LOCK_CONFIG" <<CONFIG
+[appearance]
+panels = true
+CONFIG
+
+  BITUI_DBUS_NAME="$LOCK_NAME" BITUI_CONFIG="$LOCK_CONFIG" \
+    BITUI_CAPTURE="$LOCK_RUN/locked.ppm,900" \
+    setsid "$COMPOSITOR" >"$LOCK_RUN/log" 2>&1 &
+  LOCK_PGID=$!
+
+  LOCK_SOCKET=""
+  for _ in $(seq 1 100); do
+    LOCK_SOCKET=$(grep -oP 'WAYLAND_DISPLAY=\K\S+' "$LOCK_RUN/log" 2>/dev/null | head -1)
+    [[ -n "$LOCK_SOCKET" ]] && break
+    sleep 0.2
+  done
+
+  if [[ -z "$LOCK_SOCKET" ]]; then
+    bad "the compositor for the lock test never came up"
+  else
+    WAYLAND_DISPLAY="$LOCK_SOCKET" "$PROBE" toplevel hold=60000 \
+      >"$LOCK_RUN/probe.log" 2>&1 &
+    LOCK_PROBE=$!
+    sleep 2
+
+    if busctl --user call "$LOCK_NAME" /org/bitui/Compositor1 \
+         org.bitui.Compositor1 Lock >"$LOCK_RUN/call.log" 2>&1; then
+      ok "the screen locks over the shell interface"
+    else
+      # A machine with no PAM service at all is *supposed* to refuse,
+      # so this is reported rather than assumed to be a failure.
+      say "      lock refused: $(head -1 "$LOCK_RUN/call.log")"
+      bad "the screen could not be locked"
+    fi
+
+    for _ in $(seq 1 120); do
+      [[ -s "$LOCK_RUN/locked.ppm" ]] && break
+      sleep 0.5
+    done
+
+    if [[ ! -s "$LOCK_RUN/locked.ppm" ]]; then
+      bad "no frame was captured while the screen was locked"
+    else
+      ffmpeg -y -v error -i "$LOCK_RUN/locked.ppm" -vf vflip \
+        "$LOCK_RUN/locked.png" 2>/dev/null
+
+      lock_pixel() { # <x> <y> -> "R G B"
+        ffmpeg -v error -i "$LOCK_RUN/locked.png" -vf "crop=1:1:$1:$2" \
+          -f rawvideo -pix_fmt rgb24 - 2>/dev/null | od -An -tu1 | tr -s ' ' | sed 's/^ //'
+      }
+
+      assert_lock() { # <x> <y> <description> <awk condition>
+        local rgb; rgb=$(lock_pixel "$1" "$2")
+        if [[ -n "$rgb" ]] && awk -v rgb="$rgb" "BEGIN{split(rgb,c,\" \"); r=c[1]; g=c[2]; b=c[3]; exit !($4)}"; then
+          ok "$3"
+        else
+          bad "$3 — rgb at $1,$2 was \"${rgb:-nothing}\""
+        fi
+      }
+
+      # The probe's flat mid grey must be gone: a locked screen that
+      # still shows the window is not locked.
+      assert_lock 400 300 \
+        "the window is not visible through the lock" \
+        "!(r > 80 && r < 115 && g > 80 && g < 115 && b > 80 && b < 115)"
+
+      # So must the menu bar, which is BitUI's own and is drawn in
+      # front of windows — it has to be suppressed too.
+      assert_lock 300 14 \
+        "the menu bar is not visible through the lock" \
+        "r + g + b < 60"
+
+      # And the lock itself must be there. The clock is the one thing
+      # on it that is bright text on a dark scrim, so a row across it
+      # has light pixels in it and the empty space below does not.
+      #
+      # Counting light pixels rather than sampling one: an earlier
+      # version compared two single pixels and passed on a frame that
+      # was not locked at all, which is worse than no test.
+      clock_row=$(ffmpeg -v error -i "$LOCK_RUN/locked.png" \
+        -vf "crop=600:40:340:95" -f rawvideo -pix_fmt gray - 2>/dev/null \
+        | od -An -tu1 -v | tr -s ' ' '\n' | awk '$1 > 150' | wc -l)
+      empty_row=$(ffmpeg -v error -i "$LOCK_RUN/locked.png" \
+        -vf "crop=600:40:340:600" -f rawvideo -pix_fmt gray - 2>/dev/null \
+        | od -An -tu1 -v | tr -s ' ' '\n' | awk '$1 > 150' | wc -l)
+      if (( clock_row > 200 && clock_row > empty_row * 4 )); then
+        ok "the lock screen's clock is drawn ($clock_row light pixels, $empty_row below it)"
+      else
+        bad "no lock screen in the frame ($clock_row light pixels on the clock row, $empty_row below)"
+      fi
+    fi
+
+    kill -TERM "$LOCK_PROBE" 2>/dev/null
+  fi
+
+  kill -TERM "-$LOCK_PGID" 2>/dev/null; sleep 0.5
+  kill -KILL "-$LOCK_PGID" 2>/dev/null
+
+  if grep -aq 'panicked' "$LOCK_RUN/log"; then
+    bad "the compositor panicked while locked"
+  else
+    ok "the compositor did not panic while locked"
+  fi
+fi
+
 # --- summary --------------------------------------------------------------
 
 echo

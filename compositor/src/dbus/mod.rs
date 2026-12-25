@@ -144,6 +144,10 @@ pub enum Request {
         open: bool,
         reply: mpsc::Sender<Result<(), String>>,
     },
+    /// Lock the screen.
+    Lock {
+        reply: mpsc::Sender<Result<(), String>>,
+    },
     /// End the session: the same thing the quit keybinding does. The shell's
     /// Log Out asks for this rather than ending the session itself, so that
     /// "log out" means the same thing on a TTY as it does nested inside

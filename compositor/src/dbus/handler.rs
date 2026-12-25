@@ -112,6 +112,9 @@ impl BitUiState {
                 };
                 let _ = reply.send(answer);
             }
+            Request::Lock { reply } => {
+                let _ = reply.send(self.lock_screen());
+            }
             Request::Theme(reply) => {
                 let _ = reply.send(theme_name(self.config.appearance.theme).to_owned());
             }

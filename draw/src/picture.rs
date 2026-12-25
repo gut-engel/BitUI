@@ -256,8 +256,7 @@ mod tests {
     use super::*;
 
     fn solid(width: i32, height: i32, rgba: [u8; 4]) -> Picture {
-        let pixels: Vec<u8> = std::iter::repeat(rgba)
-            .take((width * height) as usize)
+        let pixels: Vec<u8> = std::iter::repeat_n(rgba, (width * height) as usize)
             .flatten()
             .collect();
         Picture::from_rgba(width, height, &pixels).expect("a solid picture")

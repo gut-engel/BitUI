@@ -1,6 +1,7 @@
 //! Drawing the login screen.
 
 use bitui_draw::canvas::{Canvas, Corners, Rgba};
+use bitui_draw::picture::{self, Picture};
 use bitui_draw::text::Font;
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
@@ -22,6 +23,11 @@ impl Fonts {
 /// Everything the screen needs to know to draw itself.
 pub struct Screen<'a> {
     pub layout: &'a Layout,
+    /// The desktop picture, when one is configured and decoded. The
+    /// login screen shows the same picture as the desktop behind it, so
+    /// signing in does not change what is on the screen — only what is
+    /// in front of it.
+    pub wallpaper: Option<&'a Picture>,
     /// How many characters have been typed, so they can be shown as dots.
     /// The password itself is never handed to the painter: it has no
     /// business holding one.
@@ -45,7 +51,7 @@ const INK: Rgba = Rgba {
 
 pub fn paint(canvas: &mut Canvas<'_>, fonts: &mut Fonts, screen: &Screen<'_>) {
     let l = screen.layout;
-    backdrop(canvas, l.screen);
+    backdrop(canvas, l.screen, screen.wallpaper);
 
     // The clock.
     let clock_size = 56.0;
@@ -100,9 +106,26 @@ pub fn paint(canvas: &mut Canvas<'_>, fonts: &mut Fonts, screen: &Screen<'_>) {
 
 /// The backdrop: the same deep blue-grey the desktop uses, so the login
 /// screen and the session it opens into are one thing.
-fn backdrop(canvas: &mut Canvas<'_>, size: Size<i32, Logical>) {
+fn backdrop(canvas: &mut Canvas<'_>, size: Size<i32, Logical>, wallpaper: Option<&Picture>) {
     let whole = Rectangle::new(Point::from((0, 0)), size);
     let height = size.h.max(1) as f32;
+
+    if let Some(picture) = wallpaper {
+        picture::draw_cover(canvas, picture, whole);
+        // A scrim, or the clock and the caption are unreadable over a
+        // bright photograph. Darkest at the top and bottom, where the
+        // clock and the footers are, and lightest across the middle so
+        // the picture is still a picture rather than a grey panel.
+        canvas.rounded_rect_with(whole, 0, Corners::ALL, |_, y| {
+            let down = (y as f32 / height).clamp(0.0, 1.0);
+            // 1 at the edges, 0 in the middle.
+            let from_middle = ((down - 0.5).abs() * 2.0).powf(1.5);
+            let strength = 0.22 + from_middle * 0.38;
+            Rgba::new(0.02, 0.025, 0.04, strength)
+        });
+        return;
+    }
+
     canvas.rounded_rect_with(whole, 0, Corners::ALL, |_, y| {
         let down = y as f32 / height;
         Rgba::new(
@@ -242,12 +265,19 @@ mod tests {
         let (width, height) = (1280, 800);
         let mut data = vec![0u8; (width * height * 4) as usize];
         let layout = ui::layout(Size::from((width, height)));
+        // With the configured picture when there is one, so the review
+        // render shows what a person with a wallpaper actually sees —
+        // including whether the clock is still readable over it.
+        let wallpaper = crate::config::wallpaper_path().and_then(|path| {
+            picture::load(&path, Size::from((width, height))).ok()
+        });
         {
             let mut canvas = Canvas::new(&mut data, width, height).unwrap();
             paint(
                 &mut canvas,
                 &mut fonts,
                 &Screen {
+                    wallpaper: wallpaper.as_ref(),
                     layout: &layout,
                     typed: 8,
                     display_name: "Simon",
@@ -278,6 +308,7 @@ mod tests {
     fn the_painter_is_only_told_how_many_characters_were_typed() {
         let layout = ui::layout(Size::from((800, 600)));
         let screen = Screen {
+            wallpaper: None,
             layout: &layout,
             typed: 11,
             display_name: "Simon",

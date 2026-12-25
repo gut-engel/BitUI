@@ -22,7 +22,8 @@ serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 xkbcommon = "0.8"
 rustix = { version = "0.38", features = ["process", "fs", "pty", "termios", "stdio"] }
-bitui-draw = { path = "../draw" }
+# `images` so the desktop can be a photograph and not only a gradient.
+bitui-draw = { path = "../draw", features = ["images"] }
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 zvariant = "5"
 # The clock in the menu bar. Only the local-time conversion is wanted — the
@@ -43,4 +44,4 @@ vte = { version = "0.15.0", default-features = false, features = ["std"] }
 # pixels they painted — that is what makes "RED is the leftmost control" a
 # check rather than a claim — and the helpers that read them back live behind
 # this feature. A dev-dependency, so the shipping binary never carries them.
-bitui-draw = { path = "../draw", features = ["testing"] }
+bitui-draw = { path = "../draw", features = ["testing", "images"] }

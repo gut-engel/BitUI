@@ -229,6 +229,27 @@ pub struct BitUiState {
     pub shadow: crate::shell::painted::Painted<crate::shell::shadow::Metrics>,
     /// The desktop itself, painted small and stretched over each screen.
     pub wallpaper: crate::shell::painted::Painted<crate::shell::wallpaper::Key>,
+    /// The lock screen, when the session is locked. `None` is the
+    /// normal state; its presence is what "locked" means, so there is
+    /// no separate flag that could disagree with it.
+    pub lock: Option<crate::shell::lock::Lock>,
+    /// What the lock screen is drawn into, one buffer per screen.
+    pub lock_surfaces: Vec<crate::shell::painted::Painted<crate::shell::lock::LockKeyFrame>>,
+    /// The decoded desktop picture, when one is configured and loaded:
+    /// its path, a number that changes when the file does, and the
+    /// pixels. Held once for the whole desktop and cropped per screen,
+    /// so two monitors of different shapes share one copy.
+    /// The decoded picture, held only between reading it and painting
+    /// it into the buffer above. Released immediately afterwards: the
+    /// painted buffer is what puts the desktop on the screen, and
+    /// keeping the pixels as well cost seven megabytes for nothing.
+    pub wallpaper_photo: Option<(std::path::PathBuf, u64, bitui_draw::picture::Picture)>,
+    /// The picture's size, kept after the pixels are released, because
+    /// cropping it to each screen's shape needs it.
+    pub wallpaper_size: Option<smithay::utils::Size<i32, smithay::utils::Logical>>,
+    /// Which picture is in the buffer: the path and a number that
+    /// changes when the file does.
+    pub wallpaper_chosen: Option<(std::path::PathBuf, u64)>,
     /// What the client under the pointer last asked for: a named shape, its
     /// own surface of pixels, or nothing at all. See `SeatHandler::cursor_image`.
     pub cursor_status: CursorImageStatus,
@@ -392,6 +413,11 @@ impl BitUiState {
             cursor: Cursor::default(),
             shadow: crate::shell::painted::Painted::new(),
             wallpaper: crate::shell::painted::Painted::new(),
+            lock: None,
+            lock_surfaces: Vec::new(),
+            wallpaper_photo: None,
+            wallpaper_size: None,
+            wallpaper_chosen: None,
             cursor_status: CursorImageStatus::default_named(),
             frame_cursor: None,
             edge_sampler: crate::backend::edge::EdgeSampler::new(),
@@ -467,6 +493,10 @@ impl BitUiState {
 
         // These read `self.config`, so they come after it is replaced.
         self.refresh_cursor();
+        // Before `refresh_wallpaper`, which paints whatever this loads.
+        // Decoding is tens of milliseconds, and it happens only when the
+        // configured path or the file behind it has actually changed.
+        self.reload_wallpaper_photo();
         self.refresh_wallpaper();
         self.refresh_shadow();
         self.refresh_controls();

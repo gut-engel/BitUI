@@ -397,6 +397,9 @@ fn rearrange(gpu: &mut Gpu, state: &mut BitUiState) {
     }
 
     state.outputs_changed();
+    // Now that the screens exist and their sizes are known: the
+    // picture is decoded no larger than the largest of them.
+    state.reload_wallpaper_photo();
 }
 
 /// Watch for a screen being plugged in or pulled out.
@@ -504,6 +507,10 @@ fn repaint_surfaces(state: &mut BitUiState) {
     state.refresh_panels(std::time::Instant::now());
     state.refresh_cursor();
     state.refresh_confirmation();
+    // The lock screen, and whatever it is animating.
+    let now = std::time::Instant::now();
+    state.refresh_lock(now);
+    state.refresh_lock_surfaces(now);
 }
 
 /// Draw one frame for one screen and, if anything changed, put it on screen.

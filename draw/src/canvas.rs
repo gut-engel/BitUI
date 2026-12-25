@@ -236,17 +236,16 @@ impl<'a> Canvas<'a> {
         // Opaque and not fading is the common case by far — every pixel of
         // a photograph — and it is a straight copy.
         if src_a >= 1.0 {
-            for channel in 0..4 {
-                self.data[offset + channel] =
-                    (pixel[channel].clamp(0.0, 255.0) + 0.5) as u8;
+            for (channel, value) in pixel.iter().enumerate() {
+                self.data[offset + channel] = (value.clamp(0.0, 255.0) + 0.5) as u8;
             }
             return;
         }
         let inv = 1.0 - src_a;
-        for channel in 0..4 {
+        for (channel, value) in pixel.iter().enumerate() {
             // The source is premultiplied against its own alpha already, so
             // the fade is the only thing left to apply to it.
-            let src = (pixel[channel] / 255.0).clamp(0.0, 1.0) * fade;
+            let src = (value / 255.0).clamp(0.0, 1.0) * fade;
             let dst = self.data[offset + channel] as f32 / 255.0;
             let out = src + dst * inv;
             self.data[offset + channel] = (out.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;

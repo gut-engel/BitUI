@@ -1816,6 +1816,11 @@ impl BitUiState {
             Action::DisconnectNetwork => self.send_radio(crate::net::Command::Disconnect),
             Action::OpenSettings => self.open_settings("appearance"),
             Action::OpenTerminal => self.open_terminal(),
+            Action::LockScreen => {
+                if let Err(why) = self.lock_screen() {
+                    tracing::error!("{why}");
+                }
+            }
             Action::OpenNetworkSettings => self.open_settings("network"),
             Action::ToggleBluetooth => self.toggle_bluetooth(),
             Action::OpenBluetoothMenu => {

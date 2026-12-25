@@ -66,7 +66,7 @@ fallback — but it is not the primary path and is not required today.
                 │ D-Bus
 ┌───────────────┴──────────────────────────────────────────────────┐
 │  System applications        Qt 6 / QML, separate processes        │
-│  bitui-files · bitui-settings    (terminal: in-compositor)        │
+│  bitui-terminal · bitui-settings · bitui-greeter   (own processes)        │
 └──────────────────────────────────────────────────────────────────┘
 ```
 
@@ -627,6 +627,29 @@ machine (RTX 4070 SUPER + Radeon WX 3200, NVIDIA 620.85 + Mesa 26.3):
 | | OWN | GPU | LIBS | TOTAL |
 |---|---|---|---|---|
 | `bitui-compositor` | **13 MB** | 164 MB | 1 MB | 178 MB |
+
+### What a desktop picture costs
+
+The figures above are the default desktop, which is a gradient
+evaluated into a 64×64 buffer: sixteen kilobytes however large the
+screen. A photograph is the one setting in BitUI that moves the
+measured number, and it is worth being plain about why.
+
+| desktop | OWN | against 25 MB |
+|---|---|---|
+| gradient | 18 MB | ok |
+| photograph, naive | 32 MB | **over** |
+| photograph, as shipped | 22 MB | ok |
+
+The naive figure is what it cost when the decoded picture, the painted
+buffer and a per-frame clone all existed at once. Three changes brought
+it back under: the picture is decoded no larger than the largest
+screen; the decoded pixels are released as soon as they have been
+painted into the buffer, because only the buffer puts the desktop on
+the screen; and the lock screen does not draw the picture at all — the
+renderer leaves the wallpaper behind it, so there is never a second
+copy. `malloc_trim` after decoding hands back what the decoder freed,
+which glibc otherwise keeps.
 
 Inside the 25 MB own-memory ceiling. The 164 MB GPU figure is the driver, not
 BitUI: `libLLVM` alone is 67 MB and `libgallium` 13 MB, loaded because this is

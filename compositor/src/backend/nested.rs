@@ -135,6 +135,9 @@ pub fn run(event_loop: &mut EventLoop<'static, BitUiState>, state: &mut BitUiSta
         outputs.push(output);
     }
     state.outputs_changed();
+    // Now that the screens exist and their sizes are known: the
+    // picture is decoded no larger than the largest of them.
+    state.reload_wallpaper_photo();
 
     if wanted > 1 {
         tracing::info!(
@@ -207,6 +210,10 @@ pub fn run(event_loop: &mut EventLoop<'static, BitUiState>, state: &mut BitUiSta
             state.refresh_panels(std::time::Instant::now());
             state.refresh_cursor();
             state.refresh_confirmation();
+            // The lock screen, and whatever it is animating.
+            let now_for_lock = std::time::Instant::now();
+            state.refresh_lock(now_for_lock);
+            state.refresh_lock_surfaces(now_for_lock);
 
             if let Err(err) = render(
                 state,

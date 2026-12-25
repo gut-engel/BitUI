@@ -146,6 +146,21 @@ impl Compositor {
             .map_err(zbus::fdo::Error::Failed)
     }
 
+    /// Lock the screen.
+    ///
+    /// The same thing Super+L and the menu item do. Exposed because a
+    /// session manager may want to lock on suspend or on idle, and
+    /// because it is the only way the integration suite can put the
+    /// lock screen up — there is no way to type at a compositor from a
+    /// test.
+    ///
+    /// Fails, with the reason, when there is no way to authenticate:
+    /// BitUI refuses to lock a screen it could not unlock.
+    async fn lock(&self) -> zbus::fdo::Result<()> {
+        self.ask(|reply| Request::Lock { reply })?
+            .map_err(zbus::fdo::Error::Failed)
+    }
+
     /// Raise and focus a window, as clicking its Dock icon does. A minimized
     /// window is restored first.
     async fn activate_window(&self, id: u32) -> zbus::fdo::Result<()> {

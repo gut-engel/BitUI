@@ -20,11 +20,11 @@ use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
 use smithay::desktop::layer_map_for_output;
 use smithay::output::Output;
-use smithay::utils::{Physical, Point, Rectangle, Scale, Size};
+use smithay::utils::{Physical, Point, Scale};
 use smithay::wayland::shell::wlr_layer::Layer;
 
 use super::rounded;
-use crate::shell::{shadow, wallpaper};
+use crate::shell::shadow;
 use crate::state::{window_data, BitUiState};
 
 smithay::backend::renderer::element::render_elements! {
@@ -97,6 +97,53 @@ pub fn output_elements(
             .into_iter()
             .map(BitUiRenderElement::Surface),
         );
+    }
+
+    // 0.5. The lock screen, over everything a client could possibly
+    //      draw — and over BitUI's own panels and dialog too. The only
+    //      thing in front of it is the pointer.
+    //
+    //      Drawn per screen, because every screen must be covered: a
+    //      lock that left the second monitor showing the desktop would
+    //      not be a lock.
+    //      Nothing of the session is composited while it is up. Not the
+    //      windows, not the menu bar, not the Dock — the list is the
+    //      pointer, the lock, and the desktop picture behind it, and
+    //      then this function returns.
+    //
+    //      That is a stronger guarantee than drawing an opaque surface
+    //      over the top. A client's pixels never reach the framebuffer
+    //      at all, so there is no frame for a mistake in stacking, a
+    //      damage-tracking bug or a partly-transparent pixel to leak.
+    //      It is also what makes the lock cheap: it paints a scrim and
+    //      a card, not a copy of the wallpaper.
+    if state.lock.is_some() {
+        if let Some(index) = state.output_index(output) {
+            if let Some(surface) = state.lock_surfaces.get(index) {
+                if let Some(element) = surface.element(
+                    renderer,
+                    output_geometry.loc.to_f64().to_physical(scale),
+                ) {
+                    elements.push(BitUiRenderElement::Painted(element));
+                }
+            }
+        }
+
+        // The desktop picture, which the lock is translucent over.
+        if state.wallpaper_key().is_some() {
+            let source = state.wallpaper_source(output_geometry.size);
+            if let Some(element) = state.wallpaper.piece(
+                renderer,
+                output_geometry.loc.to_f64().to_physical(scale),
+                source,
+                output_geometry.size,
+                1.0,
+            ) {
+                elements.push(BitUiRenderElement::Painted(element));
+            }
+        }
+
+        return relocate_to_output(elements, output_geometry, scale);
     }
 
     // 1. The confirmation dialog, above everything else. It is modal, and it
@@ -383,7 +430,12 @@ pub fn output_elements(
     //    flat colour, which the framebuffer is already cleared to.
     if state.wallpaper_key().is_some() {
         let size = output_geometry.size;
-        let source = Rectangle::from_size(Size::from((wallpaper::SIDE, wallpaper::SIDE)));
+        // The gradient is a small square stretched over the screen; a
+        // photograph is held once at its own size and cropped to this
+        // screen's shape. Two monitors of different proportions get two
+        // different pieces of one picture rather than two copies, and
+        // neither gets a stretched one.
+        let source = state.wallpaper_source(size);
         if let Some(element) = state.wallpaper.piece(
             renderer,
             output_geometry.loc.to_f64().to_physical(scale),
@@ -416,12 +468,20 @@ pub fn output_elements(
     // compute a position: the invariant is "this function thinks in
     // global coordinates", and it is easier to keep one promise than
     // twelve.
+    relocate_to_output(elements, output_geometry, scale)
+}
+
+/// Shift a list built in global coordinates into one screen's own
+/// framebuffer. See the note at the end of [`output_elements`].
+fn relocate_to_output(
+    elements: Vec<BitUiRenderElement>,
+    output_geometry: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
+    scale: f64,
+) -> Vec<RelocateRenderElement<BitUiRenderElement>> {
     let origin = output_geometry.loc.to_physical_precise_round::<_, i32>(scale);
     let shift = Point::<i32, Physical>::from((-origin.x, -origin.y));
     elements
         .into_iter()
-        .map(|element| {
-            RelocateRenderElement::from_element(element, shift, Relocate::Relative)
-        })
+        .map(|element| RelocateRenderElement::from_element(element, shift, Relocate::Relative))
         .collect()
 }

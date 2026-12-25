@@ -6,6 +6,7 @@
 //! here runs as root — which is deliberate: a login screen that gets
 //! authentication wrong is not a bug, it is a way into the machine.
 
+mod config;
 mod greetd;
 mod paint;
 mod session;
@@ -51,6 +52,31 @@ fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| "info".into()),
         )
         .init();
+
+    // The desktop picture, if the system config names one. Decoded
+    // before the window is up so the first frame already has it: a
+    // login screen that flashes a gradient and then a photograph looks
+    // like something went wrong.
+    let wallpaper = config::wallpaper_path().and_then(|path| {
+        // One screen's worth. 4K is the sensible ceiling; beyond that
+        // it is memory held for a sharpness nobody can see.
+        let cap = smithay::utils::Size::from((3840, 2160));
+        match bitui_draw::picture::load(&path, cap) {
+            Ok(picture) => {
+                tracing::info!(
+                    "wallpaper: {} at {}x{}",
+                    path.display(),
+                    picture.width,
+                    picture.height
+                );
+                Some(picture)
+            }
+            Err(why) => {
+                tracing::error!("wallpaper: {} {why}", path.display());
+                None
+            }
+        }
+    });
 
     let Some(fonts) = paint::Fonts::discover() else {
         anyhow::bail!("no usable font was found, so the login screen cannot draw anything");
@@ -111,6 +137,7 @@ fn main() -> anyhow::Result<()> {
         keyboard: None,
         pointer: None,
         fonts,
+        wallpaper,
         greetd,
         users,
         user: 0,
@@ -203,6 +230,10 @@ struct App {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
     fonts: paint::Fonts,
+    /// The desktop picture, decoded once at startup. `None` when none
+    /// is configured or it could not be read, in which case the login
+    /// screen draws BitUI's gradient instead of refusing to come up.
+    wallpaper: Option<bitui_draw::picture::Picture>,
     greetd: Option<Greetd>,
     users: Vec<User>,
     user: usize,
@@ -399,7 +430,7 @@ impl App {
         let busy = self.busy;
 
         let mut buffer: Buffer = buffer;
-        let App { pool, fonts, .. } = self;
+        let App { pool, fonts, wallpaper, .. } = self;
         let data = match pool.canvas(&buffer) {
             Some(data) => data,
             None => match pool.create_buffer(width, height, stride, wl_shm::Format::Argb8888) {
@@ -423,6 +454,7 @@ impl App {
                 &mut canvas,
                 fonts,
                 &paint::Screen {
+                    wallpaper: wallpaper.as_ref(),
                     layout: &layout,
                     typed,
                     display_name: &display_name,

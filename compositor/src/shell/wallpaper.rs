@@ -26,6 +26,9 @@
 //! behind it than the empty bottom right.
 
 use crate::shell::draw::canvas::{Canvas, Rgba};
+use bitui_draw::picture;
+use smithay::utils::{Logical, Rectangle, Size};
+use std::path::{Path, PathBuf};
 
 /// How big the buffer is, before it is stretched over the screen.
 ///
@@ -35,10 +38,23 @@ use crate::shell::draw::canvas::{Canvas, Rgba};
 pub const SIDE: i32 = 64;
 
 /// Which desktop to paint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Key {
-    pub dark: bool,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Key {
+    /// BitUI's own gradient, painted into a tiny buffer and stretched.
+    Gradient { dark: bool },
+    /// A photograph the user chose. The generation changes when the file
+    /// on disk does, so editing a picture in place still repaints.
+    Photo { path: PathBuf, generation: u64 },
 }
+
+/// The largest wallpaper BitUI will hold, whatever the screen.
+///
+/// A picture needs no more pixels than the screen showing it, and the
+/// screen is the usual cap — but a screen can be very large, and the
+/// buffer is held in memory for as long as the session lasts. Four
+/// megapixels is a little over 1440p; beyond that the GPU scales up a
+/// picture nobody can tell from the original.
+pub const MAX_PIXELS: i64 = 2560 * 1440;
 
 /// A stop in the vertical ramp.
 struct Ramp {
@@ -77,8 +93,8 @@ fn smoothstep(t: f32) -> f32 {
 }
 
 /// Paint the desktop.
-pub fn paint(canvas: &mut Canvas<'_>, key: Key) {
-    let ramp = ramp(key.dark);
+pub fn paint(canvas: &mut Canvas<'_>, dark: bool) {
+    let ramp = ramp(dark);
     let w = canvas.width().max(1);
     let h = canvas.height().max(1);
 
@@ -104,6 +120,56 @@ pub fn paint(canvas: &mut Canvas<'_>, key: Key) {
     }
 }
 
+/// How large a picture may be for a screen this size: the screen's own
+/// pixel count, capped.
+fn cap_for(screen: Size<i32, Logical>) -> Size<i32, Logical> {
+    let (w, h) = (screen.w.max(1) as i64, screen.h.max(1) as i64);
+    if w * h <= MAX_PIXELS {
+        return Size::from((w as i32, h as i32));
+    }
+    // Scale the screen's shape down until it fits the cap.
+    let factor = (MAX_PIXELS as f64 / (w * h) as f64).sqrt();
+    Size::from((
+        ((w as f64 * factor).round() as i32).max(1),
+        ((h as f64 * factor).round() as i32).max(1),
+    ))
+}
+
+/// Hand back to the operating system what the decoder freed.
+///
+/// `malloc` keeps freed pages for reuse, which is the right default and
+/// the wrong one directly after decoding an image: the peak is large,
+/// the steady state is small, and the gap sits in the process's
+/// footprint for the rest of the session.
+fn release_free_memory() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    // SAFETY: no arguments to get wrong; it either releases pages or
+    // does nothing.
+    unsafe {
+        malloc_trim(0);
+    }
+}
+
+/// A number that changes when the file does.
+///
+/// Modification time and size, not a hash: hashing a wallpaper on every
+/// config reload is megabytes of work to detect something this catches
+/// just as well.
+fn file_generation(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return 0;
+    };
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|since| since.as_secs())
+        .unwrap_or(0);
+    modified ^ (meta.len() << 1)
+}
+
 impl crate::state::BitUiState {
     /// The desktop to paint, or `None` when the user has chosen a flat
     /// colour of their own.
@@ -115,9 +181,103 @@ impl crate::state::BitUiState {
         if self.config.appearance.background_color.is_some() {
             return None;
         }
-        Some(Key {
+        // A photograph only when one is configured *and* it loaded. A
+        // path that does not resolve falls back to the gradient rather
+        // than to a black screen: a typo in a config file should cost
+        // you your picture, not your desktop.
+        // From the configured path, not from the decoded pixels: those
+        // are released once painted, and a key that depended on them
+        // would flip back to the gradient the moment they went.
+        if let Some((path, generation)) = self.wallpaper_chosen.as_ref() {
+            return Some(Key::Photo {
+                path: path.clone(),
+                generation: *generation,
+            });
+        }
+        Some(Key::Gradient {
             dark: self.desktop_is_dark(),
         })
+    }
+
+    /// The size of the buffer the wallpaper is painted into, and the
+    /// source rectangle to take out of it for a screen of `screen`.
+    ///
+    /// The gradient is a tiny square stretched over everything. A
+    /// photograph is held once at its own size and cropped differently
+    /// for each screen, so two monitors of different shapes each get a
+    /// sensible piece of the same picture rather than two copies of it.
+    pub fn wallpaper_source(&self, screen: Size<i32, Logical>) -> Rectangle<i32, Logical> {
+        match self.wallpaper_size {
+            Some(size) => picture::cover_source(size, screen),
+            None => Rectangle::from_size(Size::from((SIDE, SIDE))),
+        }
+    }
+
+    /// Load the configured picture, or drop the one held if there is no
+    /// longer one configured.
+    ///
+    /// Called when the configuration changes, not every frame: decoding
+    /// is measured in tens of milliseconds.
+    pub fn reload_wallpaper_photo(&mut self) {
+        let configured = self.config.appearance.wallpaper.clone();
+        let Some(path) = configured else {
+            self.wallpaper_photo = None;
+            self.wallpaper_size = None;
+            if self.wallpaper_chosen.take().is_some() {
+                self.wallpaper.invalidate();
+            }
+            return;
+        };
+
+        let generation = file_generation(&path);
+        // Already chosen, already painted, pixels already released.
+        if let Some((chosen, chosen_generation)) = self.wallpaper_chosen.as_ref() {
+            if chosen == &path && *chosen_generation == generation && self.wallpaper_size.is_some()
+            {
+                return;
+            }
+        }
+
+        // No more pixels than the largest screen, and never more than the
+        // cap. The picture is scaled again on its way to the screen, so
+        // holding more than this buys nothing.
+        let largest = self
+            .screen_rects()
+            .iter()
+            .map(|screen| screen.size)
+            .max_by_key(|size| size.w as i64 * size.h as i64)
+            .unwrap_or(Size::from((1920, 1080)));
+        let cap = cap_for(largest);
+
+        match picture::load(&path, cap) {
+            Ok(picture) => {
+                tracing::info!(
+                    "wallpaper: loaded {} at {}x{}",
+                    path.display(),
+                    picture.width,
+                    picture.height
+                );
+                self.wallpaper_size = Some(picture.size());
+                self.wallpaper_chosen = Some((path.clone(), generation));
+                self.wallpaper_photo = Some((path, generation, picture));
+                self.wallpaper.invalidate();
+                // Decoding a photograph allocates several times what it
+                // keeps — the full-size image before it is scaled down —
+                // and glibc holds freed memory rather than returning it.
+                // Measured, that was the difference between 32 MB and
+                // the 25 MB budget: the picture itself is only a few.
+                release_free_memory();
+            }
+            Err(why) => {
+                // Loud, and then carry on with the gradient.
+                tracing::error!("wallpaper: {} {why}", path.display());
+                self.wallpaper_photo = None;
+                self.wallpaper_size = None;
+                if self.wallpaper_chosen.take().is_some() {
+                    self.wallpaper.invalidate();
+                }
+            }
+        }
     }
 
     /// Paint the desktop if it is not already the one wanted.
@@ -128,9 +288,68 @@ impl crate::state::BitUiState {
         let Some(key) = self.wallpaper_key() else {
             return;
         };
-        self.wallpaper.ensure(SIDE, SIDE, &key, |canvas| {
-            paint(canvas, key);
-        });
+        match &key {
+            Key::Gradient { dark } => {
+                let dark = *dark;
+                self.wallpaper.ensure(SIDE, SIDE, &key, |canvas| {
+                    paint(canvas, dark);
+                });
+            }
+            Key::Photo { .. } => {
+                // Already painted, and the buffer on the GPU is the
+                // copy that matters. Nothing to do, and in particular
+                // nothing to hold the decoded pixels for.
+                if self.wallpaper.key() == Some(&key) {
+                    return;
+                }
+
+                // The picture may have been released after the last
+                // paint (below). Read it again rather than show
+                // nothing: this happens only when something invalidated
+                // the buffer, which is rare and never per frame.
+                if self.wallpaper_photo.is_none() {
+                    self.reload_wallpaper_photo();
+                }
+
+                // Split borrow rather than a clone. The picture is
+                // megabytes; copying it to satisfy the borrow checker
+                // would double the cost of the one thing in BitUI that
+                // is already expensive.
+                let crate::state::BitUiState {
+                    wallpaper,
+                    wallpaper_photo,
+                    ..
+                } = self;
+                let Some((_, _, picture)) = wallpaper_photo.as_ref() else {
+                    return;
+                };
+                // Held at the picture's own size and blitted one to one.
+                // Each screen takes the piece of it that suits its shape
+                // (`wallpaper_source`), so one buffer serves them all.
+                let (width, height) = (picture.width, picture.height);
+                wallpaper.ensure(width, height, &key, |canvas| {
+                    picture::draw(
+                        canvas,
+                        picture,
+                        Rectangle::from_size(Size::from((width, height))),
+                        Rectangle::from_size(Size::from((width, height))),
+                    );
+                });
+
+                // And let the decoded pixels go. They exist twice at
+                // this moment — here and in the buffer that was just
+                // painted — and only the buffer is needed to put the
+                // desktop on the screen. Keeping both was seven
+                // megabytes of a twenty-five megabyte budget.
+                //
+                // The size is kept, because cropping for each screen
+                // needs it; `wallpaper_size` is what `wallpaper_source`
+                // reads.
+                self.wallpaper_size = Some(Size::from((width, height)));
+                self.wallpaper_photo = None;
+                release_free_memory();
+            }
+        }
     }
 }
 
@@ -142,7 +361,7 @@ mod tests {
         let mut data = vec![0u8; (SIDE * SIDE * 4) as usize];
         {
             let mut canvas = Canvas::new(&mut data, SIDE, SIDE).unwrap();
-            paint(&mut canvas, Key { dark });
+            paint(&mut canvas, dark);
         }
         (data, SIDE)
     }

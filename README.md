@@ -95,6 +95,62 @@ but a way into the machine, so it is left to a small daemon built for it.
 The flag backs up your existing greetd config and tells you how to undo
 everything before it changes anything.
 
+
+## The desktop picture
+
+Point BitUI at an image and it uses it for the desktop, the login
+screen and the lock screen:
+
+```toml
+[appearance]
+wallpaper = "/home/you/Pictures/ridge.jpg"
+```
+
+PNG, JPEG, GIF, WebP, BMP and TIFF. It is cropped to fill the screen,
+never stretched and never letterboxed, and each monitor takes the piece
+of it that suits its own shape rather than getting a squashed copy.
+
+The login screen runs as the `greeter` user and cannot read your home
+directory — that is the point of greetd's design — so for a picture
+there, put the same key in `/etc/bitui/config.toml`.
+
+A photograph is not free. The gradient desktop BitUI draws by default
+costs sixteen kilobytes; a photograph costs its own pixels, which is
+about four megabytes at 1080p. BitUI decodes it no larger than the
+biggest screen you have, paints it once, and then releases the decoded
+copy — measured, that is 22 MB against the 25 MB budget rather than 32.
+
+## Locking the screen
+
+`Super+L`, or **Lock Screen** in the menu, or over D-Bus:
+
+```sh
+busctl --user call org.bitui.Compositor1 /org/bitui/Compositor1 \
+  org.bitui.Compositor1 Lock
+```
+
+While the screen is locked the compositor composites **nothing** of the
+session — not the windows, not the menu bar, not the Dock. The frame is
+the pointer, the lock, and the desktop picture. A client's pixels never
+reach the framebuffer at all, so there is no frame for a stacking
+mistake or a damage-tracking bug to leak.
+
+Unlocking asks PAM, through `/etc/pam.d/bitui`, which the installer
+writes and which defers to your system's own policy. BitUI runs
+unprivileged: `pam_unix` does the check through the setuid
+`unix_chkpwd`, and nothing here reads `/etc/shadow` or runs as root.
+
+**If there is no PAM service, BitUI refuses to lock at all.** A lock
+screen that cannot authenticate is a reboot with extra steps, so it
+declines and says so rather than putting up a screen it cannot dismiss.
+
+One consequence worth knowing: wrong passwords at the lock screen go
+through the same `pam_faillock` as wrong passwords at login. On most
+distributions three wrong guesses lock the account for ten minutes —
+including locking you out of your own lock screen. `faillock --user
+you --reset`, as root, clears it. Every lock screen on Linux behaves
+this way; it is not BitUI being clever.
+
 ## What it ships
 
 | | |

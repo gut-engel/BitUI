@@ -24,6 +24,7 @@ optdepends=(
 )
 makedepends=('cargo')
 provides=('bitui-compositor' 'bitui-terminal' 'bitui-settings' 'bitui-greeter')
+backup=('etc/pam.d/bitui')
 source=()
 
 build() {
@@ -52,6 +53,17 @@ Exec=/usr/bin/bitui-compositor
 Type=Application
 DesktopNames=BitUI
 DESKTOP
+
+  # The lock screen's PAM service. Without it PAM refuses every
+  # password, so BitUI refuses to lock rather than put up a screen that
+  # cannot be dismissed.
+  install -Dm0644 /dev/stdin "$pkgdir/etc/pam.d/bitui" <<'PAM'
+# The lock screen verifies the password of the user already logged in.
+# It runs unprivileged: pam_unix checks through unix_chkpwd, which is
+# setuid. BitUI never runs as root.
+auth     include   system-auth
+account  include   system-auth
+PAM
 
   install -Dm0644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dm0644 ARCHITECTURE.md "$pkgdir/usr/share/doc/$pkgname/ARCHITECTURE.md"

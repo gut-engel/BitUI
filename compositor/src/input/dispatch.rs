@@ -28,6 +28,37 @@ enum Intercepted {
     ClosePopover,
     /// A key typed at the launcher.
     Launcher(LauncherKey),
+    /// A key while the screen is locked. Every key, without exception.
+    Lock(LockKey),
+}
+
+/// What a key does to the lock screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockKey {
+    Text(char),
+    Backspace,
+    Submit,
+    /// Escape: forget what has been typed so far.
+    Clear,
+    /// Everything else. It must still be swallowed — a locked screen
+    /// that passes keys to the session behind it is not locked.
+    Swallow,
+}
+
+/// What a key does to the lock screen, by keysym.
+fn lock_key_for(keysym: Keysym, modified: Keysym) -> LockKey {
+    use smithay::input::keyboard::keysyms;
+    match keysym.raw() {
+        keysyms::KEY_Return | keysyms::KEY_KP_Enter => LockKey::Submit,
+        keysyms::KEY_BackSpace => LockKey::Backspace,
+        keysyms::KEY_Escape => LockKey::Clear,
+        _ => match modified.key_char() {
+            // A password can contain anything typable; only control
+            // characters are excluded, and the lock excludes them again.
+            Some(ch) if !ch.is_control() => LockKey::Text(ch),
+            _ => LockKey::Swallow,
+        },
+    }
 }
 
 /// What a key does to the launcher. `None` for a key it should ignore
@@ -100,6 +131,27 @@ impl BitUiState {
                     .chain(handle.raw_syms().iter().copied())
                     .collect();
 
+                // The lock comes first, before everything, including
+                // the modal dialog and every configured binding. A
+                // locked screen that honours a keybinding is a locked
+                // screen you can take a screenshot of, launch a
+                // terminal from, or close a window behind.
+                //
+                // Releases are swallowed too: forwarding a release for
+                // a press the client never saw leaves it with a key it
+                // believes is still down.
+                if state.lock.is_some() {
+                    if key_state != KeyState::Pressed {
+                        return FilterResult::Intercept(Intercepted::Lock(LockKey::Swallow));
+                    }
+                    let key = candidates
+                        .iter()
+                        .map(|sym| lock_key_for(*sym, handle.modified_sym()))
+                        .find(|key| *key != LockKey::Swallow)
+                        .unwrap_or(LockKey::Swallow);
+                    return FilterResult::Intercept(Intercepted::Lock(key));
+                }
+
                 // While the force-kill dialog is open it owns the keyboard,
                 // press and release alike. A key that reached the application
                 // behind a modal confirmation would be a key typed into a
@@ -159,6 +211,7 @@ impl BitUiState {
         match action {
             Some(Intercepted::Binding(action)) => self.run_action(action, serial),
             Some(Intercepted::Dialog(key)) => self.on_dialog_key(key),
+            Some(Intercepted::Lock(key)) => self.on_lock_key(key),
             Some(Intercepted::ClosePopover) => {
                 self.popover_escape();
             }
@@ -176,6 +229,16 @@ impl BitUiState {
     fn run_action(&mut self, action: Action, serial: smithay::utils::Serial) {
         match action {
             Action::Terminal => self.open_terminal(),
+            Action::Lock => {
+                if let Err(why) = self.lock_screen() {
+                    // Never silently fail to lock: someone who pressed
+                    // this and walked away must know it did not work.
+                    // Loud in the log: someone who pressed this and
+                    // walked away needs to be able to find out why the
+                    // screen was still unlocked when they came back.
+                    tracing::error!("{why}");
+                }
+            }
             Action::Quit => {
                 tracing::info!("quit requested from keybinding");
                 self.loop_signal.stop();
@@ -367,6 +430,14 @@ impl BitUiState {
     }
 
     fn on_pointer_button<B: InputBackend>(&mut self, event: B::PointerButtonEvent) {
+        // A locked screen passes nothing to a client. Keys are stopped
+        // in the keyboard filter; this is the other half, and without
+        // it a click or a scroll would land in whatever window is
+        // underneath the lock.
+        if self.is_locked() {
+            return;
+        }
+
         let serial = SERIAL_COUNTER.next_serial();
         let button = event.button_code();
         let state = event.state();
@@ -416,6 +487,14 @@ impl BitUiState {
     }
 
     fn on_pointer_axis<B: InputBackend>(&mut self, event: B::PointerAxisEvent) {
+        // A locked screen passes nothing to a client. Keys are stopped
+        // in the keyboard filter; this is the other half, and without
+        // it a click or a scroll would land in whatever window is
+        // underneath the lock.
+        if self.is_locked() {
+            return;
+        }
+
         let natural = self.config.input.natural_scroll;
         let sign = if natural { -1.0 } else { 1.0 };
 

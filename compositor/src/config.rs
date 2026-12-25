@@ -209,6 +209,14 @@ pub struct Appearance {
     /// Height of the menu bar, in logical pixels. Everything else in the bar
     /// and the Dock is sized from this.
     pub bar_height: i32,
+    /// A picture for the desktop, the login screen and the lock screen.
+    ///
+    /// Any format the build can decode — PNG, JPEG, GIF, WebP, BMP,
+    /// TIFF. Unset, BitUI draws its own gradient, which costs sixteen
+    /// kilobytes against a photograph's several megabytes.
+    ///
+    /// Cropped to fill the screen, never stretched, and never letterboxed.
+    pub wallpaper: Option<std::path::PathBuf>,
 }
 
 impl Default for Appearance {
@@ -232,6 +240,7 @@ impl Default for Appearance {
             menu_bar: Placement::Every,
             dock: Placement::Active,
             bar_height: 28,
+            wallpaper: None,
         }
     }
 }
@@ -491,6 +500,8 @@ impl Config {
             // which did nothing at all on a machine without KDE
             // installed — which is most of them.
             ("Super+Return", "terminal"),
+            // The near-universal shortcut for it.
+            ("Super+l", "lock"),
             ("Super+Shift+e", "quit"),
         ]
         .into_iter()
