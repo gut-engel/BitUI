@@ -87,6 +87,25 @@ fn launcher_key_for(
     }
 }
 
+/// How far one notch of a wheel scrolls, in pixels.
+///
+/// A wheel reports notches, not distance, so somebody has to choose
+/// the distance. Fifteen is what libinput's own legacy value used and
+/// what other compositors settled on, and a client that would rather
+/// decide for itself still gets the notch count beside it.
+pub const PIXELS_PER_NOTCH: f64 = 15.0;
+
+/// A scroll's distance in pixels, from whichever of the two things a
+/// device reports.
+///
+/// A touchpad gives a distance and no notches. A mouse wheel gives
+/// notches and no distance. Clients are sent both, so neither kind of
+/// device depends on the other's field being filled in.
+pub fn scroll_pixels(amount: Option<f64>, v120: Option<f64>) -> Option<f64> {
+    amount.or_else(|| v120.map(|notches| notches / 120.0 * PIXELS_PER_NOTCH))
+}
+
+
 impl BitUiState {
     pub fn process_input_event<B: InputBackend>(&mut self, event: InputEvent<B>) {
         match event {
@@ -506,8 +525,10 @@ impl BitUiState {
         let natural = self.config.input.natural_scroll;
         let sign = if natural { -1.0 } else { 1.0 };
 
-        let horizontal = event.amount(Axis::Horizontal);
-        let vertical = event.amount(Axis::Vertical);
+        let v120_h = event.amount_v120(Axis::Horizontal);
+        let v120_v = event.amount_v120(Axis::Vertical);
+        let horizontal = scroll_pixels(event.amount(Axis::Horizontal), v120_h);
+        let vertical = scroll_pixels(event.amount(Axis::Vertical), v120_v);
 
         // BitUI's own surfaces get the scroll first, and keep it. They are
         // drawn in front of every window, so a scroll over an open menu
@@ -516,19 +537,18 @@ impl BitUiState {
         if self.shell_scroll(
             vertical.unwrap_or(0.0),
             horizontal.unwrap_or(0.0),
-            event.amount_v120(Axis::Vertical),
+            v120_v,
         ) {
             return;
         }
-
 
         self.deliver_axis(
             event.time_msec(),
             event.source(),
             horizontal.map(|h| h * sign),
             vertical.map(|v| v * sign),
-            event.amount_v120(Axis::Horizontal).map(|d| d * sign),
-            event.amount_v120(Axis::Vertical).map(|d| d * sign),
+            v120_h.map(|d| d * sign),
+            v120_v.map(|d| d * sign),
         );
     }
 
@@ -549,17 +569,24 @@ impl BitUiState {
     ) {
         let mut frame = AxisFrame::new(time).source(source);
 
+        // The two are sent independently. Nesting the notch count
+        // inside the pixel distance, as this used to, threw away
+        // every mouse wheel event there was: a wheel reports in
+        // notches and leaves the pixel distance unset, so the outer
+        // `if let` never ran and the client was sent nothing at all.
+        // A touchpad reports pixels and no notches, which is why
+        // scrolling appeared to work on one device and not the other.
         if let Some(h) = horizontal {
             frame = frame.value(Axis::Horizontal, h);
-            if let Some(discrete) = v120_h {
-                frame = frame.v120(Axis::Horizontal, discrete as i32);
-            }
+        }
+        if let Some(discrete) = v120_h {
+            frame = frame.v120(Axis::Horizontal, discrete as i32);
         }
         if let Some(v) = vertical {
             frame = frame.value(Axis::Vertical, v);
-            if let Some(discrete) = v120_v {
-                frame = frame.v120(Axis::Vertical, discrete as i32);
-            }
+        }
+        if let Some(discrete) = v120_v {
+            frame = frame.v120(Axis::Vertical, discrete as i32);
         }
         if source == AxisSource::Finger {
             if horizontal == Some(0.0) {
@@ -574,5 +601,42 @@ impl BitUiState {
             pointer.axis(self, frame);
             pointer.frame(self);
         }
+    }
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::{scroll_pixels, PIXELS_PER_NOTCH};
+
+    /// A mouse wheel reports notches and leaves the distance unset.
+    ///
+    /// This is the shape of a real wheel event, and it used to come
+    /// out of the compositor as nothing whatsoever: the notch count
+    /// was only forwarded when a distance had been reported too, and
+    /// a wheel never reports one. Scrolling worked on a touchpad and
+    /// did nothing at all on a mouse.
+    #[test]
+    fn a_wheel_that_reports_only_notches_still_scrolls() {
+        let pixels = scroll_pixels(None, Some(120.0)).expect("one notch is a distance");
+        assert_eq!(pixels, PIXELS_PER_NOTCH);
+
+        // Backwards, and in smaller steps than a whole notch, which
+        // a high-resolution wheel does report.
+        assert_eq!(scroll_pixels(None, Some(-120.0)), Some(-PIXELS_PER_NOTCH));
+        assert_eq!(scroll_pixels(None, Some(60.0)), Some(PIXELS_PER_NOTCH / 2.0));
+    }
+
+    /// A touchpad reports a distance and no notches, and is left alone.
+    #[test]
+    fn a_touchpad_keeps_the_distance_it_reported() {
+        assert_eq!(scroll_pixels(Some(37.5), None), Some(37.5));
+        // A device that reports both is believed about the distance.
+        assert_eq!(scroll_pixels(Some(4.0), Some(120.0)), Some(4.0));
+    }
+
+    /// A device that reports neither is not invented for.
+    #[test]
+    fn nothing_reported_is_nothing_sent() {
+        assert_eq!(scroll_pixels(None, None), None);
     }
 }
