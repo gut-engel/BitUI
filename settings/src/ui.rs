@@ -731,6 +731,10 @@ pub struct RowLayout {
 }
 
 /// Row metrics. Everything else is derived from these.
+/// The band at the top of a described row that holds the label and
+/// the control. The description goes below it, across the full width.
+pub const LABEL_BAND: i32 = 42;
+
 pub const ROW_HEIGHT: i32 = 52;
 pub const ROW_HEIGHT_DETAILED: i32 = 66;
 pub const PAD: i32 = 20;
@@ -777,7 +781,14 @@ pub fn layout(within: Size, rows: &[Row], scroll: i32) -> Layout {
     let content_x = SIDEBAR;
     let content_w = window.w - SIDEBAR;
     let content_height: i32 = rows.iter().map(row_height).sum::<i32>() + PAD * 2;
-    let viewport = window.h - HEADING;
+    // The height actually on screen, not the floored one. Rows are
+    // laid out against `window`, which never goes below MIN_HEIGHT so
+    // the page keeps its shape, but how much of them a person can see
+    // is a fact about the real surface. Measuring the viewport
+    // against the floor instead told a short window it could already
+    // see 470 pixels, so the content below that could not be scrolled
+    // to at all.
+    let viewport = (within.h - HEADING).max(1);
     let scroll = scroll.clamp(0, (content_height - viewport).max(0));
 
     let mut laid = Vec::with_capacity(rows.len());
@@ -785,7 +796,7 @@ pub fn layout(within: Size, rows: &[Row], scroll: i32) -> Layout {
     for row in rows {
         let height = row_height(row);
         let bounds = rect(content_x + PAD, y, (content_w - PAD * 2).max(1), height);
-        let (control, segments) = control_layout(&row.control, bounds);
+        let (control, segments) = control_layout(&row.control, bounds, !row.detail.is_empty());
         laid.push(RowLayout {
             row: bounds,
             control,
@@ -806,9 +817,23 @@ pub fn layout(within: Size, rows: &[Row], scroll: i32) -> Layout {
 
 /// Where a row's control sits inside it, right-aligned and vertically
 /// centred.
-fn control_layout(control: &Control, row: Rectangle) -> (Rectangle, Vec<Rectangle>) {
+fn control_layout(
+    control: &Control,
+    row: Rectangle,
+    detailed: bool,
+) -> (Rectangle, Vec<Rectangle>) {
     let right = row.loc.x + row.size.w;
-    let middle = row.loc.y + row.size.h / 2;
+    // A row with a description puts its control on the label's line
+    // rather than in the middle of the row, because the description
+    // runs the full width underneath it. Centring the control in the
+    // whole row would put it straight through that text — and
+    // keeping the text clear of a centred control was what squeezed
+    // every description into a narrow column and ellipsised it.
+    let middle = if detailed {
+        row.loc.y + LABEL_BAND / 2
+    } else {
+        row.loc.y + row.size.h / 2
+    };
     match control {
         Control::Toggle { .. } => (
             rect(right - TOGGLE_W, middle - TOGGLE_H / 2, TOGGLE_W, TOGGLE_H),
@@ -1471,6 +1496,43 @@ mod tests {
         }
     }
 
+    /// A window shorter than the layout's floor can still be
+    /// scrolled to the end of its content.
+    ///
+    /// Rows are laid out against a floored height so the page keeps
+    /// its shape, but the viewport is what is really on screen. Using
+    /// the floor for both told a 300-pixel window it could already
+    /// see 470 pixels, so the last 170 were unreachable: the wheel
+    /// simply did nothing.
+    #[test]
+    fn a_short_window_can_still_reach_the_bottom_of_its_page() {
+        let settings = Settings::default();
+        // The page with the most on it.
+        let rows = rows(&settings, Pane::Appearance, &empty());
+        let short = size(MIN_WIDTH, 300);
+
+        let at_rest = layout(short, &rows, 0);
+        assert!(
+            at_rest.content_height > 300 - HEADING,
+            "this page has to overflow a 300px window for the test to mean anything"
+        );
+
+        let scrolled = layout(short, &rows, 9999);
+        assert!(
+            scrolled.scroll > 0,
+            "a window shorter than the floor could not be scrolled at all"
+        );
+        // The end of the content comes up to the bottom of the real
+        // window, not the bottom of the floored one.
+        let reached = scrolled.content_height - scrolled.scroll;
+        assert_eq!(
+            reached,
+            300 - HEADING,
+            "scrolled to the end, {reached}px of content sat against a {}px viewport",
+            300 - HEADING,
+        );
+    }
+
     /// Scrolling past the end of a short page would show empty space below
     /// the last row and leave no way back.
     #[test]
@@ -1529,3 +1591,4 @@ mod tests {
         }
     }
 }
+

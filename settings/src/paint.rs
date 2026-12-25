@@ -259,7 +259,7 @@ fn paint_rows(
             bounds.loc.x
         };
         let label_y = if has_detail {
-            bounds.loc.y + 23
+            bounds.loc.y + 26
         } else {
             bounds.loc.y + bounds.size.h / 2 + (LABEL * 0.35) as i32
         };
@@ -287,7 +287,13 @@ fn paint_rows(
             .draw(canvas, text_x, label_y, &label, LABEL, palette.text);
 
         if has_detail {
-            let lines = fonts.regular.wrap(&row.detail, DETAIL, room);
+            // The description runs the full width of the row. The
+            // control sits on the label's line above it, so there is
+            // nothing to its right to run into — and confining it to
+            // the column left of the control is what cut sentences
+            // off after four words.
+            let wide = (bounds.loc.x + bounds.size.w - text_x - 24).max(80);
+            let lines = fonts.regular.wrap(&row.detail, DETAIL, wide);
             // Two lines fit in a detailed row. Past that the last one
             // shown is shortened, so a long sentence ends in an
             // ellipsis instead of simply stopping mid-word with the
@@ -295,14 +301,14 @@ fn paint_rows(
             for (index, line) in lines.iter().take(DETAIL_LINES).enumerate() {
                 let last_shown = index + 1 == DETAIL_LINES && lines.len() > DETAIL_LINES;
                 let line = if last_shown {
-                    fit(&mut fonts.regular, &format!("{line}\u{2026}"), DETAIL, room)
+                    fit(&mut fonts.regular, &format!("{line}\u{2026}"), DETAIL, wide)
                 } else {
                     line.clone()
                 };
                 fonts.regular.draw(
                     canvas,
                     text_x,
-                    label_y + 17 + index as i32 * 15,
+                    label_y + 18 + index as i32 * 15,
                     &line,
                     DETAIL,
                     palette.dim,
@@ -815,8 +821,12 @@ mod tests {
             // than about exact kerning.
             let x0 = laid.control.loc.x - 6;
             let x1 = laid.control.loc.x - 1;
-            let y0 = laid.row.loc.y + 2;
-            let y1 = laid.row.loc.y + laid.row.size.h - 2;
+            // Only beside the control itself. A described row runs
+            // its description the full width *below* the control, on
+            // purpose, so sweeping the whole row height here would
+            // report that deliberate text as an overrun.
+            let y0 = laid.control.loc.y;
+            let y1 = laid.control.loc.y + laid.control.size.h;
             for y in y0..y1 {
                 for x in x0..x1 {
                     let Some(pixel) = canvas.pixel(x, y) else {
@@ -831,6 +841,24 @@ mod tests {
                         "text reached ({x},{y}), {lift:.3} away from the page colour"
                     );
                 }
+            }
+
+            // And the description, which does run the full width,
+            // still has to stop before the bottom of its own row:
+            // the divider is drawn on that last line.
+            let bottom = laid.row.loc.y + laid.row.size.h - 1;
+            for x in laid.row.loc.x..laid.row.loc.x + laid.row.size.w {
+                let Some(pixel) = canvas.pixel(x, bottom - 1) else {
+                    continue;
+                };
+                let lift = (pixel.r - palette.content.r).abs()
+                    + (pixel.g - palette.content.g).abs()
+                    + (pixel.b - palette.content.b).abs();
+                assert!(
+                    lift < 0.12,
+                    "text reached the divider at ({x},{}), {lift:.3} away from the page colour",
+                    bottom - 1
+                );
             }
         }
     }
