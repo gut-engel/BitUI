@@ -651,6 +651,33 @@ renderer leaves the wallpaper behind it, so there is never a second
 copy. `malloc_trim` after decoding hands back what the decoder freed,
 which glibc otherwise keeps.
 
+Measured three runs each, idle, nested at 1280x800: the gradient is
+18 MB every time; the photograph is 22, 22 and 24. That last figure is
+one megabyte under the ceiling, which is tighter than it looks on a
+table.
+
+Decoding spikes and then gives the memory back. Peak RSS against
+settled RSS, by source file:
+
+| source image | peak RSS | settled RSS | settled OWN |
+|---|---|---|---|
+| none (gradient) | 218 MB | 218 MB | 18 MB |
+| 1920x1080 | 224 MB | 224 MB | 22 MB |
+| 3840x2160 | 257 MB | 224 MB | 22 MB |
+
+The steady state does not depend on how large the file is — both
+pictures were capped to the screen and held at 1280x720 — but the
+momentary cost of decoding does, by 33 MB for a 4K source.
+
+**Known limitation: this has not been measured on a large screen.**
+The cap is the largest screen attached, so a 4K monitor holds roughly
+four times the pixels: of the order of 12 to 16 MB for the picture
+rather than 3.7. A photograph on a 4K desktop will very likely exceed
+the 25 MB budget. The fix, when it matters, is to hold the picture at
+the resolution it is *displayed* at rather than its own, and to drop
+the per-screen cropping that currently requires keeping it whole. It
+is a real cost that has been accepted rather than solved.
+
 Inside the 25 MB own-memory ceiling. The 164 MB GPU figure is the driver, not
 BitUI: `libLLVM` alone is 67 MB and `libgallium` 13 MB, loaded because this is
 a dual-GPU machine and the EGL loader brings up Mesa for the second card

@@ -120,6 +120,11 @@ about four megabytes at 1080p. BitUI decodes it no larger than the
 biggest screen you have, paints it once, and then releases the decoded
 copy — measured, that is 22 MB against the 25 MB budget rather than 32.
 
+That measurement is on a 1280x800 screen. On a 4K monitor the picture
+is held at four times the pixels and will very likely go over the
+budget; it is a known limitation rather than a solved problem
+(ARCHITECTURE.md §11).
+
 ## Locking the screen
 
 `Super+L`, or **Lock Screen** in the menu, or over D-Bus:
