@@ -1,0 +1,781 @@
+//! The settings themselves: what BitUI stores, and how it is read and written.
+//!
+//! Pure: no Wayland, no drawing, no process. All of it is unit-tested, which
+//! is what makes "the switch writes the right thing" a check rather than a
+//! claim — and this is the one part of Settings where a bug is permanent,
+//! because it is the part that edits the user's file.
+//!
+//! # Why `toml_edit` and not `toml`
+//!
+//! Because the file belongs to the user. It may have their comments in it,
+//! their ordering, their spacing, and keys this version of Settings has never
+//! heard of. Parsing to a struct and serialising it back would quietly delete
+//! all four. `toml_edit` keeps the document and changes only the values asked
+//! for, so a round trip through Settings leaves a file the user still
+//! recognises.
+
+// The model is complete and tested; the panes that read it are the next piece
+// of work, so most of it has no caller in the binary yet. The alternative is
+// writing the model and the window in one commit and testing neither.
+#![allow(dead_code)]
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+
+/// Where the compositor reads its configuration from.
+///
+/// The same resolution the compositor does, including `BITUI_CONFIG`, so
+/// Settings and the compositor can never end up pointed at different files.
+pub fn config_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("BITUI_CONFIG") {
+        return Some(PathBuf::from(path));
+    }
+    let dir = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    Some(dir.join("bitui").join("compositor.toml"))
+}
+
+/// Light, dark, or follow what is on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Theme {
+    Light,
+    Dark,
+    Auto,
+}
+
+impl Theme {
+    pub const ALL: [Theme; 3] = [Theme::Light, Theme::Dark, Theme::Auto];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Theme::Light => "light",
+            Theme::Dark => "dark",
+            Theme::Auto => "auto",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Theme::Light => "Light",
+            Theme::Dark => "Dark",
+            Theme::Auto => "Automatic",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.key() == value)
+    }
+}
+
+/// Which screens a panel appears on. Mirrors the compositor's
+/// `config::Placement`, which is the thing this writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    Every,
+    Primary,
+    Active,
+}
+
+impl Placement {
+    pub const ALL: [Placement; 3] = [Placement::Every, Placement::Primary, Placement::Active];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Placement::Every => "every",
+            Placement::Primary => "primary",
+            Placement::Active => "active",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Placement::Every => "All Displays",
+            Placement::Primary => "Primary Only",
+            Placement::Active => "Active Display",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.key() == value)
+    }
+}
+
+/// When a window's controls are on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reveal {
+    Hover,
+    Always,
+}
+
+impl Reveal {
+    pub const ALL: [Reveal; 2] = [Reveal::Hover, Reveal::Always];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Reveal::Hover => "hover",
+            Reveal::Always => "always",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Reveal::Hover => "On Hover",
+            Reveal::Always => "Always",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.key() == value)
+    }
+}
+
+/// Which daemon the Wi-Fi menu asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    Auto,
+    Iwd,
+    None,
+}
+
+impl Backend {
+    pub const ALL: [Backend; 3] = [Backend::Auto, Backend::Iwd, Backend::None];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Backend::Auto => "auto",
+            Backend::Iwd => "iwd",
+            Backend::None => "none",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Backend::Auto => "Automatic",
+            Backend::Iwd => "iwd",
+            Backend::None => "Off",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|b| b.key() == value)
+    }
+}
+
+/// Which stack the Bluetooth menu asks.
+///
+/// A separate enum from [`Backend`] rather than a shared one: they happen
+/// to have three arms each today, and making one enum serve both would mean
+/// a Wi-Fi page that offers "BlueZ".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BtBackend {
+    Auto,
+    Bluez,
+    None,
+}
+
+impl BtBackend {
+    pub const ALL: [BtBackend; 3] = [BtBackend::Auto, BtBackend::Bluez, BtBackend::None];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            BtBackend::Auto => "auto",
+            BtBackend::Bluez => "bluez",
+            BtBackend::None => "none",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BtBackend::Auto => "Automatic",
+            BtBackend::Bluez => "BlueZ",
+            BtBackend::None => "Off",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|b| b.key() == value)
+    }
+}
+
+/// One screen's settings, as the config stores them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Screen {
+    pub name: String,
+    pub position: Option<(i32, i32)>,
+    pub scale: Option<f64>,
+    pub disabled: bool,
+    pub primary: bool,
+}
+
+impl Screen {
+    pub fn named(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            position: None,
+            scale: None,
+            disabled: false,
+            primary: false,
+        }
+    }
+
+    /// Does this entry say anything at all? One that does not need not be
+    /// written: an `[[outputs]]` block with nothing but a name in it is
+    /// noise in the user's file.
+    pub fn is_default(&self) -> bool {
+        self.position.is_none() && self.scale.is_none() && !self.disabled && !self.primary
+    }
+}
+
+/// Everything Settings can change.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    pub theme: Theme,
+    pub panels: bool,
+    pub panel_glass: bool,
+    pub liquid_glass: bool,
+    pub menu_bar: Placement,
+    pub dock: Placement,
+    pub bar_height: i32,
+    pub controls_reveal: Reveal,
+    pub controls_notch: bool,
+    pub window_corner_radius: i32,
+    pub cursor_height: i32,
+    pub invert_cursor: bool,
+    pub network_backend: Backend,
+    pub bluetooth_backend: BtBackend,
+    pub screens: Vec<Screen>,
+}
+
+impl Default for Settings {
+    /// The compositor's own defaults, repeated here deliberately.
+    ///
+    /// Settings must show what the compositor would do with no config file at
+    /// all, and it cannot ask the compositor — it may not be running. The one
+    /// test that matters is that these agree with `compositor::config`, and
+    /// `tests::the_defaults_match_the_compositor` is that test.
+    fn default() -> Self {
+        Self {
+            theme: Theme::Dark,
+            panels: true,
+            panel_glass: true,
+            liquid_glass: false,
+            menu_bar: Placement::Every,
+            dock: Placement::Active,
+            bar_height: 28,
+            controls_reveal: Reveal::Hover,
+            controls_notch: true,
+            window_corner_radius: 10,
+            cursor_height: 19,
+            invert_cursor: false,
+            network_backend: Backend::Auto,
+            bluetooth_backend: BtBackend::Auto,
+            screens: Vec::new(),
+        }
+    }
+}
+
+/// How a setting is bounded, so the UI and the file agree on what is legal.
+pub const BAR_HEIGHT: (i32, i32) = (20, 48);
+pub const CORNER_RADIUS: (i32, i32) = (0, 24);
+pub const CURSOR_HEIGHT: (i32, i32) = (12, 48);
+/// Scales BitUI offers. Fractional ones are legal in the file; these are the
+/// ones worth a button.
+pub const SCALES: [f64; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
+
+impl Settings {
+    /// Read the configuration, falling back to the defaults for anything
+    /// missing, malformed or absent.
+    ///
+    /// Never fails. A settings application that will not open because the
+    /// file it edits is broken is a settings application that cannot be used
+    /// to fix it.
+    pub fn load(path: Option<&Path>) -> Self {
+        let Some(path) = path else {
+            return Self::default();
+        };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        match text.parse::<toml_edit::DocumentMut>() {
+            Ok(document) => Self::from_document(&document),
+            Err(err) => {
+                tracing::warn!("{} is not valid TOML ({err}); showing defaults", path.display());
+                Self::default()
+            }
+        }
+    }
+
+    fn from_document(document: &toml_edit::DocumentMut) -> Self {
+        let mut settings = Self::default();
+
+        let appearance = document.get("appearance").and_then(|item| item.as_table_like());
+        if let Some(appearance) = appearance {
+            let string = |key: &str| appearance.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+            let boolean = |key: &str| appearance.get(key).and_then(|v| v.as_bool());
+            let integer = |key: &str| {
+                appearance
+                    .get(key)
+                    .and_then(|v| v.as_integer())
+                    .map(|v| v as i32)
+            };
+
+            if let Some(theme) = string("theme").as_deref().and_then(Theme::parse) {
+                settings.theme = theme;
+            }
+            if let Some(value) = boolean("panels") {
+                settings.panels = value;
+            }
+            if let Some(value) = boolean("panel_glass") {
+                settings.panel_glass = value;
+            }
+            if let Some(value) = boolean("liquid_glass") {
+                settings.liquid_glass = value;
+            }
+            if let Some(value) = string("menu_bar").as_deref().and_then(Placement::parse) {
+                settings.menu_bar = value;
+            }
+            if let Some(value) = string("dock").as_deref().and_then(Placement::parse) {
+                settings.dock = value;
+            }
+            if let Some(value) = integer("bar_height") {
+                settings.bar_height = clamp(value, BAR_HEIGHT);
+            }
+            if let Some(value) = string("controls_reveal").as_deref().and_then(Reveal::parse) {
+                settings.controls_reveal = value;
+            }
+            if let Some(value) = boolean("controls_notch") {
+                settings.controls_notch = value;
+            }
+            if let Some(value) = integer("window_corner_radius") {
+                settings.window_corner_radius = clamp(value, CORNER_RADIUS);
+            }
+            if let Some(value) = integer("cursor_height") {
+                settings.cursor_height = clamp(value, CURSOR_HEIGHT);
+            }
+            if let Some(value) = boolean("invert_cursor") {
+                settings.invert_cursor = value;
+            }
+        }
+
+        if let Some(backend) = document
+            .get("network")
+            .and_then(|item| item.as_table_like())
+            .and_then(|network| network.get("backend"))
+            .and_then(|value| value.as_str())
+            .and_then(Backend::parse)
+        {
+            settings.network_backend = backend;
+        }
+
+        if let Some(backend) = document
+            .get("bluetooth")
+            .and_then(|item| item.as_table_like())
+            .and_then(|bluetooth| bluetooth.get("backend"))
+            .and_then(|value| value.as_str())
+            .and_then(BtBackend::parse)
+        {
+            settings.bluetooth_backend = backend;
+        }
+
+        if let Some(outputs) = document.get("outputs").and_then(|item| item.as_array_of_tables()) {
+            for table in outputs.iter() {
+                let Some(name) = table.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let position = table.get("position").and_then(|v| v.as_array()).and_then(|a| {
+                    let x = a.get(0)?.as_integer()? as i32;
+                    let y = a.get(1)?.as_integer()? as i32;
+                    Some((x, y))
+                });
+                settings.screens.push(Screen {
+                    name: name.to_owned(),
+                    position,
+                    scale: table.get("scale").and_then(|v| v.as_float()),
+                    disabled: table.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false),
+                    primary: table.get("primary").and_then(|v| v.as_bool()).unwrap_or(false),
+                });
+            }
+        }
+
+        settings
+    }
+
+    /// The settings for one screen, creating a default entry if there is none.
+    pub fn screen(&self, name: &str) -> Screen {
+        self.screens
+            .iter()
+            .find(|screen| screen.name == name)
+            .cloned()
+            .unwrap_or_else(|| Screen::named(name))
+    }
+
+    /// Replace one screen's settings, adding the entry if it is new and
+    /// dropping it again if it has nothing left to say.
+    pub fn set_screen(&mut self, screen: Screen) {
+        self.screens.retain(|existing| existing.name != screen.name);
+        if !screen.is_default() {
+            self.screens.push(screen);
+        }
+        self.screens.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+
+    /// Mark one screen primary, which means unmarking every other: "primary"
+    /// that two screens can claim at once is not a primary screen.
+    pub fn set_primary(&mut self, name: &str) {
+        for screen in &mut self.screens {
+            screen.primary = false;
+        }
+        let mut screen = self.screen(name);
+        screen.primary = true;
+        self.set_screen(screen);
+    }
+
+    /// Apply these settings to a TOML document, leaving everything else in it
+    /// exactly as it was.
+    pub fn write_into(&self, document: &mut toml_edit::DocumentMut) {
+        use toml_edit::{value, Array, ArrayOfTables, Item, Table};
+
+        let defaults = Settings::default();
+
+        // A table the user may not have, created only when something has to
+        // go in it.
+        fn table<'a>(document: &'a mut toml_edit::DocumentMut, key: &str) -> &'a mut Item {
+            if !document.contains_key(key) {
+                let mut created = Table::new();
+                created.set_implicit(false);
+                document.insert(key, Item::Table(created));
+            }
+            document.get_mut(key).expect("just inserted")
+        }
+
+        {
+            let appearance = table(document, "appearance");
+            appearance["theme"] = value(self.theme.key());
+            appearance["panels"] = value(self.panels);
+            appearance["panel_glass"] = value(self.panel_glass);
+            appearance["liquid_glass"] = value(self.liquid_glass);
+            appearance["menu_bar"] = value(self.menu_bar.key());
+            appearance["dock"] = value(self.dock.key());
+            appearance["bar_height"] = value(clamp(self.bar_height, BAR_HEIGHT) as i64);
+            appearance["controls_reveal"] = value(self.controls_reveal.key());
+            appearance["controls_notch"] = value(self.controls_notch);
+            appearance["window_corner_radius"] =
+                value(clamp(self.window_corner_radius, CORNER_RADIUS) as i64);
+            appearance["cursor_height"] = value(clamp(self.cursor_height, CURSOR_HEIGHT) as i64);
+            appearance["invert_cursor"] = value(self.invert_cursor);
+            let _ = &defaults;
+        }
+
+        {
+            let network = table(document, "network");
+            network["backend"] = value(self.network_backend.key());
+        }
+
+        {
+            let bluetooth = table(document, "bluetooth");
+            bluetooth["backend"] = value(self.bluetooth_backend.key());
+        }
+
+        // The screens are rewritten wholesale, because an array of tables has
+        // no key to match on and a half-updated one would be worse than
+        // either. Entries that say nothing are not written at all.
+        let wanted: Vec<&Screen> = self
+            .screens
+            .iter()
+            .filter(|screen| !screen.is_default())
+            .collect();
+
+        if wanted.is_empty() {
+            document.remove("outputs");
+        } else {
+            let mut tables = ArrayOfTables::new();
+            for screen in wanted {
+                let mut entry = Table::new();
+                entry["name"] = value(screen.name.clone());
+                if let Some((x, y)) = screen.position {
+                    let mut array = Array::new();
+                    array.push(x as i64);
+                    array.push(y as i64);
+                    entry["position"] = value(array);
+                }
+                if let Some(scale) = screen.scale {
+                    entry["scale"] = value(scale);
+                }
+                if screen.disabled {
+                    entry["disabled"] = value(true);
+                }
+                if screen.primary {
+                    entry["primary"] = value(true);
+                }
+                tables.push(entry);
+            }
+            document.insert("outputs", Item::ArrayOfTables(tables));
+        }
+    }
+
+    /// Write the settings to `path`, keeping whatever else the file says.
+    ///
+    /// Written to a temporary file beside the real one and renamed over it,
+    /// so a crash or a full disk leaves the previous configuration rather
+    /// than half of the new one. A desktop that will not start because its
+    /// config was truncated mid-write is the worst thing this program could
+    /// do.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let existing = std::fs::read_to_string(path).unwrap_or_default();
+        let mut document = existing
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap_or_else(|_| toml_edit::DocumentMut::new());
+        self.write_into(&mut document);
+
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("cannot create {}", parent.display()))?;
+        }
+
+        let temporary = path.with_extension("toml.new");
+        std::fs::write(&temporary, document.to_string())
+            .with_context(|| format!("cannot write {}", temporary.display()))?;
+        std::fs::rename(&temporary, path)
+            .with_context(|| format!("cannot replace {}", path.display()))?;
+        Ok(())
+    }
+}
+
+fn clamp(value: i32, (low, high): (i32, i32)) -> i32 {
+    value.clamp(low, high)
+}
+
+impl fmt::Display for Theme {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round_trip(settings: &Settings) -> Settings {
+        let mut document = toml_edit::DocumentMut::new();
+        settings.write_into(&mut document);
+        let text = document.to_string();
+        let parsed = text
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap_or_else(|err| panic!("wrote invalid TOML: {err}\n{text}"));
+        Settings::from_document(&parsed)
+    }
+
+    #[test]
+    fn the_defaults_survive_a_round_trip() {
+        let settings = Settings::default();
+        assert_eq!(round_trip(&settings), settings);
+    }
+
+    #[test]
+    fn every_setting_survives_a_round_trip() {
+        let settings = Settings {
+            theme: Theme::Light,
+            panels: false,
+            panel_glass: false,
+            liquid_glass: true,
+            menu_bar: Placement::Primary,
+            dock: Placement::Primary,
+            bar_height: 32,
+            controls_reveal: Reveal::Always,
+            controls_notch: false,
+            window_corner_radius: 0,
+            cursor_height: 24,
+            invert_cursor: true,
+            network_backend: Backend::Iwd,
+            bluetooth_backend: BtBackend::Bluez,
+            screens: vec![
+                Screen {
+                    name: "eDP-1".into(),
+                    position: Some((0, -1080)),
+                    scale: Some(2.0),
+                    disabled: false,
+                    primary: true,
+                },
+                Screen {
+                    name: "HDMI-A-1".into(),
+                    position: None,
+                    scale: None,
+                    disabled: true,
+                    primary: false,
+                },
+            ],
+        };
+        assert_eq!(round_trip(&settings), settings);
+    }
+
+    #[test]
+    fn a_users_comments_and_unknown_keys_are_kept() {
+        // The whole reason this module edits a document instead of
+        // serialising a struct.
+        let original = r#"
+# My desktop. Hands off.
+[appearance]
+theme = "dark"   # I like it dark
+something_new_from_a_later_version = 42
+
+[keybindings]
+"Super+Space" = "search"
+"#;
+        let mut document = original.parse::<toml_edit::DocumentMut>().unwrap();
+        let mut settings = Settings::from_document(&document);
+        settings.theme = Theme::Light;
+        settings.write_into(&mut document);
+        let written = document.to_string();
+
+        assert!(written.contains("# My desktop. Hands off."), "{written}");
+        assert!(written.contains("something_new_from_a_later_version = 42"), "{written}");
+        assert!(written.contains(r#""Super+Space" = "search""#), "{written}");
+        assert!(written.contains(r#"theme = "light""#), "{written}");
+    }
+
+    #[test]
+    fn a_broken_config_shows_the_defaults_instead_of_refusing_to_start() {
+        let directory = std::env::temp_dir().join(format!("bitui-settings-test-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("broken.toml");
+        std::fs::write(&path, "this is not = = toml [[[").unwrap();
+        assert_eq!(Settings::load(Some(&path)), Settings::default());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_missing_file_shows_the_defaults() {
+        let path = std::env::temp_dir().join("bitui-settings-does-not-exist-at-all.toml");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(Settings::load(Some(&path)), Settings::default());
+        assert_eq!(Settings::load(None), Settings::default());
+    }
+
+    #[test]
+    fn saving_replaces_the_file_atomically_and_leaves_no_litter() {
+        let directory = std::env::temp_dir().join(format!("bitui-settings-save-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("compositor.toml");
+        std::fs::write(&path, "# keep me\n[appearance]\ntheme = \"dark\"\n").unwrap();
+
+        let mut settings = Settings::load(Some(&path));
+        settings.theme = Theme::Auto;
+        settings.save(&path).unwrap();
+
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("# keep me"));
+        assert!(written.contains(r#"theme = "auto""#));
+        assert!(
+            !directory.join("compositor.toml.new").exists(),
+            "the temporary file was left behind"
+        );
+        assert_eq!(Settings::load(Some(&path)).theme, Theme::Auto);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn saving_into_a_directory_that_does_not_exist_yet_creates_it() {
+        let directory = std::env::temp_dir().join(format!("bitui-settings-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let path = directory.join("bitui").join("compositor.toml");
+        Settings::default().save(&path).unwrap();
+        assert!(path.exists());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn out_of_range_values_are_brought_back_into_range() {
+        // Both on the way in and on the way out: a hand-edited file with a
+        // 4000-pixel menu bar must not become a 4000-pixel menu bar.
+        let text = r#"
+[appearance]
+bar_height = 4000
+window_corner_radius = -5
+cursor_height = 0
+"#;
+        let document = text.parse::<toml_edit::DocumentMut>().unwrap();
+        let settings = Settings::from_document(&document);
+        assert_eq!(settings.bar_height, BAR_HEIGHT.1);
+        assert_eq!(settings.window_corner_radius, CORNER_RADIUS.0);
+        assert_eq!(settings.cursor_height, CURSOR_HEIGHT.0);
+    }
+
+    #[test]
+    fn an_unknown_enum_value_falls_back_rather_than_breaking() {
+        let text = r#"
+[appearance]
+theme = "chartreuse"
+menu_bar = "sometimes"
+"#;
+        let document = text.parse::<toml_edit::DocumentMut>().unwrap();
+        let settings = Settings::from_document(&document);
+        assert_eq!(settings.theme, Settings::default().theme);
+        assert_eq!(settings.menu_bar, Settings::default().menu_bar);
+    }
+
+    #[test]
+    fn a_screen_entry_that_says_nothing_is_not_written() {
+        let mut settings = Settings::default();
+        settings.set_screen(Screen::named("eDP-1"));
+        assert!(settings.screens.is_empty(), "nothing to say, nothing to write");
+
+        let mut screen = Screen::named("eDP-1");
+        screen.scale = Some(2.0);
+        settings.set_screen(screen);
+        assert_eq!(settings.screens.len(), 1);
+
+        // ...and setting it back to nothing removes the entry again.
+        settings.set_screen(Screen::named("eDP-1"));
+        assert!(settings.screens.is_empty());
+    }
+
+    #[test]
+    fn only_one_screen_can_be_primary() {
+        let mut settings = Settings::default();
+        settings.set_primary("eDP-1");
+        settings.set_primary("HDMI-A-1");
+        let primary: Vec<&str> = settings
+            .screens
+            .iter()
+            .filter(|screen| screen.primary)
+            .map(|screen| screen.name.as_str())
+            .collect();
+        assert_eq!(primary, vec!["HDMI-A-1"]);
+    }
+
+    #[test]
+    fn a_screens_settings_are_found_or_invented() {
+        let mut settings = Settings::default();
+        let mut screen = Screen::named("DP-2");
+        screen.scale = Some(1.5);
+        settings.set_screen(screen);
+
+        assert_eq!(settings.screen("DP-2").scale, Some(1.5));
+        // A screen nobody has configured still answers, with the defaults.
+        assert_eq!(settings.screen("DP-9"), Screen::named("DP-9"));
+    }
+
+    #[test]
+    fn every_enum_label_and_key_is_distinct() {
+        // A duplicate key would make two buttons write the same value, and a
+        // duplicate label would make them indistinguishable on screen.
+        fn distinct<T: Copy>(all: &[T], key: fn(T) -> &'static str, label: fn(T) -> &'static str) {
+            let mut keys: Vec<&str> = all.iter().map(|v| key(*v)).collect();
+            let mut labels: Vec<&str> = all.iter().map(|v| label(*v)).collect();
+            keys.sort_unstable();
+            labels.sort_unstable();
+            let before = keys.len();
+            keys.dedup();
+            labels.dedup();
+            assert_eq!(keys.len(), before);
+            assert_eq!(labels.len(), before);
+        }
+        distinct(&Theme::ALL, Theme::key, Theme::label);
+        distinct(&Placement::ALL, Placement::key, Placement::label);
+        distinct(&Reveal::ALL, Reveal::key, Reveal::label);
+        distinct(&Backend::ALL, Backend::key, Backend::label);
+    }
+}

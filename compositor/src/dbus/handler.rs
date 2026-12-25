@@ -97,6 +97,21 @@ impl BitUiState {
                 tracing::info!("quit requested over D-Bus");
                 self.loop_signal.stop();
             }
+            Request::ReloadConfig { reply } => {
+                let _ = reply.send(self.reload_config());
+            }
+            Request::Terminal { open, reply } => {
+                // The terminal is an ordinary application now, so there
+                // is nothing here to close: closing its window is the
+                // window's business, like every other window's.
+                let answer = if open {
+                    self.open_terminal();
+                    Ok(())
+                } else {
+                    Err("the terminal is an ordinary window; close it like one".to_owned())
+                };
+                let _ = reply.send(answer);
+            }
             Request::Theme(reply) => {
                 let _ = reply.send(theme_name(self.config.appearance.theme).to_owned());
             }
@@ -166,6 +181,7 @@ impl BitUiState {
             "window" | "windows" => Item::Windows,
             "control-centre" | "control-center" => Item::Status(Module::Controls),
             "wifi" | "wi-fi" => Item::Status(Module::Wifi),
+            "bluetooth" | "bt" => Item::Status(Module::Bluetooth),
             "applications" | "launcher" => {
                 self.show_applications();
                 return Ok(());
@@ -244,8 +260,7 @@ impl BitUiState {
             confirm.surface.invalidate();
         }
         // The menu bar, the Dock and anything open out of them.
-        self.panels.bar_surface.invalidate();
-        self.panels.dock_surface.invalidate();
+        self.panels.invalidate();
         if let Some(open) = self.panels.open.as_mut() {
             open.surface.invalidate();
         }

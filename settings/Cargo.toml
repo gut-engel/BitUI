@@ -14,6 +14,17 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 zvariant = "5"
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
+# The user's config file is edited in place rather than re-serialised: it may
+# have their comments, their ordering and keys this version has never heard
+# of, and a round trip through `toml` would quietly delete all three.
+# Already in the tree as a dependency of `toml`, so this costs nothing new.
+toml_edit = "0.25"
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+# `#[cfg(test)]` is set only for the crate being tested, never for its
+# dependencies, so the canvas's own test helpers are behind a feature
+# instead. The compositor does the same thing for the same reason.
+bitui-draw = { path = "../draw", features = ["testing"] }

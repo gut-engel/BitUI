@@ -21,7 +21,7 @@ anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 xkbcommon = "0.8"
-rustix = { version = "0.38", features = ["process", "fs"] }
+rustix = { version = "0.38", features = ["process", "fs", "pty", "termios", "stdio"] }
 bitui-draw = { path = "../draw" }
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 zvariant = "5"
@@ -36,3 +36,11 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # font database is megabytes.
 png = { version = "0.18.1", default-features = false }
 resvg = { version = "0.45", default-features = false }
+vte = { version = "0.15.0", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# The same canvas, with its pixel read-back compiled in. Tests assert on the
+# pixels they painted — that is what makes "RED is the leftmost control" a
+# check rather than a claim — and the helpers that read them back live behind
+# this feature. A dev-dependency, so the shipping binary never carries them.
+bitui-draw = { path = "../draw", features = ["testing"] }

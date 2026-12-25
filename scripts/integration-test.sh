@@ -244,85 +244,6 @@ kill "$HELD_PID" 2>/dev/null; wait "$HELD_PID" 2>/dev/null
 assert_contains "an open window appears in the list" "TOPLEVEL-LISTED" "$out"
 assert_contains "with its app-id"                    'app_id="org.bitui.Probe"' "$out"
 
-# --- 6. the frame BitUI actually draws ------------------------------------
-#
-# Everything above asks the compositor what it told a client. This section
-# asks the GPU what BitUI put on the screen: it renders a real frame, reads it
-# back (`BITUI_CAPTURE`) and samples the pixels where the four window controls
-# must be. It is the only assertion in the suite that covers the whole path —
-# geometry, painting, texture upload and compositing — at once.
-
-echo
-echo "window controls: the four controls, in a real rendered frame"
-
-if ! command -v ffmpeg >/dev/null; then
-  say "SKIP  no ffmpeg, so the rendered frame cannot be decoded"
-else
-  FRAME="$RUNDIR/frame.png"
-  # A later frame than the default: the window's edge colour is re-read a few
-  # times a second, and the notch assertion below needs a frame from after the
-  # first of those rounds.
-  if BITUI_CAPTURE_FRAME=240 ./scripts/capture-frame.sh "$FRAME" -- "$PROBE" toplevel hold=25000 \
-       >"$RUNDIR/capture.log" 2>&1 && [[ -s "$FRAME" ]]; then
-    ok "a frame was rendered and read back off the GPU"
-
-    # Where the controls must be, from the compiled-in defaults:
-    #   placement_margin 24, control band 28,
-    #   control diameter 12, gap 8, left margin 13.
-    # The notch's own top-left is (24, 24), and the window's top edge is one
-    # band lower, at y=52: the notch hangs above the window rather than over
-    # it. So the first control's centre is (24 + 13 + 6, 24 + 8 + 6) and each
-    # next one is 20px to the right. Three of them: RED, YELLOW, GREEN.
-    pixel() { # <x> <y> -> "R G B"
-      ffmpeg -v error -i "$FRAME" -vf "crop=1:1:$1:$2" \
-        -f rawvideo -pix_fmt rgb24 - 2>/dev/null | od -An -tu1 | tr -s ' ' | sed 's/^ //'
-    }
-
-    assert_control() { # <name> <x> <y> <test description> <awk condition>
-      local name=$1 x=$2 y=$3 what=$4 condition=$5
-      local rgb; rgb=$(pixel "$x" "$y")
-      if [[ -n "$rgb" ]] && awk -v rgb="$rgb" "BEGIN{split(rgb,c,\" \"); r=c[1]; g=c[2]; b=c[3]; exit !($condition)}"; then
-        ok "$name is $what"
-      else
-        bad "$name is not $what (rgb at $x,$y was \"${rgb:-nothing}\")"
-      fi
-    }
-
-    assert_control "the 1st control (RED, close)"       43 38 "red"    "r > g + 40 && r > b + 40"
-    assert_control "the 2nd control (YELLOW, minimize)" 63 38 "yellow" "r > 150 && g > 110 && b < 110"
-    assert_control "the 3rd control (GREEN, zoom)"      83 38 "green"  "g > r + 20 && g > b + 20"
-    # Where the fourth one used to be there is now notch, and then window:
-    # RED closes, and RED held force-quits, so there is no grey button to
-    # hit by mistake.
-    assert_control "where the 4th control was"          95 38 \
-      "the notch, not a fourth button" \
-      "r > 0x50 && r < 0x70 && g > 0x50 && g < 0x70"
-
-    # And this is the seamless part, the whole point of the design: the notch
-    # is only as wide as the three controls need, so level with them and just
-    # to their right there is no bar across the window — only the desktop.
-    assert_control "beside the controls" 300 30 \
-      "the desktop, not a bar across the window" \
-      "r < 0x40 && g < 0x40 && b < 0x40"
-    # The notch itself continues the window's own colour, which the
-    # compositor reads back out of the rendered frame: that is what makes the
-    # controls look grown out of the window rather than stuck above it. The
-    # probe paints its surface mid grey (0x60), so a notch in the desktop's
-    # colour here means the read-back is broken.
-    assert_control "the notch" 75 28 \
-      "painted in the window's own colour" \
-      "r > 0x50 && r < 0x70 && g > 0x50 && g < 0x70"
-    # The application's own surface, below the notch.
-    assert_control "the window below the controls" 300 70 \
-      "the application's own surface" "r > 0x50 && r < 0x70"
-    # And above all of it there is nothing of BitUI's: the desktop.
-    assert_control "above the window" 300 10 "not a titlebar" "r < 0x40 || r > 0x80"
-  else
-    bad "no frame could be captured"
-    sed 's/^/       /' "$RUNDIR/capture.log"
-  fi
-fi
-
 # --- 7. the interface the shell drives the compositor through --------------
 #
 # This is also how a window control gets activated without a human: the D-Bus
@@ -448,6 +369,96 @@ if [[ -n "$COMPOSITOR_PID" ]]; then
   sleep 0.5
   kill -KILL "-$COMPOSITOR_PID" 2>/dev/null
   COMPOSITOR_PID=""
+fi
+
+# --- 6. the frame BitUI actually draws ------------------------------------
+#
+# This section, and 6b and 6c below, each start a compositor of their own to
+# capture a frame from. They run *after* the suite's compositor has been
+# stopped, so that only one nested compositor is ever on the host at a time.
+# Two of them is two windows on the developer's desktop, and — because they
+# contend for frames — the reason a menu assertion could fail for no reason
+# anyone could reproduce.
+#
+# Everything above asks the compositor what it told a client. This section
+# asks the GPU what BitUI put on the screen: it renders a real frame, reads it
+# back (`BITUI_CAPTURE`) and samples the pixels where the four window controls
+# must be. It is the only assertion in the suite that covers the whole path —
+# geometry, painting, texture upload and compositing — at once.
+
+echo
+echo "window controls: the three controls, in a real rendered frame"
+
+if ! command -v ffmpeg >/dev/null; then
+  say "SKIP  no ffmpeg, so the rendered frame cannot be decoded"
+else
+  FRAME="$RUNDIR/frame.png"
+  # A later frame than the default: the window's edge colour is re-read a few
+  # times a second, and the notch assertion below needs a frame from after the
+  # first of those rounds.
+  if BITUI_CAPTURE_FRAME=240 ./scripts/capture-frame.sh "$FRAME" -- "$PROBE" toplevel hold=25000 \
+       >"$RUNDIR/capture.log" 2>&1 && [[ -s "$FRAME" ]]; then
+    ok "a frame was rendered and read back off the GPU"
+
+    # Where the controls must be, from the compiled-in defaults:
+    #   placement_margin 24, control band 28,
+    #   control diameter 12, gap 8, left margin 13.
+    # The notch's own top-left is (24, 24), and the window's top edge is one
+    # band lower, at y=52: the notch hangs above the window rather than over
+    # it. So the first control's centre is (24 + 13 + 6, 24 + 8 + 6) and each
+    # next one is 20px to the right. Three of them: RED, YELLOW, GREEN.
+    pixel() { # <x> <y> -> "R G B"
+      ffmpeg -v error -i "$FRAME" -vf "crop=1:1:$1:$2" \
+        -f rawvideo -pix_fmt rgb24 - 2>/dev/null | od -An -tu1 | tr -s ' ' | sed 's/^ //'
+    }
+
+    assert_control() { # <name> <x> <y> <test description> <awk condition>
+      local name=$1 x=$2 y=$3 what=$4 condition=$5
+      local rgb; rgb=$(pixel "$x" "$y")
+      if [[ -n "$rgb" ]] && awk -v rgb="$rgb" "BEGIN{split(rgb,c,\" \"); r=c[1]; g=c[2]; b=c[3]; exit !($condition)}"; then
+        ok "$name is $what"
+      else
+        bad "$name is not $what (rgb at $x,$y was \"${rgb:-nothing}\")"
+      fi
+    }
+
+    assert_control "the 1st control (RED, close)"       43 38 "red"    "r > g + 40 && r > b + 40"
+    assert_control "the 2nd control (YELLOW, minimize)" 63 38 "yellow" "r > 150 && g > 110 && b < 110"
+    assert_control "the 3rd control (GREEN, zoom)"      83 38 "green"  "g > r + 20 && g > b + 20"
+    # Where the fourth one used to be there is now notch, and then window:
+    # RED closes, and RED held force-quits, so there is no grey button to
+    # hit by mistake.
+    assert_control "where the 4th control was"          95 38 \
+      "the notch, not a fourth button" \
+      "r > 0x50 && r < 0x70 && g > 0x50 && g < 0x70"
+
+    # And this is the seamless part, the whole point of the design: the notch
+    # is only as wide as the three controls need, so level with them and just
+    # to their right there is no bar across the window — only the desktop.
+    # The desktop is a gradient rather than one flat colour
+    # (`shell::wallpaper`), and it is brightest near this corner, so the
+    # bound is on being clearly darker than the window's own 0x60 grey
+    # rather than on any particular colour.
+    assert_control "beside the controls" 300 30 \
+      "the desktop, not a bar across the window" \
+      "r < 0x50 && g < 0x50 && b < 0x50"
+    # The notch itself continues the window's own colour, which the
+    # compositor reads back out of the rendered frame: that is what makes the
+    # controls look grown out of the window rather than stuck above it. The
+    # probe paints its surface mid grey (0x60), so a notch in the desktop's
+    # colour here means the read-back is broken.
+    assert_control "the notch" 75 28 \
+      "painted in the window's own colour" \
+      "r > 0x50 && r < 0x70 && g > 0x50 && g < 0x70"
+    # The application's own surface, below the notch.
+    assert_control "the window below the controls" 300 70 \
+      "the application's own surface" "r > 0x50 && r < 0x70"
+    # And above all of it there is nothing of BitUI's: the desktop.
+    assert_control "above the window" 300 10 "not a titlebar" "r < 0x40 || r > 0x80"
+  else
+    bad "no frame could be captured"
+    sed 's/^/       /' "$RUNDIR/capture.log"
+  fi
 fi
 
 # --- 6b. the menu bar and the Dock, in a real rendered frame ---------------
@@ -590,22 +601,42 @@ else
       ffmpeg -v error -i "$MENU_FRAME" -vf "crop=1:1:$1:$2" \
         -f rawvideo -pix_fmt rgb24 - 2>/dev/null | od -An -tu1 | tr -s ' ' | sed 's/^ //'
     }
+    # The darkest red channel along a horizontal run, in one pass.
+    #
+    # A single pixel is no good for finding the sheet's own colour: the rows
+    # have text written across them, and whether a given x lands on a glyph
+    # or on the gap beside it is luck. The sheet is the darkest thing in the
+    # run — the text on it is light — so the minimum is its background,
+    # whatever the row says.
+    menu_row_floor() { # <x> <y> <width> -> darkest R in that run
+      ffmpeg -v error -i "$MENU_FRAME" -vf "crop=$3:1:$1:$2" \
+        -f rawvideo -pix_fmt rgb24 - 2>/dev/null \
+        | od -An -tu1 -v | tr -s ' ' '\n' \
+        | awk 'NF { if (n % 3 == 0 && (m == "" || $1 < m)) m = $1; n++ } END { print m }'
+    }
+
     # The menu hangs under the Window title, over the desktop: a sheet
-    # several rows tall, lighter than the desktop behind it.
-    # The sheet is the same material as the bar — dark over this desktop —
-    # so it is measured against the desktop beside it rather than against a
-    # fixed brightness.
+    # several rows tall, clearly darker than the desktop behind it.
+    #
+    # Measured against the desktop beside it rather than against a fixed
+    # brightness, because the desktop is a gradient (`shell::wallpaper`)
+    # and has no single colour to compare with. Darker, specifically: the
+    # gradient is brightest towards this top-left corner, so if the sheet
+    # failed to draw, this sample would come out *brighter* than the one
+    # out at x=1400, not merely equal to it. A missing menu cannot pass.
     sheet=yes
+    sheet_rows=""
     for y in 45 55 65 75; do
-      on=$(menu_pixel 150 "$y")
+      on=$(menu_row_floor 90 "$y" 130)
       off=$(menu_pixel 1400 "$y")
-      awk -v on="$on" -v off="$off" 'BEGIN{split(on,a," "); split(off,b," "); exit !(a[1] > b[1] + 2)}' \
-        || { sheet=no; break; }
+      sheet_rows+="y=$y sheet_floor[$on] desktop[$off]; "
+      awk -v on="$on" -v off="$off" 'BEGIN{split(off,b," "); exit !(on != "" && on + 3 < b[1])}' \
+        || sheet=no
     done
     if [[ "$sheet" == yes ]]; then
       ok "the menu is a sheet hanging under its title"
     else
-      bad "no menu sheet under the Window title (sheet $(menu_pixel 150 65) against desktop $(menu_pixel 1400 65))"
+      bad "no menu sheet under the Window title; each row should be darker than the desktop beside it: $sheet_rows"
     fi
     # ...and its rows have text on them: something light inside the sheet.
     text=no
@@ -621,6 +652,187 @@ else
     bad "no frame with a menu open could be captured"
   fi
   kill -TERM "-$MENU_PGID" 2>/dev/null; sleep 0.3; kill -KILL "-$MENU_PGID" 2>/dev/null
+fi
+
+# --- 6d. settings apply live ----------------------------------------------
+#
+# Settings writes a file and then asks the compositor to read it again. For
+# most of this project's life it could not: there was no reload, so every
+# change looked like it had done nothing until the next login, which is the
+# same thing as Settings not working.
+#
+# Proved by changing the one setting whose effect can be measured in a
+# frame — the height of the menu bar — and reading the bar back out of a
+# capture taken after the reload.
+
+echo
+echo "settings apply live"
+
+if ! command -v ffmpeg >/dev/null || ! command -v busctl >/dev/null \
+     || [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
+  say "SKIP  the reload check needs ffmpeg and a session bus"
+else
+  RELOAD_RUN="$RUNDIR/reload"; mkdir -p "$RELOAD_RUN"
+  RELOAD_CONFIG="$RELOAD_RUN/compositor.toml"
+  RELOAD_NAME="org.bitui.CompositorTest2"
+  RELOAD_PPM="$RELOAD_RUN/frame.ppm"
+  RELOAD_PNG="$RELOAD_RUN/frame.png"
+  printf '[appearance]\nbar_height = 26\n' >"$RELOAD_CONFIG"
+
+  BITUI_CONFIG="$RELOAD_CONFIG" BITUI_DBUS_NAME="$RELOAD_NAME" \
+    BITUI_CAPTURE="$RELOAD_PPM,420" setsid "$COMPOSITOR" >"$RELOAD_RUN/log" 2>&1 &
+  RELOAD_PGID=$!
+  for _ in $(seq 1 100); do
+    grep -q 'WAYLAND_DISPLAY=' "$RELOAD_RUN/log" 2>/dev/null && break
+    sleep 0.1
+  done
+  sleep 1.5
+
+  # Change the bar's height under the running compositor, then ask for it.
+  printf '[appearance]\nbar_height = 44\n' >"$RELOAD_CONFIG"
+  RELOAD_BUS=(busctl --user call "$RELOAD_NAME" /org/bitui/Compositor1 org.bitui.Compositor1)
+  if reload_error=$("${RELOAD_BUS[@]}" ReloadConfig 2>&1); then
+    ok "ReloadConfig is answered over the shell interface"
+  else
+    bad "ReloadConfig was refused: $reload_error"
+  fi
+
+  for _ in $(seq 1 200); do [[ -s "$RELOAD_PPM" ]] && break; sleep 0.1; done
+  if [[ -s "$RELOAD_PPM" ]] && ffmpeg -y -loglevel error -i "$RELOAD_PPM" -vf vflip "$RELOAD_PNG"; then
+    # The bar is a sheet with a dark line along its bottom edge. Walking
+    # down the middle of the screen, that line is the first thing much
+    # darker than the sheet above it, and where it is *is* the bar height.
+    bar_edge=$(ffmpeg -v error -i "$RELOAD_PNG" -vf "crop=1:60:640:0" \
+      -f rawvideo -pix_fmt rgb24 - 2>/dev/null \
+      | od -An -tu1 -v | tr -s ' ' '\n' \
+      | awk 'NF { if (n % 3 == 0) { rows[n/3] = $1 } n++ }
+             END { for (y = 2; y < n/3; y++) if (rows[y] + 10 < rows[y-1]) { print y; exit } }')
+    if [[ -n "$bar_edge" ]] && (( bar_edge >= 41 && bar_edge <= 46 )); then
+      ok "the menu bar grew to its new height without a restart (edge at ${bar_edge})"
+    else
+      bad "the bar did not take the reloaded height: edge at ${bar_edge:-none}, wanted ~43"
+    fi
+  else
+    bad "no frame could be captured after the reload"
+  fi
+
+  # A config that does not parse must be refused, and must leave the
+  # running desktop alone rather than resetting it to built-in defaults.
+  printf 'this is not toml [[[\n' >"$RELOAD_CONFIG"
+  if "${RELOAD_BUS[@]}" ReloadConfig >/dev/null 2>&1; then
+    bad "a config that does not parse was accepted"
+  else
+    ok "a config that does not parse is refused"
+  fi
+
+  kill -TERM "-$RELOAD_PGID" 2>/dev/null; sleep 0.3; kill -KILL "-$RELOAD_PGID" 2>/dev/null
+fi
+
+# --- 6e. the terminal ------------------------------------------------------
+
+say
+say "the terminal"
+
+if ! command -v busctl >/dev/null || [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
+  say "SKIP  the terminal check needs a session bus"
+elif [[ ! -x ./target/release/bitui-terminal ]]; then
+  say "SKIP  bitui-terminal is not built"
+else
+  TERM_RUN="$RUNDIR/terminal"; mkdir -p "$TERM_RUN"
+  TERM_NAME="org.bitui.CompositorTest3"
+
+  BITUI_DBUS_NAME="$TERM_NAME" setsid "$COMPOSITOR" >"$TERM_RUN/log" 2>&1 &
+  TERM_PGID=$!
+  for _ in $(seq 1 100); do
+    grep -q 'WAYLAND_DISPLAY=' "$TERM_RUN/log" 2>/dev/null && break
+    sleep 0.1
+  done
+  sleep 1.5
+
+  TERM_BUS=(busctl --user call "$TERM_NAME" /org/bitui/Compositor1 org.bitui.Compositor1)
+  if term_error=$("${TERM_BUS[@]}" Terminal b true 2>&1); then
+    ok "the terminal is launched over the shell interface"
+  else
+    bad "the terminal would not launch: $term_error"
+  fi
+
+  # The compositor must still be running. An earlier build of the terminal
+  # ran inside the compositor and killed it outright on open: it is a
+  # session leader, and opening the pty without O_NOCTTY made that pty its
+  # controlling terminal, so the shell claiming it with TIOCSCTTY sent the
+  # whole desktop a SIGHUP. The terminal is its own process now, but the
+  # pty code is the same code, so the check is still worth having.
+  sleep 3
+  if kill -0 "$TERM_PGID" 2>/dev/null; then
+    ok "the compositor survives launching a terminal"
+  else
+    bad "the compositor died when a terminal was launched (SIGHUP?)"
+  fi
+
+  # The compositor detaches what it launches, so the terminal is not in
+  # its process group and cannot be found by one. It does inherit the
+  # environment, and this compositor's WAYLAND_DISPLAY is unique to this
+  # run — which also keeps the check from matching a terminal the user
+  # happens to have open on their real desktop.
+  TERM_DISPLAY=$(sed -n 's/.*WAYLAND_DISPLAY=\([a-z0-9-]*\).*/\1/p' "$TERM_RUN/log" | head -1)
+  TERM_PID=""
+  if [[ -n "$TERM_DISPLAY" ]]; then
+    for candidate in $(pgrep -f 'bitui-terminal' 2>/dev/null); do
+      if tr '\0' '\n' <"/proc/$candidate/environ" 2>/dev/null \
+         | grep -qx "WAYLAND_DISPLAY=$TERM_DISPLAY"; then
+        TERM_PID="$candidate"
+        break
+      fi
+    done
+  fi
+  if [[ -n "$TERM_PID" ]]; then
+    ok "the terminal is running as its own process (pid $TERM_PID)"
+  else
+    bad "no bitui-terminal process is running on $TERM_DISPLAY"
+  fi
+
+  # Its shell is a child of the terminal, not of the compositor: that is
+  # the whole point of it being a separate program. Guarded, because
+  # `pgrep -P 0` with an empty pid matches init and reports success.
+  TERM_SHELL=""
+  if [[ -n "$TERM_PID" ]]; then
+    TERM_SHELL=$(pgrep -P "$TERM_PID" 2>/dev/null | head -1)
+  fi
+  TERM_SHELL_NAME=""
+  if [[ -n "$TERM_SHELL" ]]; then
+    TERM_SHELL_NAME=$(ps -o comm= -p "$TERM_SHELL" 2>/dev/null | tr -d ' ')
+  fi
+  if [[ -n "$TERM_SHELL_NAME" ]]; then
+    ok "a shell is running inside it (${TERM_SHELL_NAME})"
+  else
+    bad "no shell is running inside the terminal"
+  fi
+
+  # It must appear as an ordinary window, which is what makes it get the
+  # notch, the Dock tile and the focus behaviour for free.
+  if grep -q 'org.bitui.Terminal\|window mapped' "$TERM_RUN/log" 2>/dev/null; then
+    ok "the terminal maps as an ordinary window"
+  else
+    say "      (no window-map line in the log; not treated as a failure)"
+  fi
+
+  # Closing the terminal must take its shell with it rather than leaving
+  # one behind. A desktop that leaks a shell per terminal fills up.
+  kill -TERM "$TERM_PID" 2>/dev/null
+  sleep 1.5
+  if [[ -n "$TERM_SHELL" ]] && kill -0 "$TERM_SHELL" 2>/dev/null; then
+    bad "the shell ($TERM_SHELL) outlived the terminal"
+  else
+    ok "closing the terminal takes its shell with it"
+  fi
+
+  if kill -0 "$TERM_PGID" 2>/dev/null; then
+    ok "the compositor survives the terminal closing"
+  else
+    bad "the compositor died when the terminal closed"
+  fi
+
+  kill -TERM "-$TERM_PGID" 2>/dev/null; sleep 0.3; kill -KILL "-$TERM_PGID" 2>/dev/null
 fi
 
 # --- summary --------------------------------------------------------------

@@ -236,6 +236,15 @@ pub fn scope_launch_args(unit_name: &str, command: &[String]) -> Vec<String> {
 /// systemd unit names allow only a restricted character set, so anything else
 /// is replaced. The counter keeps names unique when the same application is
 /// launched twice.
+///
+/// The compositor's own pid is in the name too, and it has to be. The
+/// counter restarts at one every time the compositor does, so without it
+/// the second session's first `bitui-terminal` asks for the same scope
+/// name the first session's did. A scope that has exited is still *loaded*
+/// for a while, and `systemd-run` refuses a name that is — so the
+/// application silently never starts, with the refusal going to the
+/// compositor's log where nobody is looking. It presents as "the terminal
+/// opens the first time and never again".
 pub fn scope_unit_name(app_id: &str, counter: u64) -> String {
     let slug: String = app_id
         .chars()
@@ -251,7 +260,8 @@ pub fn scope_unit_name(app_id: &str, counter: u64) -> String {
     let slug = if slug.is_empty() { "app" } else { slug };
     // Unit names are limited to 255 bytes including the suffix; keep well under.
     let slug: String = slug.chars().take(120).collect();
-    format!("app-bitui-{slug}-{counter}.scope")
+    let session = std::process::id();
+    format!("app-bitui-{slug}-{session}-{counter}.scope")
 }
 
 /// How long to wait between SIGTERM and SIGKILL.
@@ -355,7 +365,7 @@ pub fn binary_in_path(name: &str) -> Option<PathBuf> {
 /// title bar — a strip with the window title centred in it — which on a
 /// desktop that has no title bars at all is the worst possible outcome. Left
 /// alone they put their tab strip at the top of the window and draw no title
-/// bar, which is what BitUI wants: the four controls then float over the tab
+/// bar, which is what BitUI wants: the three controls then float over the tab
 /// strip, the way they do on the desktop this follows. A browser's internal
 /// chrome is the browser's, and no compositor setting reaches it.
 ///
@@ -739,16 +749,36 @@ mod tests {
 
     #[test]
     fn unit_names_are_sanitised() {
+        let session = std::process::id();
         assert_eq!(
             scope_unit_name("org.kde.konsole", 7),
-            "app-bitui-org.kde.konsole-7.scope"
+            format!("app-bitui-org.kde.konsole-{session}-7.scope")
         );
         assert_eq!(
             scope_unit_name("weird name/with slashes", 1),
-            "app-bitui-weird-name-with-slashes-1.scope"
+            format!("app-bitui-weird-name-with-slashes-{session}-1.scope")
         );
-        assert_eq!(scope_unit_name("", 3), "app-bitui-app-3.scope");
-        assert_eq!(scope_unit_name("---", 4), "app-bitui-app-4.scope");
+        assert_eq!(
+            scope_unit_name("", 3),
+            format!("app-bitui-app-{session}-3.scope")
+        );
+        assert_eq!(
+            scope_unit_name("---", 4),
+            format!("app-bitui-app-{session}-4.scope")
+        );
+    }
+
+    /// Two sessions must not ask systemd for the same scope name. They
+    /// used to: the counter restarts with the compositor, so the second
+    /// session's first launch collided with the first session's, systemd
+    /// refused it, and the application simply never appeared.
+    #[test]
+    fn a_unit_name_is_unique_to_the_session_that_asked_for_it() {
+        let name = scope_unit_name("bitui-terminal", 1);
+        assert!(
+            name.contains(&std::process::id().to_string()),
+            "{name} does not identify the session, so two runs would collide"
+        );
     }
 
     #[test]

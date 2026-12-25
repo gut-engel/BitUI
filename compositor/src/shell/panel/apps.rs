@@ -237,12 +237,55 @@ pub fn strip_field_codes(exec: &str) -> String {
 // --- icons ----------------------------------------------------------------
 
 /// A decoded icon: straight RGBA, ready to be composited.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Icon {
     pub size: i32,
     /// `size * size` pixels, RGBA8888, not premultiplied.
     pub pixels: Vec<u8>,
+    /// How much of the square the artwork actually covers, 0 to 1.
+    ///
+    /// Decides how the icon is drawn. Artwork that fills its square is an
+    /// application icon already and is simply cut to the Dock's shape.
+    /// A sparse one is a glyph — most of the icons on a Linux desktop are
+    /// — and gets a plate behind it, because a bare symbol floating in the
+    /// Dock next to full-bleed icons looks like a mistake.
+    pub coverage: f32,
+    /// The artwork's own average colour, which is what the plate behind a
+    /// sparse glyph is tinted with, so the result still looks like that
+    /// application rather than like a grey box.
+    pub tint: (u8, u8, u8),
 }
+
+/// Measure how much of the square an icon covers, and its average colour.
+///
+/// Coverage is the mean alpha rather than the fraction of non-transparent
+/// pixels: a large soft shadow should not count as "fills the square".
+pub fn survey(pixels: &[u8]) -> (f32, (u8, u8, u8)) {
+    let mut alpha_total: u64 = 0;
+    let mut sums = [0u64; 3];
+    let count = (pixels.len() / 4).max(1);
+    for pixel in pixels.chunks_exact(4) {
+        let alpha = pixel[3] as u64;
+        alpha_total += alpha;
+        for channel in 0..3 {
+            sums[channel] += pixel[channel] as u64 * alpha;
+        }
+    }
+    let weight = alpha_total.max(1);
+    let tint = (
+        (sums[0] / weight) as u8,
+        (sums[1] / weight) as u8,
+        (sums[2] / weight) as u8,
+    );
+    (alpha_total as f32 / (count as f32 * 255.0), tint)
+}
+
+/// Above this, the artwork is treated as a finished application icon and
+/// only cut to shape. Below it, a plate is drawn behind it.
+///
+/// A real app icon reaches its own edges, so it measures near 1. A glyph
+/// on transparency — a cog, an envelope — rarely passes a half.
+pub const FILLS_THE_SQUARE: f32 = 0.82;
 
 /// Icons, decoded once and kept.
 #[derive(Debug, Default)]
@@ -449,12 +492,30 @@ fn decode_svg(path: &Path, size: i32) -> Option<Icon> {
     for pixel in pixels.chunks_exact_mut(4) {
         let alpha = pixel[3];
         if alpha != 0 && alpha != 255 {
-            for channel in 0..3 {
-                pixel[channel] = ((pixel[channel] as u32 * 255) / alpha as u32).min(255) as u8;
+            for channel in &mut pixel[..3] {
+                *channel = ((*channel as u32 * 255) / alpha as u32).min(255) as u8;
             }
         }
     }
-    Some(Icon { size, pixels })
+    let (coverage, tint) = survey(&pixels);
+    Some(Icon {
+        size,
+        pixels,
+        coverage,
+        tint,
+    })
+}
+
+/// Resample a square RGBA image to another square size.
+///
+/// Used to inset a sparse glyph inside its plate. Shares [`scale`]'s
+/// box-sampling, and returns the pixels rather than an [`Icon`] because
+/// the caller is drawing, not caching.
+pub fn resample(pixels: &[u8], from: i32, to: i32) -> Vec<u8> {
+    if from <= 0 || to <= 0 || pixels.len() < (from * from * 4) as usize {
+        return Vec::new();
+    }
+    scale(pixels, from, from, to).pixels
 }
 
 /// Box-sample an RGBA image to a square of `size`.
@@ -464,9 +525,12 @@ fn decode_svg(path: &Path, size: i32) -> Option<Icon> {
 /// and cheaper than sampling four of them.
 fn scale(rgba: &[u8], width: i32, height: i32, size: i32) -> Icon {
     if width == size && height == size {
+        let (coverage, tint) = survey(rgba);
         return Icon {
             size,
             pixels: rgba.to_vec(),
+            coverage,
+            tint,
         };
     }
     let mut out = vec![0u8; (size * size * 4) as usize];
@@ -499,7 +563,13 @@ fn scale(rgba: &[u8], width: i32, height: i32, size: i32) -> Icon {
             out[index + 3] = (sums[3] / count.max(1)) as u8;
         }
     }
-    Icon { size, pixels: out }
+    let (coverage, tint) = survey(&out);
+    Icon {
+        size,
+        pixels: out,
+        coverage,
+        tint,
+    }
 }
 
 #[cfg(test)]
@@ -567,8 +637,7 @@ Exec=ghostty --new-window
 
     #[test]
     fn a_window_finds_the_application_it_belongs_to() {
-        let mut apps = Apps::default();
-        apps.entries = vec![
+        let entries = vec![
             App {
                 name: "Konsole".into(),
                 icon: Some("utilities-terminal".into()),
@@ -586,6 +655,10 @@ Exec=ghostty --new-window
                 wm_class: Some("Spotify".into()),
             },
         ];
+        let apps = Apps {
+            entries,
+            ..Default::default()
+        };
         // The window's own id, whatever case it arrives in.
         assert_eq!(apps.icon_for_window("org.kde.konsole"), Some("utilities-terminal"));
         assert_eq!(apps.icon_for_window("org.kde.Konsole"), Some("utilities-terminal"));
@@ -598,8 +671,7 @@ Exec=ghostty --new-window
 
     #[test]
     fn the_index_is_sorted_by_name_and_searchable() {
-        let mut apps = Apps::default();
-        apps.entries = vec![
+        let entries = vec![
             App {
                 name: "Zed".into(),
                 icon: None,
@@ -617,6 +689,10 @@ Exec=ghostty --new-window
                 wm_class: None,
             },
         ];
+        let mut apps = Apps {
+            entries,
+            ..Default::default()
+        };
         apps.entries.sort_by_key(|app| app.name.to_lowercase());
         assert_eq!(apps.entries[0].name, "aerc");
         assert_eq!(apps.matching("ze").len(), 1);

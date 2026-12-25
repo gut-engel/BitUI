@@ -63,9 +63,6 @@ impl<K: PartialEq + Clone> Painted<K> {
         self.painted.as_ref()
     }
 
-    /// Repaint if `key` differs from what is already in the buffer, or if the
-    /// size changed. Returns `true` when a repaint actually happened, which is
-    /// what the tests assert on.
     /// Forget what was painted, so the next [`Self::ensure`] repaints even
     /// though its key has not changed.
     ///
@@ -76,6 +73,9 @@ impl<K: PartialEq + Clone> Painted<K> {
         self.painted = None;
     }
 
+    /// Repaint if `key` differs from what is already in the buffer, or if the
+    /// size changed. Returns `true` when a repaint actually happened, which is
+    /// what the tests assert on.
     pub fn ensure<F>(&mut self, width: i32, height: i32, key: &K, paint: F) -> bool
     where
         F: FnOnce(&mut Canvas<'_>),
@@ -151,6 +151,39 @@ impl<K: PartialEq + Clone> Painted<K> {
             None,
             None,
             None,
+            Kind::Unspecified,
+        )
+        .ok()
+    }
+
+    /// A render element for one part of this surface, drawn at `size`.
+    ///
+    /// `src` is the region of the buffer to read, in the buffer's own
+    /// pixels; `size` is how big to draw it. The two need not match: this is
+    /// what lets a nine-slice stretch a single row of the shadow atlas
+    /// across the whole top edge of a window. See [`crate::shell::shadow`].
+    pub fn piece<R>(
+        &self,
+        renderer: &mut R,
+        location: Point<f64, Physical>,
+        src: Rectangle<i32, smithay::utils::Logical>,
+        size: Size<i32, smithay::utils::Logical>,
+        alpha: f32,
+    ) -> Option<MemoryRenderBufferRenderElement<R>>
+    where
+        R: Renderer + ImportMem,
+        R::TextureId: Send + Clone + 'static,
+    {
+        if !self.is_painted() || size.w <= 0 || size.h <= 0 || alpha <= 0.0 {
+            return None;
+        }
+        MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            location,
+            &self.buffer,
+            Some(alpha),
+            Some(src.to_f64()),
+            Some(size),
             Kind::Unspecified,
         )
         .ok()

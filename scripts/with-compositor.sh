@@ -22,7 +22,11 @@ if [[ $# -eq 0 ]]; then
 fi
 
 COMPOSITOR=./target/release/bitui-compositor
-[[ -x "$COMPOSITOR" ]] || cargo build --release -p bitui-compositor --quiet || exit 1
+# Always build. This used to build only when the binary was missing, which
+# meant every run after the first silently tested whatever was last
+# compiled — a test can pass against code that no longer exists. Cargo
+# does nothing when it is already up to date, so this costs nothing.
+cargo build --release -p bitui-compositor -p bitui-terminal -p bitui-settings --quiet || exit 1
 
 if [[ -z "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" ]]; then
   echo "error: no host display; the nested backend needs one." >&2

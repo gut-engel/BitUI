@@ -93,14 +93,14 @@ pub struct WindowData {
     /// waits for the first committed buffer, because only then is the
     /// window's real size known.
     pub placed: bool,
-    /// The window's four controls: their painted pixels and the interaction
+    /// The window's three controls: their painted pixels and the interaction
     /// state those depend on. `None` for a window BitUI does not decorate
     /// (one that insisted on drawing its own frame, or a fullscreen one), so
     /// an undecorated window costs nothing.
     pub controls: Option<Controls>,
 }
 
-/// A window's four controls, as the compositor holds them.
+/// A window's three controls, as the compositor holds them.
 #[derive(Debug, Default)]
 pub struct Controls {
     /// The control the pointer is over, if any.
@@ -200,6 +200,12 @@ pub struct BitUiState {
     /// handle commands go back out through.
     pub wifi: crate::net::Wifi,
     pub radio: Option<crate::net::Radio>,
+    pub bluetooth: crate::bt::Bluetooth,
+    pub bt_radio: Option<crate::bt::Radio>,
+    /// The volume, set and read on a thread of its own so that dragging the
+    /// Sound slider never forks a process on the compositor's own thread
+    /// (`shell::panel::mixer`).
+    pub mixer: Option<crate::shell::panel::mixer::Mixer>,
     pub palette: Palette,
     /// Which appearance [`Self::palette`] is for, so that Automatic can
     /// notice when the desktop has crossed from light to dark.
@@ -216,6 +222,13 @@ pub struct BitUiState {
     /// relying on a cursor theme, so the desktop looks like itself before any
     /// application has started. See `shell::cursor`.
     pub cursor: Cursor,
+    /// The drop shadow every window shares, as a nine-slice atlas.
+    ///
+    /// One small buffer for the whole desktop rather than one per window:
+    /// see [`crate::shell::shadow`] for why.
+    pub shadow: crate::shell::painted::Painted<crate::shell::shadow::Metrics>,
+    /// The desktop itself, painted small and stretched over each screen.
+    pub wallpaper: crate::shell::painted::Painted<crate::shell::wallpaper::Key>,
     /// What the client under the pointer last asked for: a named shape, its
     /// own surface of pixels, or nothing at all. See `SeatHandler::cursor_image`.
     pub cursor_status: CursorImageStatus,
@@ -233,6 +246,7 @@ pub struct BitUiState {
     /// A heavier face, for dialog headings. Falls back to the regular face
     /// when the system has only one weight installed.
     pub font_strong: Option<Font>,
+
     /// The open force-kill confirmation dialog, if any. At most one: it is
     /// modal, because agreeing to destroy work should not be something that
     /// happens in a stack.
@@ -307,7 +321,10 @@ impl BitUiState {
         seat.add_pointer();
 
         let keymap = Keymap::from_config(&config.keybindings);
-        let controls_metrics = Metrics::new(config.appearance.controls_height);
+        let mut controls_metrics = Metrics::new(config.appearance.controls_height);
+        if let Some(halo) = config.appearance.resize_halo {
+            controls_metrics.resize_halo = halo.clamp(0, 64);
+        }
 
         let palette = Palette::for_theme(config.appearance.theme);
         let panels = crate::shell::panel::Panels::new(config.appearance.bar_height);
@@ -365,11 +382,16 @@ impl BitUiState {
             controls_metrics,
             wifi: crate::net::Wifi::default(),
             radio: None,
+            bluetooth: crate::bt::Bluetooth::default(),
+            bt_radio: None,
+            mixer: None,
             palette,
             palette_is_dark: starts_dark,
             panels,
             corner_shader: None,
             cursor: Cursor::default(),
+            shadow: crate::shell::painted::Painted::new(),
+            wallpaper: crate::shell::painted::Painted::new(),
             cursor_status: CursorImageStatus::default_named(),
             frame_cursor: None,
             edge_sampler: crate::backend::edge::EdgeSampler::new(),
@@ -382,12 +404,181 @@ impl BitUiState {
     }
 
     /// The output the pointer is on, or the first one as a fallback.
+    /// Read the configuration file again and apply it to the running
+    /// desktop.
+    ///
+    /// Everything the config feeds has to be re-derived here, because the
+    /// values were copied out of it at startup rather than read through it
+    /// on every frame — which is the right trade for something read sixty
+    /// times a second and changed twice a year, but it does mean this
+    /// function is the one place that has to stay in step with
+    /// `BitUiState::new`.
+    ///
+    /// Returns what went wrong, if anything. A config that no longer parses
+    /// leaves the running desktop exactly as it was: a typo in a file
+    /// should not take the session down with it.
+    pub fn reload_config(&mut self) -> Result<(), String> {
+        let config = crate::config::Config::load_checked().map_err(|error| error.to_string())?;
+
+        // Keyboard: the layout and the repeat rate are the seat's, not
+        // ours, so they have to be pushed back into it.
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            let xkb = smithay::input::keyboard::XkbConfig {
+                rules: "",
+                model: "",
+                layout: &config.input.keyboard_layout,
+                variant: &config.input.keyboard_variant,
+                options: config.input.keyboard_options.clone(),
+            };
+            if let Err(error) = keyboard.set_xkb_config(self, xkb) {
+                tracing::warn!(%error, "the new keyboard layout was refused; keeping the old one");
+            }
+            keyboard.change_repeat_info(config.input.repeat_rate, config.input.repeat_delay_ms);
+        }
+
+        self.keymap = crate::input::bindings::Keymap::from_config(&config.keybindings);
+
+        let mut controls_metrics =
+            crate::shell::controls::geometry::Metrics::new(config.appearance.controls_height);
+        if let Some(halo) = config.appearance.resize_halo {
+            controls_metrics.resize_halo = halo.clamp(0, 64);
+        }
+        self.controls_metrics = controls_metrics;
+
+        self.palette = Palette::for_theme(config.appearance.theme);
+        self.palette_is_dark = config.appearance.is_dark(None);
+
+        // The bar's height changes every measurement the panels are built
+        // from, so the metrics and the menu shape are rebuilt. The strips
+        // themselves are left alone: `sync_strips` rebuilds them against
+        // the outputs on the next refresh, and throwing them away here
+        // would drop the frosted backdrops with them.
+        let bar = crate::shell::panel::layout::Metrics::new(config.appearance.bar_height);
+        self.panels.shape = crate::shell::panel::popover::Shape::new(&bar);
+        self.panels.metrics = bar;
+        // Whatever is open was laid out against the old metrics.
+        self.close_popover();
+        for strip in &mut self.panels.strips {
+            strip.bar_surface.invalidate();
+            strip.dock_surface.invalidate();
+        }
+
+        self.config = config;
+
+        // These read `self.config`, so they come after it is replaced.
+        self.refresh_cursor();
+        self.refresh_wallpaper();
+        self.refresh_shadow();
+        self.refresh_controls();
+        self.outputs_changed();
+
+        tracing::info!("configuration reloaded");
+        Ok(())
+    }
+
     pub fn active_output(&self) -> Option<Output> {
         self.space
             .output_under(self.pointer_location)
             .next()
             .or_else(|| self.space.outputs().next())
             .cloned()
+    }
+
+    /// Every screen's rectangle in global logical space.
+    ///
+    /// The desktop is not a rectangle once there are two of them, so anything
+    /// that has to keep something on a screen works against this list rather
+    /// than against its bounding box (`shell::outputs`).
+    pub fn screen_rects(&self) -> Vec<Rectangle<i32, Logical>> {
+        self.space
+            .outputs()
+            .filter_map(|output| self.space.output_geometry(output))
+            .collect()
+    }
+
+    /// The screen a window is on: the one holding the centre of it, or the
+    /// nearest one when it is between screens or off the edge of all of them.
+    ///
+    /// Used in place of [`Self::active_output`] wherever the question is
+    /// about a particular window. The pointer's screen is the right answer
+    /// for "where should a new window go"; it is the wrong answer for "how
+    /// far may *this* window be dragged", which is why a window on the second
+    /// monitor used to be clamped into the first one's work area whenever
+    /// anything reflowed the layout.
+    pub fn output_for_window(&self, window: &Window) -> Option<Output> {
+        let location = self.space.element_location(window)?;
+        let size = window.geometry().size;
+        let centre = Point::from((
+            location.x as f64 + size.w as f64 / 2.0,
+            location.y as f64 + size.h as f64 / 2.0,
+        ));
+        let outputs: Vec<Output> = self.space.outputs().cloned().collect();
+        let rects: Vec<_> = outputs
+            .iter()
+            .filter_map(|output| self.space.output_geometry(output))
+            .collect();
+        crate::shell::outputs::screen_at_or_nearest(&rects, centre)
+            .and_then(|index| outputs.get(index).cloned())
+    }
+
+    /// The set of screens, or their arrangement, changed.
+    ///
+    /// Re-arranges every screen's layer surfaces, re-fits zoomed windows to
+    /// their new work area, and brings back anything that was left on a
+    /// screen that is no longer there. A window on an unplugged monitor is
+    /// not closed and not forgotten: it is moved somewhere the user can see
+    /// it, which is the only behaviour that does not lose work.
+    pub fn outputs_changed(&mut self) {
+        let outputs: Vec<Output> = self.space.outputs().cloned().collect();
+        for output in &outputs {
+            self.reflow_output(output);
+        }
+
+        let screens = self.screen_rects();
+        if !screens.is_empty() {
+            let stranded: Vec<_> = self
+                .space
+                .elements()
+                .filter(|window| {
+                    self.space
+                        .element_location(window)
+                        .map(|location| {
+                            let size = window.geometry().size;
+                            let centre = Point::from((
+                                location.x as f64 + size.w as f64 / 2.0,
+                                location.y as f64 + size.h as f64 / 2.0,
+                            ));
+                            crate::shell::outputs::screen_at(&screens, centre).is_none()
+                        })
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect();
+
+            for window in stranded {
+                let Some(output) = self.output_for_window(&window) else {
+                    continue;
+                };
+                let zone = self.window_zone(&output);
+                let size = window.geometry().size;
+                let location = crate::shell::placement::centre(zone, size);
+                tracing::info!(
+                    "a window was left on a screen that is gone; bringing it to {}",
+                    output.name()
+                );
+                self.space.map_element(window, location, false);
+            }
+        }
+
+        // The pointer may be standing where a screen used to be.
+        let confined = crate::shell::outputs::confine(&screens, self.pointer_location);
+        if confined != self.pointer_location {
+            self.pointer_location = confined;
+        }
+
+        // The panels are sized and placed from the screens, so they have to
+        // be painted again even if nothing about their content changed.
+        self.panels.invalidate();
     }
 
     /// The area of `output` available to ordinary windows: the output minus
@@ -417,7 +608,7 @@ impl BitUiState {
 
     /// The window under a point, with the point translated into that window's
     /// own coordinate space. Used for pointer focus and, in M2, for
-    /// hit-testing the four window controls.
+    /// hit-testing the three window controls.
     pub fn window_under(
         &self,
         point: Point<f64, Logical>,

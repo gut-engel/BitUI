@@ -85,7 +85,7 @@ Open, move, resize, focus and close real applications, including X11 ones.
 
 - ✅ Seamless frame: no titlebar, server-side decoration mode, controls
   composited onto the window's own top-left corner
-- ✅ Four controls, RED → GREY → YELLOW → GREEN, with hover and press states
+- ✅ Three controls, RED → YELLOW → GREEN, with hover and press states
 - ✅ GREY: normal close request
 - ✅ YELLOW: minimize, with Dock handoff reserved
 - ✅ GREEN: zoom / restore, remembering the pre-zoom geometry
@@ -96,7 +96,7 @@ Open, move, resize, focus and close real applications, including X11 ones.
   and the fallback path when no scope exists
 - ⬜ Verified against a multi-process browser — **deferred**, see below
 
-**Exit criterion:** all four controls do exactly what §4 of ARCHITECTURE.md
+**Exit criterion:** all three controls do exactly what §4 of ARCHITECTURE.md
 says, verified against a multi-process application (a browser) where RED
 leaves no surviving renderer processes.
 
@@ -109,7 +109,7 @@ the strip — there is no inset to add in one code path and forget in another,
 which is exactly what had gone wrong between `zoom_window` and `reflow_output`.
 
 **What is proven.** 176 unit tests and 37 integration assertions, including a
-rendered frame read back off the GPU and sampled at the four controls'
+rendered frame read back off the GPU and sampled at the three controls'
 positions — so the geometry, the painting, the texture upload and the
 compositing are all checked together, not just the arithmetic. The kill
 vetting has its own tests for every refusal path, including one that would
@@ -155,6 +155,14 @@ Quit — the thing that has to work when an application has stopped answering.
   real keyboard shortcuts read out of the keymap
 - ✅ Control Centre: Wi-Fi, Bluetooth, Do Not Disturb and Appearance
   switches, Display and Sound sliders, and the battery
+- ✅ Wi-Fi menu: the networks iwd can see, joined with one click
+- ✅ Bluetooth menu: the devices BlueZ knows, connected and dropped with one
+  click, with a charge where the device reports one. The Control Centre's
+  Bluetooth tile opens it rather than toggling the radio, because Bluetooth
+  is a list of things to pick from. Pairing something new is not here: it
+  needs a PIN that both ends confirm, which a menu cannot ask for
+- ✅ The battery reading ignores peripherals: a wireless mouse reports a
+  `Battery` of its own, and it is not the computer's
 - ✅ `OpenMenu` on the shell interface, so a menu can be opened without a
   pointer
 - ⬜ `com.canonical.AppMenu.Registrar` implementation
@@ -227,7 +235,7 @@ applications for a day's real use.
 - ⬜ Mission Control-style overview, animated
 - ⬜ Application switcher (Alt+Tab) with window previews
 - ⬜ `org.freedesktop.Notifications` daemon + Notification Center
-- ⬜ Control Center: volume, brightness, network, bluetooth, battery
+- ✅ Control Center: volume, brightness, network, bluetooth, battery
 - ⬜ Keyboard shortcut management UI
 
 ---
@@ -237,7 +245,20 @@ applications for a day's real use.
 - ⬜ Shared BitUI QML style module, so applications match without theming hacks
 - ⬜ `bitui-files` — column view, sidebar, quick look, tabs
 - ⬜ `bitui-settings` — searchable panes, backed by the same config files
-- ⬜ `bitui-terminal`
+- ✅ Terminal (`bitui-terminal`) — an ordinary Wayland client, so it gets
+  the notch, the window controls, the Dock tile and the focus behaviour
+  from the compositor rather than reimplementing them. Own VT engine
+  (`terminal/src/engine/`): grid with scrollback, a `vte`-driven
+  escape-sequence layer, a real pty running `$SHELL -l`, key encoding and
+  a painter. Tabs (Ctrl-Shift-T, Ctrl-Tab, click the strip), 256-colour
+  and truecolour, bold/dim/underline/inverse, alternate screen, SGR mouse
+  reporting, Shift-PageUp through the history. Opens at 104x30.
+  Not yet: clipboard paste (needs the Wayland selection read over a
+  pipe), text selection, and reflow on resize.
+- ✅ Login screen (`bitui-greeter`) — a greetd greeter. greetd owns PAM and
+  starts the session; the greeter draws the screen, lists the real
+  accounts and sessions, and relays what is typed. Nothing in BitUI runs
+  as root or checks a password.
 - ⬜ `xdg-desktop-portal-bitui` — file chooser, screenshot, screencast
 - ⬜ Screenshot and screen recording
 - ⬜ Lock screen and idle management

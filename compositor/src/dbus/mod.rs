@@ -105,7 +105,7 @@ pub enum Request {
     /// Where the notch is, so the menu bar can leave room for it.
     Notch(mpsc::Sender<NotchInfo>),
     FocusedWindow(mpsc::Sender<Option<WindowInfo>>),
-    /// Activate one of the four window controls, by the same path a click on
+    /// Activate one of the three window controls, by the same path a click on
     /// it takes. `control` is one of `force-kill`, `close`, `minimize`,
     /// `zoom`; an unknown name is refused rather than guessed at.
     ActivateControl {
@@ -132,6 +132,18 @@ pub enum Request {
     },
     /// Which of the two is in force, for a shell that has just started.
     Theme(mpsc::Sender<String>),
+    /// Read the configuration file again and apply it to the running
+    /// desktop. This is what Settings calls after it writes, so that a
+    /// change takes effect while you are looking at it rather than at the
+    /// next login.
+    ReloadConfig {
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    /// Open or close BitUI's own terminal.
+    Terminal {
+        open: bool,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
     /// End the session: the same thing the quit keybinding does. The shell's
     /// Log Out asks for this rather than ending the session itself, so that
     /// "log out" means the same thing on a TTY as it does nested inside

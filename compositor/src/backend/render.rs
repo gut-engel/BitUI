@@ -19,10 +19,11 @@ use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
 use smithay::desktop::layer_map_for_output;
 use smithay::output::Output;
-use smithay::utils::{Point, Scale};
+use smithay::utils::{Point, Rectangle, Scale, Size};
 use smithay::wayland::shell::wlr_layer::Layer;
 
 use super::rounded;
+use crate::shell::{shadow, wallpaper};
 use crate::state::{window_data, BitUiState};
 
 smithay::backend::renderer::element::render_elements! {
@@ -160,27 +161,42 @@ pub fn output_elements(
     //       up into the bar's own strip, and behind the dialog, which is
     //       modal. They are not clients and cannot be covered by one
     //       (`shell::panel`).
+    //
+    //       Only this screen's own panels: each screen has its own strip,
+    //       sized to its own width, and drawing another screen's would put
+    //       a bar of the wrong length at the wrong place.
     if state.config.appearance.panels {
-        if let Some(element) = state.panels.bar_surface.element(
-            renderer,
-            state.panels.bar_rect.loc.to_f64().to_physical(scale),
-        ) {
-            elements.push(BitUiRenderElement::Painted(element));
-        }
-        if let Some(dock) = state.panels.dock_rect {
-            // The Dock's surface is taller than its pill: magnified icons
-            // grow up out of it, so it is drawn from above the pill's own
-            // top edge (`layout::Metrics::magnify_headroom`).
-            let at = Point::from((
-                dock.loc.x,
-                dock.loc.y - state.panels.metrics.magnify_headroom(),
-            ));
-            if let Some(element) = state
-                .panels
-                .dock_surface
-                .element(renderer, at.to_f64().to_physical(scale))
-            {
-                elements.push(BitUiRenderElement::Painted(element));
+        let magnify_headroom = state.panels.metrics.magnify_headroom();
+        let name = output.name();
+        let index = state
+            .panels
+            .strips
+            .iter()
+            .position(|strip| strip.output == name);
+        if let Some(index) = index {
+            let (bar_rect, dock_rect) = {
+                let strip = &state.panels.strips[index];
+                (strip.bar_rect, strip.dock_rect)
+            };
+            if !bar_rect.is_empty() {
+                let at = bar_rect.loc.to_f64().to_physical(scale);
+                if let Some(element) =
+                    state.panels.strips[index].bar_surface.element(renderer, at)
+                {
+                    elements.push(BitUiRenderElement::Painted(element));
+                }
+            }
+            if let Some(dock) = dock_rect {
+                // The Dock's surface is taller than its pill: magnified icons
+                // grow up out of it, so it is drawn from above the pill's own
+                // top edge (`layout::Metrics::magnify_headroom`).
+                let at = Point::from((dock.loc.x, dock.loc.y - magnify_headroom));
+                let at = at.to_f64().to_physical(scale);
+                if let Some(element) =
+                    state.panels.strips[index].dock_surface.element(renderer, at)
+                {
+                    elements.push(BitUiRenderElement::Painted(element));
+                }
             }
         }
     }
@@ -210,6 +226,10 @@ pub fn output_elements(
     // 2. The top and overlay layers: the global menu bar and the search
     //    overlay live here, above every window.
     elements.extend(layer_elements(renderer, &[Layer::Overlay, Layer::Top]));
+
+    // The shadow atlas, painted by `refresh_shadow` before this ran. One
+    // for the whole desktop; `None` when shadows are turned off.
+    let shadow_metrics = state.shadow_metrics();
 
     // 3. Windows, front to back. The controls go in *front* of their own
     //    window — BitUI reserves no space for them, so they are composited
@@ -264,7 +284,13 @@ pub fn output_elements(
         let notched = state.config.appearance.controls_notch
             && state.controls_rect(window).is_some();
         let radii = if notched {
-            [radius * (1.0 - state.controls_reveal(window)), radius, radius, radius]
+            // Quantised exactly as the notch itself was painted, or the
+            // corner and the notch describe two different reveals and the
+            // seam between them flickers open for the length of the slide.
+            let reveal = crate::shell::controls::paint::quantised(
+                state.controls_reveal(window),
+            );
+            [radius * (1.0 - reveal), radius, radius, radius]
         } else {
             [radius; 4]
         };
@@ -286,10 +312,87 @@ pub fn output_elements(
             }
             _ => elements.extend(surfaces.into_iter().map(BitUiRenderElement::Surface)),
         }
+
+        // Behind this window, in front of whatever is behind it: its drop
+        // shadow. Pushed after the window's own surfaces because earlier in
+        // this list is nearer the viewer.
+        //
+        // Not for a fullscreen window, which owns the whole output — there
+        // is nothing beside it for a shadow to fall on, and the edges of
+        // the screen are not a place to darken.
+        if radius > 0.0 {
+            if let Some(metrics) = shadow_metrics.as_ref() {
+                if let Some(geometry) = state.space.element_geometry(window) {
+                    let mut cast = |rect, alpha| {
+                        for piece in shadow::pieces(rect, metrics) {
+                            let location = piece.dst.loc.to_f64().to_physical(scale);
+                            if let Some(element) = state.shadow.piece(
+                                renderer,
+                                location,
+                                piece.src,
+                                piece.dst.size,
+                                alpha,
+                            ) {
+                                elements.push(BitUiRenderElement::Painted(element));
+                            }
+                        }
+                    };
+
+                    cast(geometry, 1.0);
+
+                    // The notch is part of the window's silhouette, not an
+                    // ornament on top of it: it is opaque, it sticks out
+                    // above the window's top-left corner, and its left edge
+                    // continues the window's own. Shadowing the window
+                    // alone leaves the shadow running down the left side of
+                    // the window and stopping dead where the notch starts,
+                    // which reads as the notch being pasted on.
+                    //
+                    // Its own nine-slice, from the same atlas. Anything it
+                    // casts onto the window or onto the notch is hidden —
+                    // both are drawn in front of this — so only the part
+                    // over bare desktop is ever seen, which is the part
+                    // that was missing.
+                    //
+                    // It fades with the reveal, because the notch itself
+                    // does: the painter draws it at `alpha = progress`, and
+                    // a solid shadow under a notch that is barely there
+                    // announces the notch before it has arrived.
+                    if notched && !is_docked {
+                        let reveal = crate::shell::controls::paint::quantised(
+                            state.controls_reveal(window),
+                        );
+                        if let Some(notch) =
+                            shadow::notch_rect(geometry, &state.controls_metrics, reveal)
+                        {
+                            cast(notch, reveal);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // 4. The bottom and background layers: the Dock and the wallpaper.
     elements.extend(layer_elements(renderer, &[Layer::Bottom, Layer::Background]));
+
+    // 5. The desktop, behind everything — including a wallpaper client, if
+    //    one ever exists, which is why this goes after the background layer
+    //    rather than instead of it. Skipped when the user has asked for a
+    //    flat colour, which the framebuffer is already cleared to.
+    if state.wallpaper_key().is_some() {
+        let size = output_geometry.size;
+        let source = Rectangle::from_size(Size::from((wallpaper::SIDE, wallpaper::SIDE)));
+        if let Some(element) = state.wallpaper.piece(
+            renderer,
+            output_geometry.loc.to_f64().to_physical(scale),
+            source,
+            size,
+            1.0,
+        ) {
+            elements.push(BitUiRenderElement::Painted(element));
+        }
+    }
 
     elements
 }

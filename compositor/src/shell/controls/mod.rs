@@ -56,6 +56,24 @@ pub const HOLD_TO_KILL: Duration = Duration::from_millis(1800);
 /// animation being played at the user.
 pub const REVEAL_TIME: Duration = Duration::from_millis(130);
 
+/// How far out the controls have to be before they will take the pointer.
+///
+/// # The bug this fixes
+///
+/// The controls are hidden until the pointer goes for them, but the notch
+/// they live in is opaque and claims every point inside it — so the top-left
+/// corner of every window was BitUI's whether or not anything was drawn
+/// there. A click in that corner while the controls were still invisible, or
+/// a third of the way out, was swallowed: it never reached the application,
+/// and it could activate a control the user could not see. Moving the
+/// pointer in quickly and clicking — which is most clicks — hit that window
+/// every time.
+///
+/// Past this point the controls are plainly visible and clicking one is a
+/// deliberate act. Before it, the corner belongs to the application, as the
+/// rest of the window does.
+pub const REVEAL_ACTIVE: f32 = 0.6;
+
 /// How far outside the notch the pointer still counts as "going for it",
 /// as a multiple of the band height.
 ///
@@ -143,6 +161,32 @@ mod tests {
         // ...but the far side of the window is nowhere near it.
         assert!(!within_reveal_zone(controls(), 28, Point::from((900.0, 500.0))));
         assert!(!within_reveal_zone(controls(), 28, Point::from((410.0, 500.0))));
+    }
+
+    #[test]
+    fn the_controls_do_not_take_the_pointer_until_they_can_be_seen() {
+        // The corner of a window belongs to the application until the
+        // controls are plainly out. Before this fix the notch claimed it
+        // from the first frame, so a quick move-and-click into the top-left
+        // of a window was swallowed by controls that were not yet drawn.
+        let frame = Duration::from_millis(16);
+        let mut reveal = 0.0f32;
+        let mut became_active = None;
+        for step in 1..=40 {
+            reveal = approach(reveal, 1.0, frame, REVEAL_TIME);
+            if reveal >= REVEAL_ACTIVE && became_active.is_none() {
+                became_active = Some(frame * step);
+            }
+        }
+        let at = became_active.expect("the controls have to become usable eventually");
+        assert!(
+            at > Duration::from_millis(50),
+            "the controls took the pointer after only {at:?}, before anyone could see them"
+        );
+        assert!(
+            at <= REVEAL_TIME,
+            "the controls were still refusing clicks at {at:?}, after the slide had finished"
+        );
     }
 
     #[test]

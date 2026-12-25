@@ -1,0 +1,26 @@
+# BitUI's login screen.
+#
+# A greetd greeter: greetd owns the PAM conversation and starts the
+# session, and this is the unprivileged program that draws the screen and
+# relays what is typed. Nothing here runs as root, and nothing here checks
+# a password — which is the point.
+[package]
+name = "bitui-greeter"
+version = "0.1.0"
+edition = "2021"
+description = "BitUI's login screen"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+bitui-draw = { path = "../draw" }
+smithay = { version = "0.7", default-features = false }
+smithay-client-toolkit = "0.21"
+wayland-client = "0.31"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+bitui-draw = { path = "../draw", features = ["testing"] }

@@ -108,7 +108,7 @@ for `window-decoration` says so.
 BitUI now implements that protocol too, announces `Server` as the default and
 answers every request with it. Checked by running Ghostty inside BitUI: no
 title bar, no close button, the terminal's own content running to the top edge
-with only BitUI's four controls over it. Qt applications use the same
+with only BitUI's three controls over it. Qt applications use the same
 protocol, so they are covered by the same change.
 
 ### 5. The DRM/KMS backend could only ever have shown a black screen

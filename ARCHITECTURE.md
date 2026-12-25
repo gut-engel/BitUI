@@ -49,7 +49,7 @@ fallback — but it is not the primary path and is not required today.
 │  ───────────────────────────────────────────────────────────────  │
 │  • Wayland server, output/input/seat management                   │
 │  • Window management, workspaces, focus                           │
-│  • Server-side decorations: the four window controls              │
+│  • Server-side decorations: the three window controls             │
 │  • Process-scope tracking (for RED force-kill)                    │
 │  • XWayland hosting                                               │
 │  • Privileged protocols for the shell (layer-shell, foreign-toplevel)│
@@ -66,7 +66,7 @@ fallback — but it is not the primary path and is not required today.
                 │ D-Bus
 ┌───────────────┴──────────────────────────────────────────────────┐
 │  System applications        Qt 6 / QML, separate processes        │
-│  bitui-files · bitui-settings · bitui-terminal                    │
+│  bitui-files · bitui-settings    (terminal: in-compositor)        │
 └──────────────────────────────────────────────────────────────────┘
 ```
 
@@ -77,6 +77,37 @@ session.
 The **login screen is the same two boxes**, started in greeter mode before any
 user session exists, and themed from the same configuration — not a separate
 application. §8 has the detail.
+
+### Radios: Wi-Fi and Bluetooth
+
+BitUI implements neither a supplicant nor a Bluetooth stack. It asks the
+daemon that is already running — `net.connman.iwd` for Wi-Fi, `org.bluez`
+for Bluetooth — and both live behind the same shape, in `compositor/src/net/`
+and `compositor/src/bt/`:
+
+* A **worker thread** with its own blocking D-Bus connection. A scan, a
+  pairing attempt or a connection can take seconds, and the compositor's
+  event loop must never wait for a radio.
+* **Commands in** on an ordinary `mpsc` channel, **snapshots out** on a
+  calloop channel, so the only thing that touches compositor state is a
+  callback on the compositor's own thread.
+* A snapshot is only sent when it **differs from the last one**, so a menu
+  that is not open costs one D-Bus round trip every four seconds and
+  nothing else.
+* Which daemon to ask is a **setting** (`[network] backend`,
+  `[bluetooth] backend`), because Linux has more than one of each and a
+  desktop that only works with one works on half the machines it is
+  installed on. Adding NetworkManager means adding a file, not rewriting a
+  menu.
+
+Discovery is the one thing that is *not* left running: `StartDiscovery`
+makes the adapter hop channels, which on 2.4GHz is the same airtime a
+Bluetooth headset is already using. It starts when the menu opens and stops
+when it closes.
+
+Pairing a new device is deliberately absent from the menu. It needs a PIN
+shown and confirmed at both ends, and a menu that closes when the pointer
+leaves it cannot ask for one.
 
 ---
 
@@ -89,7 +120,7 @@ application. §8 has the detail.
 | IPC | **D-Bus** | Already the Linux standard. Session bus for shell↔compositor↔apps. |
 | Global menu transport | **`com.canonical.AppMenu.Registrar` + `com.canonical.dbusmenu`** | *Existing* infrastructure, already supported by Qt, GTK (via exporter) and Electron. Reinventing it would mean no application ever supports BitUI's menu bar. |
 | Window list | **`ext-foreign-toplevel-list-v1`** + BitUI D-Bus for actions | The standardised list protocol, so third-party tools can enumerate BitUI's windows. It is read-only by design, so activate/close/minimize travel over BitUI's own D-Bus instead. See below. |
-| Window decoration | **`xdg-decoration-v1`, server-side mode** | The four controls are a BitUI identity feature. They must look and behave identically everywhere, which means the compositor draws them, not the client. |
+| Window decoration | **`xdg-decoration-v1`, server-side mode** | The three controls are a BitUI identity feature. They must look and behave identically everywhere, which means the compositor draws them, not the client. |
 | Process tracking | **systemd transient scopes** | Reuses cgroup accounting rather than hand-rolling process trees. |
 | Legacy apps | **XWayland** | Rootless, on demand. |
 
@@ -196,16 +227,35 @@ shown greyed-out and dead.
 
 ---
 
-## 4. The four window controls
+## 4. The three window controls
 
-Order, left to right, always: **RED → GREY → YELLOW → GREEN**.
+Order, left to right, always: **RED → YELLOW → GREEN**.
 
 | | Control | Behaviour |
 |---|---|---|
-| 🔴 | **Force kill** | Terminates the application's entire process scope. `SIGTERM` to the scope, then `SIGKILL` after a timeout. Optional confirmation dialog (default: on). |
-| ⚪ | **Close** | Ordinary `xdg_toplevel.close`. The application decides what happens; its lifecycle is untouched. |
+| 🔴 | **Close** | Ordinary `xdg_toplevel.close`. The application decides what happens; its lifecycle is untouched. **Held down**, it force-quits instead: see below. |
 | 🟡 | **Minimize** | Minimizes; the window becomes reachable from the Dock. |
 | 🟢 | **Zoom** | Toggles maximize / restore. |
+
+### Where the fourth one went
+
+There were four, with a grey one for the ordinary close and RED reserved for
+force-quit. Four controls is one more than any window needs, and the grey one
+read as disabled beside the three coloured ones. So RED is the ordinary close,
+as it is everywhere else, and force-quit is the same button **held down** for
+`HOLD_TO_KILL` while it fills in front of you. A button that fills as you hold
+it is a better confirmation than a dialog, because a dialog is dismissed by
+reflex and a hold cannot be.
+
+### The controls are not there until you go for them
+
+By default (`appearance.controls_reveal = "hover"`) the controls are hidden,
+and slide out when the pointer comes near that corner. While they are hidden
+the corner belongs to the **application**: BitUI does not take a click there
+until the controls are far enough out to see and aim at
+(`controls::REVEAL_ACTIVE`). A control that is invisible must not be
+clickable, or the top-left corner of every window becomes a place where
+clicks disappear.
 
 ### Force-kill, safely
 
@@ -234,7 +284,7 @@ renderers and daemons spawned by the app go with it.
 The controls are drawn by the compositor (`xdg-decoration-v1`, server-side
 preferred), but they are **not** drawn on a titlebar, because BitUI has no
 titlebar. No strip is reserved above a window: the application's own surface
-runs to the top edge of the window, and the four controls are composited onto
+runs to the top edge of the window, and the three controls are composited onto
 its top-left corner. There is no face, no border, no hairline separator and no
 window title — nothing that would read as a seam between BitUI's chrome and
 the application's.
@@ -269,7 +319,7 @@ strip and sidebar button start at the very top of the window, so the four
 controls land on top of working controls of the application's own and both
 become hard to read and hard to hit.
 
-So BitUI draws a **notch**: an opaque surface under the four controls,
+So BitUI draws a **notch**: an opaque surface under the three controls,
 hanging from the window's top-left corner and following that corner's radius,
 with its two bottom corners rounded and its top edge square where it meets
 the window's own. It is about a hundred pixels wide. The rest of the window's

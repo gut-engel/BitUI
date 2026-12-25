@@ -4,7 +4,7 @@
 //! * [`layer`] — `wlr-layer-shell`, which BitUI's own shell is built from
 //! * [`foreign`] — `ext-foreign-toplevel-list-v1`, the window list
 //! * [`confirm`] — the force-kill confirmation dialog
-//! * [`controls`] — the four window controls, drawn over the window
+//! * [`controls`] — the three window controls, drawn over the window
 //! * [`decoration`] — who draws the window frame
 //! * [`draw`] — the compositor's own software drawing and text
 //! * [`grab`] — interactive move and resize
@@ -24,9 +24,12 @@ pub mod foreign;
 pub mod grab;
 pub mod kill;
 pub mod layer;
+pub mod outputs;
 pub mod painted;
 pub mod panel;
 pub mod placement;
+pub mod shadow;
+pub mod wallpaper;
 pub mod xdg;
 
 use smithay::{

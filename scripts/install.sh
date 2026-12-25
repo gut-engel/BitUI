@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+#
+# Install BitUI.
+#
+# Builds everything, puts the binaries somewhere on PATH, and installs the
+# session file so a login manager can offer BitUI as a session.
+#
+# Setting BitUI up as the machine's *login screen* is a separate step and
+# is not done by default, because getting it wrong leaves a machine you
+# cannot log into. Pass --greeter to opt in, and read what it prints.
+
+set -euo pipefail
+
+PREFIX="${PREFIX:-/usr/local}"
+BINDIR="$PREFIX/bin"
+SESSIONDIR="$PREFIX/share/wayland-sessions"
+DO_GREETER=0
+UNINSTALL=0
+ASSUME_YES=0
+
+BINARIES=(bitui-compositor bitui-settings bitui-terminal bitui-greeter)
+
+usage() {
+  cat <<'USAGE'
+Usage: scripts/install.sh [options]
+
+  --greeter      also configure greetd to show BitUI's login screen.
+                 Read the warning it prints before saying yes.
+  --uninstall    remove what this script installed.
+  --prefix DIR   install under DIR instead of /usr/local.
+  --yes          do not ask for confirmation.
+  --help         this.
+
+Environment:
+  PREFIX         same as --prefix.
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --greeter) DO_GREETER=1 ;;
+    --uninstall) UNINSTALL=1 ;;
+    --prefix) PREFIX="$2"; BINDIR="$PREFIX/bin"; SESSIONDIR="$PREFIX/share/wayland-sessions"; shift ;;
+    --yes|-y) ASSUME_YES=1 ;;
+    --help|-h) usage; exit 0 ;;
+    *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+say() { printf '\033[1m%s\033[0m\n' "$*"; }
+note() { printf '  %s\n' "$*"; }
+warn() { printf '\033[33m  %s\033[0m\n' "$*"; }
+
+confirm() {
+  (( ASSUME_YES )) && return 0
+  local answer
+  read -r -p "$1 [y/N] " answer
+  [[ "$answer" == [yY] || "$answer" == [yY][eE][sS] ]]
+}
+
+# Everything that writes outside the build tree goes through this, so the
+# whole script can be read for what it touches.
+run_root() {
+  if [[ $EUID -eq 0 ]]; then
+    "$@"
+  else
+    sudo "$@"
+  fi
+}
+
+if (( UNINSTALL )); then
+  say "Removing BitUI from $PREFIX"
+  for binary in "${BINARIES[@]}"; do
+    if [[ -e "$BINDIR/$binary" ]]; then
+      note "removing $BINDIR/$binary"
+      run_root rm -f "$BINDIR/$binary"
+    fi
+  done
+  if [[ -e "$SESSIONDIR/bitui.desktop" ]]; then
+    note "removing $SESSIONDIR/bitui.desktop"
+    run_root rm -f "$SESSIONDIR/bitui.desktop"
+  fi
+  warn "greetd's own config is left alone: check /etc/greetd/config.toml"
+  warn "if you pointed it at BitUI, or you will have no login screen."
+  exit 0
+fi
+
+# --- build ----------------------------------------------------------------
+
+cd "$(dirname "$0")/.."
+say "Building"
+if ! command -v cargo >/dev/null; then
+  echo "cargo is not installed. BitUI is written in Rust: install rustup first." >&2
+  exit 1
+fi
+cargo build --release --workspace
+note "built"
+
+# Refuse to install something that does not pass its own tests. Installing
+# a desktop that fails its tests is how you end up unable to log in.
+say "Checking"
+if cargo test --workspace --quiet 2>&1 | tail -5; then
+  note "tests pass"
+else
+  echo "the tests do not pass; refusing to install" >&2
+  exit 1
+fi
+
+# --- install --------------------------------------------------------------
+
+say "Installing into $PREFIX"
+run_root install -d "$BINDIR" "$SESSIONDIR"
+for binary in "${BINARIES[@]}"; do
+  if [[ ! -f "target/release/$binary" ]]; then
+    echo "target/release/$binary was not built" >&2
+    exit 1
+  fi
+  note "$BINDIR/$binary"
+  run_root install -m 0755 "target/release/$binary" "$BINDIR/$binary"
+done
+
+session_file=$(mktemp)
+trap 'rm -f "$session_file"' EXIT
+cat >"$session_file" <<DESKTOP
+[Desktop Entry]
+Name=BitUI
+Comment=BitUI desktop
+Exec=$BINDIR/bitui-compositor
+Type=Application
+DesktopNames=BitUI
+DESKTOP
+note "$SESSIONDIR/bitui.desktop"
+run_root install -m 0644 "$session_file" "$SESSIONDIR/bitui.desktop"
+
+say "Installed"
+note "Log out and pick BitUI from your login screen's session list."
+note "Or run 'bitui-compositor' from a TTY."
+
+# --- the login screen -----------------------------------------------------
+
+if (( ! DO_GREETER )); then
+  echo
+  note "To use BitUI's own login screen as well, re-run with --greeter."
+  exit 0
+fi
+
+echo
+say "Setting up the login screen"
+warn "This changes how your machine logs in. If it goes wrong you will"
+warn "need a TTY or a recovery shell to undo it. Your current login"
+warn "manager will be disabled."
+echo
+
+if ! command -v greetd >/dev/null; then
+  warn "greetd is not installed."
+  note "BitUI's login screen is a greetd greeter: greetd does the PAM"
+  note "authentication and starts the session, which is the part that"
+  note "must not be got wrong. Install it first:"
+  note "    Arch:   sudo pacman -S greetd"
+  note "    Debian: sudo apt install greetd"
+  note "then run this again with --greeter."
+  exit 1
+fi
+
+if ! confirm "Point greetd at BitUI's login screen?"; then
+  note "Left alone."
+  exit 0
+fi
+
+# Keep whatever is there now. This is the file that decides whether the
+# machine can be logged into at all.
+if [[ -f /etc/greetd/config.toml ]]; then
+  backup="/etc/greetd/config.toml.before-bitui.$(date +%Y%m%d%H%M%S)"
+  note "backing up the existing config to $backup"
+  run_root cp /etc/greetd/config.toml "$backup"
+fi
+
+greeter_config=$(mktemp)
+cat >"$greeter_config" <<CONFIG
+# Written by BitUI's install script.
+#
+# The greeter runs inside its own BitUI compositor, which is what gives
+# the login screen the same look as the session behind it.
+[terminal]
+vt = 1
+
+[default_session]
+command = "$BINDIR/bitui-compositor --greeter"
+user = "greeter"
+CONFIG
+run_root install -d /etc/greetd
+run_root install -m 0644 "$greeter_config" /etc/greetd/config.toml
+rm -f "$greeter_config"
+note "wrote /etc/greetd/config.toml"
+
+# Only one display manager may own the VT.
+for other in gdm sddm lightdm lxdm; do
+  if systemctl is-enabled "$other" >/dev/null 2>&1; then
+    note "disabling $other, which would otherwise fight greetd for the screen"
+    run_root systemctl disable "$other"
+  fi
+done
+run_root systemctl enable greetd
+
+echo
+say "The login screen is set up"
+warn "Before rebooting, check it works: 'sudo systemctl start greetd' from"
+warn "another TTY, or keep a TTY open so you can undo it. To go back,"
+warn "restore the backup above and re-enable your old login manager."

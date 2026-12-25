@@ -2,7 +2,7 @@
 //!
 //! BitUI's rule is that nothing is claimed to work on the strength of a
 //! mockup. For the parts of the compositor that *draw* — the titlebar, the
-//! four controls, the confirmation dialog — that rule needs a way to look at a
+//! three controls, the confirmation dialog — that rule needs a way to look at a
 //! real frame, rendered by the real GL path, and check it. The unit tests
 //! cover the painting arithmetic on the CPU; this covers the step after it.
 //!

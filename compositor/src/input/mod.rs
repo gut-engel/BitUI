@@ -6,5 +6,6 @@
 //!   window controls, the titlebar, the resize halo and the modal dialog
 
 pub mod bindings;
+pub mod devices;
 pub mod dispatch;
 pub mod frame;

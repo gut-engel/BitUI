@@ -56,8 +56,17 @@ pub fn run(event_loop: &mut EventLoop<'static, BitUiState>, state: &mut BitUiSta
         refresh: 60_000,
     };
 
+    // The nested window is one screen, named so the configuration can reach
+    // it: `[[outputs]] name = "BitUI-nested"` sets its scale like any other.
+    // Several screens nested in one host window is not possible — a winit
+    // window is one surface and one framebuffer — so multi-screen behaviour
+    // is exercised by the unit tests in `shell::outputs` and on the DRM
+    // backend, which drives every connector the card has.
+    const NESTED: &str = "BitUI-nested";
+    let scale = crate::shell::outputs::scale_for(NESTED, &state.config.outputs);
+
     let output = Output::new(
-        "BitUI-nested".to_owned(),
+        NESTED.to_owned(),
         PhysicalProperties {
             size: (0, 0).into(),
             subpixel: Subpixel::Unknown,
@@ -69,11 +78,12 @@ pub fn run(event_loop: &mut EventLoop<'static, BitUiState>, state: &mut BitUiSta
     output.change_current_state(
         Some(mode),
         Some(Transform::Flipped180),
-        None,
+        Some(smithay::output::Scale::Fractional(scale)),
         Some((0, 0).into()),
     );
     output.set_preferred(mode);
     state.space.map_output(&output, (0, 0));
+    state.outputs_changed();
 
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
     // Only ever Some when a developer asked for a frame with BITUI_CAPTURE.
@@ -106,6 +116,8 @@ pub fn run(event_loop: &mut EventLoop<'static, BitUiState>, state: &mut BitUiSta
             // Repaint the compositor's own surfaces before collecting
             // elements. Both of these return immediately when nothing about
             // their appearance has changed, which is the usual case.
+            state.refresh_wallpaper();
+            state.refresh_shadow();
             state.refresh_controls();
             state.refresh_panels(std::time::Instant::now());
             state.refresh_cursor();

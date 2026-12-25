@@ -15,11 +15,45 @@ use serde::Deserialize;
 pub struct Config {
     pub appearance: Appearance,
     pub network: Network,
+    pub bluetooth: Bluetooth,
     pub window_controls: WindowControls,
     pub input: InputConfig,
     pub layout: Layout,
+    /// Per-screen settings, one `[[outputs]]` block each. A screen with no
+    /// block gets the defaults, which is what makes a single-screen machine
+    /// need no configuration at all.
+    pub outputs: Vec<OutputConfig>,
     /// Keybindings, as `"Super+Space" = "search"`.
     pub keybindings: BTreeMap<String, String>,
+}
+
+/// What the user says about one screen, named by its connector.
+///
+/// ```toml
+/// [[outputs]]
+/// name = "DP-2"
+/// position = [0, -1080]   # above the laptop panel
+/// scale = 1.0
+/// ```
+///
+/// The connector name is the key because it is the only identifier that
+/// survives a reboot: the order the kernel reports screens in does not, and
+/// neither does the order they were plugged in.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct OutputConfig {
+    pub name: String,
+    /// Top-left corner in the global logical space. Omitted, the screen is
+    /// placed left to right with the others, in connector-name order.
+    pub position: Option<(i32, i32)>,
+    /// Scale factor. Omitted or not positive, 1.0.
+    pub scale: Option<f64>,
+    /// Leave this screen dark, without unplugging it.
+    pub disabled: bool,
+    /// Treat this as the primary screen: where the panels go when they are
+    /// set to `primary`, and where a new window lands when the pointer is
+    /// not on any screen yet.
+    pub primary: bool,
 }
 
 /// Which daemon the Wi-Fi menu asks.
@@ -31,6 +65,17 @@ pub struct Config {
 #[serde(default, deny_unknown_fields)]
 pub struct Network {
     pub backend: crate::net::Backend,
+}
+
+/// Which stack the Bluetooth menu asks: `[bluetooth] backend = "bluez"`.
+///
+/// Its own section rather than a second key under `[network]`, because the
+/// two are answered by different daemons and a machine can perfectly well
+/// have one and not the other.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Bluetooth {
+    pub backend: crate::bt::Backend,
 }
 
 /// When a window's controls are on screen.
@@ -57,6 +102,23 @@ pub enum Theme {
     /// a dark desktop gets a dark menu bar. The same idea as a pair of
     /// sunglasses, and the only setting that needs no decision.
     Auto,
+}
+
+/// Which screens a panel appears on, once there is more than one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Placement {
+    /// On every screen. What macOS does with the menu bar, and the default
+    /// for it: a global menu bar that is missing from the screen you happen
+    /// to be looking at is not global.
+    #[default]
+    Every,
+    /// On the primary screen only — the one marked `primary = true` in an
+    /// `[[outputs]]` block, or the first by connector name.
+    Primary,
+    /// On whichever screen is in use, following the pointer. What macOS does
+    /// with the Dock, and the default for it.
+    Active,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -86,6 +148,22 @@ pub struct Appearance {
     /// draws its arrow at, which is what the rest of the desktop will look
     /// like next to it.
     pub cursor_height: i32,
+    /// Width of the invisible band around a window where a drag resizes it,
+    /// in logical pixels. Unset, it scales with `controls_height`.
+    ///
+    /// Configurable because how big a grab target has to be depends on the
+    /// pointing device: a trackpad and a trackball do not agree, and neither
+    /// is wrong.
+    pub resize_halo: Option<i32>,
+    /// Whether windows cast a drop shadow.
+    ///
+    /// On by default, and not really optional: BitUI draws no frame around a
+    /// window, so the shadow is the only thing separating one window from
+    /// another or from the wallpaper (ARCHITECTURE.md §4). It is here for
+    /// the same reason the notch is — someone will want it off — and
+    /// because turning it off is the fastest way to tell whether it is
+    /// responsible for something.
+    pub window_shadow: bool,
     /// Height of the band at the top of a window that the three controls are
     /// centred in. Nothing is painted across it — BitUI draws no titlebar —
     /// so this sets the controls' size and spacing, not a strip's height.
@@ -123,6 +201,11 @@ pub struct Appearance {
     /// On by default. Off makes them a plain translucent tint, which is what
     /// they fall back to anyway on the first frames of a session.
     pub panel_glass: bool,
+    /// Which screens get a menu bar. `every` by default.
+    pub menu_bar: Placement,
+    /// Which screens get a Dock. `active` by default: it follows you, as the
+    /// Dock on a second monitor should.
+    pub dock: Placement,
     /// Height of the menu bar, in logical pixels. Everything else in the bar
     /// and the Dock is sized from this.
     pub bar_height: i32,
@@ -139,11 +222,15 @@ impl Default for Appearance {
             window_corner_radius: 10,
             cursor_height: 19,
             controls_height: 28,
+            resize_halo: None,
             controls_notch: true,
+            window_shadow: true,
             font: None,
             font_strong: None,
             panels: true,
             panel_glass: true,
+            menu_bar: Placement::Every,
+            dock: Placement::Active,
             bar_height: 28,
         }
     }
@@ -199,8 +286,55 @@ pub struct InputConfig {
     pub keyboard_options: Option<String>,
     pub repeat_delay_ms: i32,
     pub repeat_rate: i32,
+    /// Whether a **touchpad** scrolls the content with the fingers.
+    ///
+    /// A mouse wheel has its own setting, `mouse_natural_scroll`: see
+    /// `input::devices` for why one switch cannot serve both.
     pub natural_scroll: bool,
+    /// Whether a **mouse wheel** is inverted. Off: turning the wheel away
+    /// from you goes up, as it has everywhere since the wheel existed.
+    pub mouse_natural_scroll: bool,
+    /// Tap a touchpad to click, and tap-and-drag to drag.
     pub tap_to_click: bool,
+    /// Ignore the touchpad just after a keystroke, so the heel of a hand
+    /// does not move the pointer mid-sentence.
+    pub disable_while_typing: bool,
+    /// Pointer speed, -1.0 (slowest) to 1.0 (fastest). 0.0 is libinput's
+    /// own default, which is what a device does with no configuration.
+    pub mouse_speed: f64,
+    pub touchpad_speed: f64,
+    /// How speed maps to pointer movement.
+    pub mouse_accel: AccelProfile,
+    pub touchpad_accel: AccelProfile,
+    /// Swap the left and right buttons.
+    pub left_handed: bool,
+    /// Pressing the left and right buttons together counts as a middle
+    /// click, for a device with no middle button.
+    pub middle_emulation: bool,
+    /// How a touchpad scrolls.
+    pub scroll_method: ScrollMethod,
+}
+
+/// How pointer speed maps to how far the pointer goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AccelProfile {
+    /// The faster the device moves, the further the pointer goes. What a
+    /// touchpad needs, because a finger runs out of touchpad.
+    Adaptive,
+    /// The same movement always moves the pointer the same distance.
+    Flat,
+}
+
+/// How a touchpad scrolls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScrollMethod {
+    TwoFinger,
+    Edge,
+    /// Hold a button and move: for a trackball or a pointing stick.
+    OnButtonDown,
+    None,
 }
 
 impl Default for InputConfig {
@@ -212,7 +346,20 @@ impl Default for InputConfig {
             repeat_delay_ms: 200,
             repeat_rate: 25,
             natural_scroll: true,
+            mouse_natural_scroll: false,
             tap_to_click: true,
+            disable_while_typing: true,
+            mouse_speed: 0.0,
+            touchpad_speed: 0.0,
+            // A mouse can be picked up and put down, so the same hand
+            // movement giving the same pointer movement is a defensible
+            // default; a finger cannot leave the touchpad and come back,
+            // so a touchpad has to accelerate to cross a large screen.
+            mouse_accel: AccelProfile::Flat,
+            touchpad_accel: AccelProfile::Adaptive,
+            left_handed: false,
+            middle_emulation: false,
+            scroll_method: ScrollMethod::TwoFinger,
         }
     }
 }
@@ -289,6 +436,38 @@ impl Config {
         }
     }
 
+    /// Load the config and say what went wrong instead of papering over it.
+    ///
+    /// The same reading as [`Self::load`], but a file that does not parse
+    /// is an error rather than a reason to fall back to defaults. Used by
+    /// the reload path: at startup a broken config must not stop the
+    /// session starting, but replacing a working desktop's settings with
+    /// built-in defaults because the user mistyped a colour would be much
+    /// worse than refusing and saying so.
+    ///
+    /// A missing file is not an error — that is simply a desktop that has
+    /// never been configured, and the defaults are the right answer.
+    pub fn load_checked() -> Result<Self, String> {
+        let Some(path) = Self::path() else {
+            return Ok(Self::with_default_keybindings());
+        };
+
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::with_default_keybindings());
+            }
+            Err(err) => return Err(format!("cannot read {}: {err}", path.display())),
+        };
+
+        let mut config: Config = toml::from_str(&text)
+            .map_err(|err| format!("{} is not valid: {err}", path.display()))?;
+        if config.keybindings.is_empty() {
+            config.keybindings = Self::default_keybindings();
+        }
+        Ok(config)
+    }
+
     fn with_default_keybindings() -> Self {
         Self {
             keybindings: Self::default_keybindings(),
@@ -308,7 +487,10 @@ impl Config {
             ("Super+Shift+q", "force-kill-window"),
             ("Super+m", "minimize-window"),
             ("Super+Up", "zoom-window"),
-            ("Super+Return", "spawn:konsole"),
+            // BitUI's own terminal. This used to be `spawn:konsole`,
+            // which did nothing at all on a machine without KDE
+            // installed — which is most of them.
+            ("Super+Return", "terminal"),
             ("Super+Shift+e", "quit"),
         ]
         .into_iter()

@@ -71,6 +71,35 @@ const PREFERRED_STRONG_FILES: &[&str] = &[
 ];
 
 /// Directories searched for the names above, and then scanned.
+/// Fixed-pitch faces, for the terminal.
+///
+/// A terminal needs a font whose characters are all one width, and the UI
+/// face is not one. Ordered by how pleasant they are to read a lot of code
+/// in, with the ones most likely to be installed first.
+const PREFERRED_MONO_FILES: &[&str] = &[
+    // Nerd Font builds first. A shell prompt with powerline or icon
+    // glyphs in it draws boxes in any font without them, and someone who
+    // has installed one wants it used.
+    "JetBrainsMonoNerdFont-Regular.ttf",
+    "HackNerdFont-Regular.ttf",
+    "FiraCodeNerdFont-Regular.ttf",
+    "MesloLGSNerdFont-Regular.ttf",
+    "CaskaydiaCoveNerdFont-Regular.ttf",
+    "SauceCodeProNerdFont-Regular.ttf",
+    "UbuntuMonoNerdFont-Regular.ttf",
+    "JetBrainsMono-Regular.ttf",
+    "FiraCode-Regular.ttf",
+    "CascadiaCode-Regular.ttf",
+    "SourceCodePro-Regular.ttf",
+    "Hack-Regular.ttf",
+    "AdwaitaMono-Regular.ttf",
+    "DejaVuSansMono.ttf",
+    "LiberationMono-Regular.ttf",
+    "NotoSansMono-Regular.ttf",
+    "UbuntuMono-R.ttf",
+    "FreeMono.ttf",
+];
+
 const FONT_DIRECTORIES: &[&str] = &[
     "/usr/share/fonts",
     "/usr/local/share/fonts",
@@ -190,6 +219,35 @@ impl Font {
     /// Falls back to [`Self::discover`] — the regular weight — rather than to
     /// nothing: a title in the regular weight is a small loss, a title missing
     /// altogether is not.
+    /// A fixed-pitch face for the terminal.
+    ///
+    /// Falls back to the UI font rather than to nothing: a terminal in a
+    /// proportional face is wrong, but it is still a working terminal,
+    /// and refusing to open would be worse.
+    pub fn discover_mono(configured: Option<&str>) -> Option<Self> {
+        if let Some(configured) = configured.filter(|c| !c.is_empty()) {
+            match Self::from_path(Path::new(configured)) {
+                Some(font) => return Some(font),
+                None => tracing::warn!(
+                    "configured terminal font {configured:?} could not be loaded; \
+                     looking for another"
+                ),
+            }
+        }
+        for directory in FONT_DIRECTORIES {
+            for name in PREFERRED_MONO_FILES {
+                if let Some(font) = find_file(Path::new(directory), name, SCAN_DEPTH)
+                    .and_then(|path| Self::from_path(&path))
+                {
+                    tracing::debug!(path = ?font.path, "using monospace font");
+                    return Some(font);
+                }
+            }
+        }
+        tracing::warn!("no monospace font found; the terminal will use the interface font");
+        Self::discover(None)
+    }
+
     pub fn discover_strong(configured: Option<&str>) -> Option<Self> {
         if let Some(configured) = configured.filter(|c| !c.is_empty()) {
             match Self::from_path(Path::new(configured)) {
@@ -447,7 +505,7 @@ impl Font {
 
     /// How many glyphs are cached. For the tests that hold the cache to the
     /// bound ARCHITECTURE.md §11 requires of it.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn cached_glyphs(&self) -> usize {
         self.cache.len()
     }

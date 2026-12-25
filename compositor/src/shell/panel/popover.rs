@@ -40,11 +40,23 @@ pub enum Action {
     /// Join the network at this position in the Wi-Fi menu's list.
     ConnectNetwork(u32),
     DisconnectNetwork,
+    /// Start Settings on its front page.
+    OpenSettings,
+    /// Open BitUI's own terminal.
+    OpenTerminal,
     /// Start Settings on its Network page.
     OpenNetworkSettings,
     ToggleDoNotDisturb,
     ToggleWifi,
     ToggleBluetooth,
+    /// Swap the Control Centre for the Bluetooth device list.
+    OpenBluetoothMenu,
+    /// Connect to the device at this position in the Bluetooth menu's
+    /// list, or drop it if it is already connected.
+    ConnectDevice(u32),
+    DisconnectDevice(u32),
+    /// Start Settings on its Bluetooth page.
+    OpenBluetoothSettings,
     /// Bring a window to the front.
     Activate(u32),
     MinimizeFocused,
@@ -161,7 +173,10 @@ impl Switch {
     pub fn action(self) -> Action {
         match self {
             Switch::Wifi => Action::ToggleWifi,
-            Switch::Bluetooth => Action::ToggleBluetooth,
+            // Not a toggle: Bluetooth is a list of things to pick from,
+            // and turning the radio off is one row of that list rather
+            // than the only thing the tile can do.
+            Switch::Bluetooth => Action::OpenBluetoothMenu,
             Switch::DoNotDisturb => Action::ToggleDoNotDisturb,
             // The tile toggles to whichever one it is not; the model fills
             // the argument in.
@@ -496,6 +511,12 @@ fn with_shortcut(row: Row, shortcut: &Option<String>) -> Row {
 pub fn system_menu(appearance: Appearances, shortcuts: &Shortcuts) -> Vec<Row> {
     vec![
         Row::new("About BitUI", Action::None).disabled(),
+        // The way into Settings. Without this row there was none at all
+        // from the desktop: Settings could only be reached from inside the
+        // Wi-Fi and Bluetooth menus, which is no way to find the place you
+        // change how the desktop looks.
+        Row::new("System Settings…", Action::OpenSettings),
+        Row::new("Terminal", Action::OpenTerminal),
         Row::new("Applications…", Action::ShowApplications).divider(),
         Row::new("Light Appearance", Action::Appearance { dark: false })
             .checked(appearance == Appearances::Light),
@@ -629,6 +650,91 @@ pub fn wifi_menu(wifi: &crate::net::Wifi) -> Vec<Row> {
         rows.push(Row::new("Disconnect", Action::DisconnectNetwork));
     }
     rows.push(Row::new("Network Settings…", Action::OpenNetworkSettings));
+    rows
+}
+
+/// The Bluetooth menu: the devices you have, and which one you are using.
+///
+/// The same shape as [`wifi_menu`], because it answers the same question —
+/// which of these do I want to be on? — and a desktop where two menus that
+/// do the same job look different is a desktop that has to be learned twice.
+///
+/// Pairing something new is not here; see [`crate::bt`] for why. The last
+/// row goes to Settings, exactly as the Wi-Fi menu's does.
+pub fn bluetooth_menu(bluetooth: &crate::bt::Bluetooth) -> Vec<Row> {
+    let mut rows = Vec::new();
+    rows.push(
+        Row::new(
+            if bluetooth.powered {
+                "Bluetooth: On"
+            } else {
+                "Bluetooth: Off"
+            },
+            Action::ToggleBluetooth,
+        )
+        .checked(bluetooth.powered)
+        .divider(),
+    );
+
+    if !bluetooth.available {
+        rows.push(
+            Row::new(
+                bluetooth
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| "No Bluetooth adapter".to_owned()),
+                Action::None,
+            )
+            .disabled()
+            .divider(),
+        );
+        rows.push(Row::new("Bluetooth Settings…", Action::OpenBluetoothSettings));
+        return rows;
+    }
+
+    if !bluetooth.powered {
+        rows.push(Row::new("Bluetooth Settings…", Action::OpenBluetoothSettings));
+        return rows;
+    }
+
+    if bluetooth.devices.is_empty() {
+        let label = if bluetooth.discovering {
+            "Looking for devices…"
+        } else {
+            "No devices found"
+        };
+        rows.push(Row::new(label, Action::None).disabled().divider());
+    }
+
+    for (index, device) in bluetooth.devices.iter().enumerate() {
+        // What the row says on the right is whichever of these is worth
+        // knowing: a charge if the device reports one, otherwise its state.
+        // Both at once makes a long row out of a short fact.
+        let detail = match (device.battery, device.connected, device.paired) {
+            (Some(percent), true, _) => format!("{percent}%"),
+            (_, true, _) => "Connected".to_owned(),
+            (_, false, true) => String::new(),
+            (_, false, false) => "Not paired".to_owned(),
+        };
+        let action = if device.connected {
+            Action::DisconnectDevice(index as u32)
+        } else {
+            Action::ConnectDevice(index as u32)
+        };
+        rows.push(
+            Row::new(device.name.clone(), action)
+                .checked(device.connected)
+                .detail(detail),
+        );
+    }
+
+    if let Some(message) = bluetooth.message.as_ref() {
+        rows.push(Row::new(message.clone(), Action::None).disabled());
+    }
+
+    let last = rows.len() - 1;
+    rows[last] = rows[last].clone().divider();
+    rows.push(Row::new("Bluetooth Settings…", Action::OpenBluetoothSettings));
     rows
 }
 
@@ -1071,35 +1177,339 @@ fn sun(canvas: &mut Canvas<'_>, box_: Rectangle<i32, Logical>, colour: Rgba) {
 }
 
 /// A speaker, for the volume slider.
+///
+/// Three parts, and they must not run into one another: a square body, a
+/// cone flaring out of it, and two arcs for the sound coming off the mouth
+/// of the cone. The arcs used to be centred *inside* the cone — radius
+/// 0.26 about a point at 0.46, on a cone reaching 0.50 — so the first one
+/// was drawn straight through the solid shape and the whole glyph read as
+/// one blob with a notch in it rather than as a speaker.
+///
+/// Now the arcs are struck about the mouth of the cone and start outside
+/// it, so there is always clear space between the body and the sound.
 fn speaker(canvas: &mut Canvas<'_>, box_: Rectangle<i32, Logical>, colour: Rgba) {
     let size = box_.size.w.min(box_.size.h) as f32;
     let x = box_.loc.x as f32;
     let y = box_.loc.y as f32 + box_.size.h as f32 / 2.0;
+
+    // Body and cone as one shape: the join between them is not a line
+    // anybody should be able to see. The body is about as wide as it is
+    // tall — a tall narrow one reads as a flag on a pole rather than as a
+    // speaker.
+    let mouth = 0.56;
     canvas.fill_polygon(
         &[
-            (x + size * 0.10, y - size * 0.14),
-            (x + size * 0.28, y - size * 0.14),
-            (x + size * 0.50, y - size * 0.38),
-            (x + size * 0.50, y + size * 0.38),
-            (x + size * 0.28, y + size * 0.14),
-            (x + size * 0.10, y + size * 0.14),
+            (x + size * 0.08, y - size * 0.14),
+            (x + size * 0.34, y - size * 0.14),
+            (x + size * mouth, y - size * 0.32),
+            (x + size * mouth, y + size * 0.32),
+            (x + size * 0.34, y + size * 0.14),
+            (x + size * 0.08, y + size * 0.14),
         ],
         colour,
     );
-    canvas.stroke_arc(
-        x + size * 0.46,
-        y,
-        size * 0.26,
-        -std::f32::consts::FRAC_PI_4,
-        std::f32::consts::FRAC_PI_2,
-        (size * 0.1).max(1.0),
-        colour,
-    );
+
+    // Two arcs struck about the mouth of the cone, so they start where the
+    // solid shape ends and there is clear air between the two.
+    //
+    // `stroke_arc` measures clockwise from twelve o'clock, so east — which
+    // is where the sound goes — is a quarter turn round, not zero. Centring
+    // the sweep on zero puts the arcs on top of the speaker, which is
+    // exactly what this glyph used to do.
+    let thickness = (size * 0.085).max(1.0);
+    let spread = std::f32::consts::FRAC_PI_2 * 1.05;
+    let east = std::f32::consts::FRAC_PI_2;
+    for radius in [0.10, 0.21] {
+        canvas.stroke_arc(
+            x + size * mouth,
+            y,
+            size * radius,
+            east - spread / 2.0,
+            spread,
+            thickness,
+            colour,
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bt::{Bluetooth, Device, Kind};
+
+    fn device(name: &str, connected: bool, battery: Option<u8>) -> Device {
+        Device {
+            id: format!("/org/bluez/hci0/dev_{name}"),
+            name: name.to_owned(),
+            kind: Kind::Headphones,
+            paired: true,
+            trusted: true,
+            connected,
+            battery,
+        }
+    }
+
+    fn radio(devices: Vec<Device>) -> Bluetooth {
+        Bluetooth {
+            available: true,
+            powered: true,
+            discovering: false,
+            devices,
+            message: None,
+        }
+    }
+
+    /// The index a row carries has to index the *device list*, not the
+    /// row list. Row zero is the on/off switch, so an action built from
+    /// the row's own position connects you to the device above the one
+    /// you clicked — and the last row disconnects nothing at all.
+    #[test]
+    fn a_device_row_points_at_the_device_it_names() {
+        let radio = radio(vec![
+            device("Speakers", true, None),
+            device("Keyboard", false, None),
+            device("Mouse", false, None),
+        ]);
+        let rows = bluetooth_menu(&radio);
+
+        for (index, expected) in radio.devices.iter().enumerate() {
+            let row = rows
+                .iter()
+                .find(|row| row.label == expected.name)
+                .unwrap_or_else(|| panic!("no row for {}", expected.name));
+            let picked = match row.action {
+                Action::ConnectDevice(i) | Action::DisconnectDevice(i) => i as usize,
+                other => panic!("{} carries {other:?}", expected.name),
+            };
+            assert_eq!(picked, index, "the row for {} picks the wrong device", expected.name);
+            assert_eq!(
+                radio.device(picked).map(|d| d.name.as_str()),
+                Some(expected.name.as_str())
+            );
+        }
+    }
+
+    /// Clicking what you are already using disconnects it; clicking
+    /// anything else connects it.
+    #[test]
+    fn the_row_does_the_opposite_of_what_is_already_true() {
+        let rows = bluetooth_menu(&radio(vec![
+            device("Speakers", true, None),
+            device("Keyboard", false, None),
+        ]));
+        let action = |name: &str| rows.iter().find(|r| r.label == name).unwrap().action;
+        assert!(matches!(action("Speakers"), Action::DisconnectDevice(0)));
+        assert!(matches!(action("Keyboard"), Action::ConnectDevice(1)));
+        assert!(rows.iter().find(|r| r.label == "Speakers").unwrap().checked);
+        assert!(!rows.iter().find(|r| r.label == "Keyboard").unwrap().checked);
+    }
+
+    /// A charge is worth more than the word "Connected", which the tick
+    /// already says. Only one of the two is ever shown.
+    #[test]
+    fn the_detail_column_says_the_more_useful_of_the_two_things() {
+        let rows = bluetooth_menu(&radio(vec![
+            device("With battery", true, Some(72)),
+            device("Without", true, None),
+            device("Idle", false, None),
+        ]));
+        let detail = |name: &str| {
+            rows.iter()
+                .find(|r| r.label == name)
+                .unwrap()
+                .detail
+                .clone()
+        };
+        assert_eq!(detail("With battery"), "72%");
+        assert_eq!(detail("Without"), "Connected");
+        assert_eq!(detail("Idle"), "", "a paired device at rest needs no caption");
+    }
+
+    /// With the radio off there is nothing to list, and the menu must not
+    /// pretend otherwise by showing stale devices.
+    #[test]
+    fn a_radio_that_is_off_lists_nothing() {
+        let mut radio = radio(vec![device("Speakers", true, None)]);
+        radio.powered = false;
+        let rows = bluetooth_menu(&radio);
+        assert!(
+            !rows.iter().any(|row| row.label == "Speakers"),
+            "the menu listed a device while the radio was off"
+        );
+        assert_eq!(rows[0].label, "Bluetooth: Off");
+        assert!(!rows[0].checked);
+    }
+
+    /// "No devices" and "no Bluetooth at all" are different problems, and
+    /// a menu that shows an empty list for both tells you nothing.
+    #[test]
+    fn no_adapter_says_so_rather_than_showing_an_empty_list() {
+        let bluetooth = Bluetooth {
+            available: false,
+            message: Some("BlueZ will not talk to this user".to_owned()),
+            ..Bluetooth::default()
+        };
+        let rows = bluetooth_menu(&bluetooth);
+        assert!(rows
+            .iter()
+            .any(|row| row.label.contains("will not talk") && !row.enabled));
+
+        let silent = Bluetooth::default();
+        let rows = bluetooth_menu(&silent);
+        assert!(rows.iter().any(|row| row.label == "No Bluetooth adapter"));
+    }
+
+    /// However the menu ends up, the way out of it is the last row.
+    #[test]
+    fn every_version_of_the_menu_ends_at_settings() {
+        let versions = [
+            Bluetooth::default(),
+            Bluetooth { available: true, ..Bluetooth::default() },
+            radio(vec![]),
+            radio(vec![device("Speakers", true, Some(50))]),
+        ];
+        for bluetooth in versions {
+            let rows = bluetooth_menu(&bluetooth);
+            let last = rows.last().expect("an empty menu");
+            assert_eq!(last.label, "Bluetooth Settings…");
+            assert_eq!(last.action, Action::OpenBluetoothSettings);
+            assert!(last.enabled);
+        }
+    }
+
+    /// Renders the Bluetooth menu large, for a person to look at.
+    ///
+    /// Offline on purpose: it paints a made-up device list rather than the
+    /// real one, so that looking at the menu never starts a discovery scan
+    /// on the machine running the tests. Discovery competes for airtime
+    /// with anything playing over a Bluetooth headset.
+    #[test]
+    fn the_bluetooth_menu_renders_for_review() {
+        let Some(mut body) = crate::shell::draw::text::Font::discover(None) else {
+            eprintln!("no system font; skipping the review render");
+            return;
+        };
+        let mut strong = crate::shell::draw::text::Font::discover_strong(None);
+
+        let bluetooth = Bluetooth {
+            available: true,
+            powered: true,
+            discovering: true,
+            devices: vec![
+                Device { kind: Kind::Speaker, ..device("EDIFIER CX7", true, Some(72)) },
+                Device { kind: Kind::Keyboard, ..device("MX Keys", false, None) },
+                Device { kind: Kind::Mouse, ..device("MX Master 3S", false, None) },
+                Device {
+                    paired: false,
+                    trusted: false,
+                    ..device("Someone's Galaxy Buds", false, None)
+                },
+            ],
+            message: None,
+        };
+        let rows = bluetooth_menu(&bluetooth);
+
+        let shape = shape();
+        let mut fonts = Fonts {
+            body: Some(&mut body),
+            strong: strong.as_mut(),
+        };
+        let width = menu_width(&shape, &rows, &mut fonts);
+        let height = menu_height(&shape, &rows);
+        let appearance = Appearance {
+            width,
+            height,
+            content: Content::Menu(rows),
+            hovered: Some(2),
+            pressed: None,
+            on_dark: true,
+            fade: STEPS,
+        };
+
+        let mut data = vec![0u8; (width * height * 4) as usize];
+        {
+            let mut canvas = Canvas::new(&mut data, width, height).unwrap();
+            paint(&mut canvas, &shape, &appearance, &mut fonts);
+        }
+        bitui_draw::canvas::dump_reference_image("bluetooth-menu", &data, width, height);
+    }
+
+    /// The speaker points right, and its sound comes out of the cone.
+    ///
+    /// `stroke_arc` measures clockwise from twelve, so a sweep centred on
+    /// zero puts the arcs directly *above* the speaker. That is what the
+    /// glyph did: it read as a flag on a pole with a scribble over it. A
+    /// speaker is a wide glyph, not a tall one, and that one measurement
+    /// catches the mistake.
+    #[test]
+    fn the_speaker_faces_right_rather_than_up() {
+        let side = 96;
+        let mut data = vec![0u8; (side * side * 4) as usize];
+        {
+            let mut canvas = Canvas::new(&mut data, side, side).unwrap();
+            speaker(
+                &mut canvas,
+                Rectangle::new(Point::from((8, 8)), Size::from((side - 16, side - 16))),
+                Rgba::new(1.0, 1.0, 1.0, 1.0),
+            );
+        }
+        let canvas = Canvas::new(&mut data, side, side).unwrap();
+        let painted: Vec<(i32, i32)> = (0..side)
+            .flat_map(|y| (0..side).map(move |x| (x, y)))
+            .filter(|(x, y)| canvas.pixel(*x, *y).is_some_and(|p| p.a > 0.5))
+            .collect();
+        assert!(!painted.is_empty(), "nothing was drawn at all");
+
+        let left = painted.iter().map(|(x, _)| *x).min().unwrap();
+        let right = painted.iter().map(|(x, _)| *x).max().unwrap();
+        let top = painted.iter().map(|(_, y)| *y).min().unwrap();
+        let bottom = painted.iter().map(|(_, y)| *y).max().unwrap();
+        assert!(
+            right - left > bottom - top,
+            "the speaker is {}x{}: taller than it is wide, so the sound is \
+             coming out of the top of it",
+            right - left,
+            bottom - top
+        );
+
+        // And it is symmetric about its own middle, as a speaker seen from
+        // the side has to be.
+        //
+        // Measured against the axis the glyph was drawn about — the middle
+        // of the box it was given — rather than the middle of what came
+        // out. Halving the painted extents in whole pixels lands half a row
+        // off centre, and one row of a glyph this size is fifty pixels of
+        // apparent lopsidedness that is not there.
+        let axis = 8 + (side - 16) / 2;
+        let above = painted.iter().filter(|(_, y)| *y < axis).count();
+        let below = painted.iter().filter(|(_, y)| *y >= axis).count();
+        // A proportional bound, not an absolute one: neither the polygon
+        // fill nor the arcs rasterise to an exact mirror across a
+        // half-pixel boundary, and a handful of pixels either way on a
+        // glyph of well over a thousand is the rasteriser, not the shape.
+        let apart = (above as i32 - below as i32).abs();
+        let total = (above + below) as i32;
+        assert!(
+            apart * 50 <= total,
+            "lopsided: {above} above, {below} below the axis"
+        );
+    }
+
+    /// Renders the speaker large, for a person to look at.
+    #[test]
+    fn the_speaker_renders_for_review() {
+        let side = 96;
+        let mut data = vec![0u8; (side * side * 4) as usize];
+        {
+            let mut canvas = Canvas::new(&mut data, side, side).unwrap();
+            speaker(
+                &mut canvas,
+                Rectangle::new(Point::from((8, 8)), Size::from((side - 16, side - 16))),
+                Rgba::new(1.0, 1.0, 1.0, 1.0),
+            );
+        }
+        bitui_draw::canvas::dump_reference_image("glyph-speaker", &data, side, side);
+    }
 
     fn shape() -> Shape {
         Shape::new(&Metrics::new(28))
@@ -1159,7 +1569,7 @@ mod tests {
         let last = places.last().unwrap();
         assert_eq!(
             menu_height(&shape, &rows),
-            last.loc.y + last.size.h + shape.padding + shape.divider * 0,
+            last.loc.y + last.size.h + shape.padding,
             "a menu with space left under the last row has a dead strip in it"
         );
     }

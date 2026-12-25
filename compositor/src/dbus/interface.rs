@@ -99,7 +99,7 @@ impl Compositor {
         })
     }
 
-    /// Activate one of the four window controls on a window.
+    /// Activate one of the three window controls on a window.
     ///
     /// `control` is `force-kill`, `close`, `minimize` or `zoom`. This is the
     /// same path a click on the control takes, confirmation dialog included —
@@ -123,6 +123,27 @@ impl Compositor {
             reply,
         })?
         .map_err(zbus::fdo::Error::Failed)
+    }
+
+    /// Read the configuration file again and apply it to the running
+    /// desktop.
+    ///
+    /// Settings calls this after it saves. A config that no longer parses
+    /// is refused and the running desktop is left exactly as it was: a
+    /// typo should not take a session down.
+    async fn reload_config(&self) -> zbus::fdo::Result<()> {
+        self.ask(|reply| Request::ReloadConfig { reply })?
+            .map_err(zbus::fdo::Error::Failed)
+    }
+
+    /// Open or close BitUI's own terminal.
+    ///
+    /// The terminal is drawn by the compositor, so there is otherwise no
+    /// way to open one without a pointer or a keybinding — which is what
+    /// the integration suite needs.
+    async fn terminal(&self, open: bool) -> zbus::fdo::Result<()> {
+        self.ask(|reply| Request::Terminal { open, reply })?
+            .map_err(zbus::fdo::Error::Failed)
     }
 
     /// Raise and focus a window, as clicking its Dock icon does. A minimized

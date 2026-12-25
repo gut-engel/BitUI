@@ -7,10 +7,12 @@ philosophy of modern macOS — as an original implementation, on
 Wayland. It is a desktop environment: a compositor, a shell and a set of system
 applications. Not a theme, not a skin, not a pile of extensions.
 
-**Status: early. Milestone M0 of 9 is complete** — project foundations and a
-minimal Wayland compositor that hosts real clients. The global menu bar, the
-four window controls, the Dock and search are designed but not yet built. See
-[ROADMAP.md](ROADMAP.md) for exactly what works and what does not.
+**Status: usable, unfinished.** The compositor hosts real clients and draws
+the menu bar, the Dock, the Control Centre and the window controls itself.
+It ships four programs: the compositor, Settings, a terminal and a login
+screen. What is not built is listed plainly in
+[ROADMAP.md](ROADMAP.md) — the global application menu (File, Edit…) is the
+large one.
 
 Nothing in this repository is a mockup. Features that are not implemented are
 absent, not faked.
@@ -20,13 +22,44 @@ absent, not faked.
 - **A genuinely global menu bar.** One menu bar, top-left of the screen, no
   opaque panel behind it. The focused application's menus appear there; no
   application draws its own menu bar.
-- **Four window controls**, always in this order:
-  **RED** force-kill · **GREY** close · **YELLOW** minimize · **GREEN** zoom.
-  Red terminates the application's whole process scope so nothing survives in
-  the background; grey is an ordinary close.
+- **Three window controls**, always in this order:
+  **RED** close · **YELLOW** minimize · **GREEN** zoom.
+  Red is an ordinary close — and *held down*, it force-quits: it terminates the
+  application's whole process scope, so nothing survives in the background.
+  The button fills as you hold it, which is a confirmation you cannot dismiss
+  by reflex.
 - **Light.** BitUI's own idle memory cost is budgeted and measured, not hoped
   for. See [ARCHITECTURE.md](ARCHITECTURE.md) §11.
 - **Original throughout.** No Apple code, assets, artwork or trademarks.
+
+## Installing
+
+```sh
+scripts/install.sh              # build, test, install into /usr/local
+scripts/install.sh --greeter    # and use BitUI's own login screen
+scripts/install.sh --uninstall  # put everything back
+```
+
+It refuses to install if the tests do not pass, because a desktop that
+fails its own tests is one you may not be able to log out of.
+
+`--greeter` is separate and opt-in. BitUI's login screen is a
+[greetd](https://sr.ht/~kennylevinsen/greetd/) greeter: greetd owns the PAM
+conversation and starts the session, and BitUI only draws the screen and
+relays what is typed. Nothing in BitUI runs as root or checks a password —
+authentication is the one part of a desktop where a mistake is not a bug
+but a way into the machine, so it is left to a small daemon built for it.
+The flag backs up your existing greetd config and tells you how to undo
+everything before it changes anything.
+
+## What it ships
+
+| | |
+|---|---|
+| `bitui-compositor` | The compositor, and the shell it draws: menu bar, Dock, Control Centre, window controls |
+| `bitui-settings` | Settings, as an ordinary Wayland client |
+| `bitui-terminal` | A terminal with its own VT engine, tabs, 256-colour and truecolour |
+| `bitui-greeter` | The login screen |
 
 ## Documentation
 

@@ -13,6 +13,19 @@ edition = "2021"
 description = "BitUI's software canvas and glyph rasteriser"
 license = "GPL-3.0-or-later"
 
+[features]
+# Pixel read-back and reference-image dumping, for tests.
+#
+# These used to be `#[cfg(test)]`, which worked while the canvas was a module
+# *inside* the compositor. It is a crate of its own now, and `cfg(test)` is
+# set only for the crate being tested — never for its dependencies — so the
+# compositor's own tests could no longer see them and the suite stopped
+# compiling. A feature is the only thing that crosses a crate boundary.
+#
+# Off by default, and the compositor turns it on in `dev-dependencies` only,
+# so none of it is built into a shipping binary.
+testing = []
+
 [dependencies]
 # Only `smithay::utils` — the geometry types both ends already speak. No
 # features, so none of the compositor machinery is built for a client.

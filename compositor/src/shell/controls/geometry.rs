@@ -1,4 +1,4 @@
-//! Where the four window controls are, and what a point on a window hits.
+//! Where the three window controls are, and what a point on a window hits.
 //!
 //! Pure geometry: no Wayland, no GPU, no state. Hit-testing is the part of
 //! this that is easy to get subtly wrong — a button one pixel off, or a hit
@@ -70,7 +70,7 @@ impl Control {
 /// Moving a window is `Super`+drag, handled in `input::frame`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameHit {
-    /// One of the four controls.
+    /// One of the three controls.
     Control(Control),
     /// The resize halo around the window edge.
     Resize(ResizeEdgeBits),
@@ -161,7 +161,7 @@ impl Metrics {
             gap: scale(8).max(2),
             left_margin: scale(13).max(3),
             hit_padding: scale(3).max(1),
-            resize_halo: 6,
+            resize_halo: scale(8).max(4),
             notch_fillet: scale(7).max(2),
             drag_space: scale(40).max(12),
         }
@@ -173,7 +173,7 @@ impl Metrics {
         self.left_margin + count * self.diameter + (count - 1) * self.gap
     }
 
-    /// The notch: the shape the four controls sit on.
+    /// The notch: the shape the three controls sit on.
     ///
     /// It sits **above** the window's top edge, not over its content, so an
     /// application loses no pixels to it at all. Its origin is therefore
@@ -189,17 +189,6 @@ impl Metrics {
                 self.controls_width() + self.left_margin + self.drag_space,
                 self.height,
             )),
-        )
-    }
-
-    /// The part of the notch that is a handle rather than a control: from
-    /// the end of the control row to the end of the notch.
-    pub fn drag_rect(&self) -> Rectangle<i32, Logical> {
-        let notch = self.notch_rect();
-        let from = self.controls_width() + self.hit_padding;
-        Rectangle::new(
-            Point::from((from, notch.loc.y)),
-            Size::from(((notch.size.w - from).max(0), notch.size.h)),
         )
     }
 

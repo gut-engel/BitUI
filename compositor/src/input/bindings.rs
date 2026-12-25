@@ -139,6 +139,8 @@ pub enum Action {
     /// GREEN: zoom / restore.
     ZoomWindow,
     Spawn(String),
+    /// Open BitUI's own terminal, or close it if it is already up.
+    Terminal,
     Quit,
 }
 
@@ -159,6 +161,7 @@ impl Action {
             "force-kill-window" => Self::ForceKillWindow,
             "minimize-window" => Self::MinimizeWindow,
             "zoom-window" => Self::ZoomWindow,
+            "terminal" => Self::Terminal,
             "quit" => Self::Quit,
             _ => return None,
         })

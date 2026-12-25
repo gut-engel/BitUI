@@ -28,9 +28,11 @@ pub mod apps;
 pub mod backdrop;
 pub mod glyph;
 pub mod launcher;
+pub mod mixer;
 pub mod layout;
 pub mod paint;
 pub mod popover;
+pub mod scroll;
 pub mod status;
 
 use std::time::Instant;
@@ -54,6 +56,27 @@ pub const SETTINGS_APP_ID: &str = "org.bitui.Settings";
 /// development build and an unpackaged install both put it, and it is the
 /// copy that matches this compositor. `PATH` otherwise, for a packaged
 /// install where the two live in the same `bin` anyway.
+/// Where a sibling BitUI program is, preferring the one beside this
+/// binary so a build tree runs its own rather than one installed earlier.
+fn sibling_binary(name: &str) -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(name)))
+        .filter(|path| path.is_file())
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.to_owned())
+}
+
+pub const TERMINAL_APP_ID: &str = "org.bitui.Terminal";
+
+pub fn terminal_binary() -> String {
+    sibling_binary("bitui-terminal")
+}
+
+pub fn greeter_binary() -> String {
+    sibling_binary("bitui-greeter")
+}
+
 pub fn settings_binary() -> String {
     const NAME: &str = "bitui-settings";
     std::env::current_exe()
@@ -63,6 +86,12 @@ pub fn settings_binary() -> String {
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|| NAME.to_owned())
 }
+
+/// How many pixels of a touchpad swipe make one notch of a wheel.
+///
+/// Chosen so a comfortable one-finger flick turns about one page of the
+/// launcher, rather than all of them.
+pub const PIXELS_PER_NOTCH: f32 = 40.0;
 
 /// How long a menu takes to fade in.
 pub const MENU_TIME: std::time::Duration = std::time::Duration::from_millis(110);
@@ -137,38 +166,96 @@ pub struct OpenLauncher {
 }
 
 /// The menu bar and the Dock, and everything they are drawn from.
-pub struct Panels {
-    pub metrics: Metrics,
-    pub status: Status,
-
-    /// The blurred image of what is behind each panel, and a number that
-    /// changes whenever either is re-read: the panels' appearance keys carry
-    /// it, which is how a new backdrop reaches the screen and how an
-    /// unchanged one costs nothing (`backend::backdrop`).
-    pub bar_backdrop: Option<backdrop::Backdrop>,
-    pub dock_backdrop: Option<backdrop::Backdrop>,
-    pub backdrop_generation: u32,
-    pub last_backdrop: Option<Instant>,
-
-    /// Where the bar is, in global coordinates.
+/// The panels on one screen.
+///
+/// One of these per screen that shows a menu bar or a Dock, which is what
+/// `appearance.menu_bar` and `appearance.dock` decide. The geometry, the
+/// painted surfaces and the frosted backdrops are all per screen because
+/// they are all properties of the screen: two monitors of different widths
+/// need two differently-sized bars, and the scene behind each one is its own.
+///
+/// What is *not* here is anything to do with the pointer or with what is
+/// open. There is one pointer and one open menu on a desktop however many
+/// screens it has, so hover, press, the popover and the launcher stay on
+/// [`Panels`] itself.
+pub struct Strip {
+    /// The connector name of the screen these belong to (`eDP-1`), which is
+    /// how a strip is matched to an output across a hotplug.
+    pub output: String,
+    /// Where the bar is, in global coordinates. Empty when this screen has
+    /// no bar.
     pub bar_rect: Rectangle<i32, Logical>,
     pub bar_items: Vec<Placed<Item>>,
-    pub bar_hovered: Option<Item>,
-    pub bar_pressed: Option<Item>,
     pub bar_surface: Painted<BarAppearance>,
-
-    /// Where the Dock is, or `None` when there are no windows to show.
+    /// Where the Dock is, or `None` when this screen has no Dock or there
+    /// are no windows to show in it.
     pub dock_rect: Option<Rectangle<i32, Logical>>,
     pub dock_items: Vec<Placed<DockItem>>,
-    pub dock_hovered: Option<DockItem>,
-    pub dock_pressed: Option<DockItem>,
+    pub dock_surface: Painted<DockAppearance>,
     /// Where the pointer is along the Dock, as a fractional tile index, and
     /// how far the magnification has come in. Separate so that the Dock
     /// swells and settles rather than snapping the moment the pointer
     /// crosses its edge.
     pub dock_pointer: Option<f32>,
     pub dock_magnify: f32,
-    pub dock_surface: Painted<DockAppearance>,
+    /// The blurred image of what is behind each panel on this screen
+    /// (`backend::backdrop`).
+    pub bar_backdrop: Option<backdrop::Backdrop>,
+    pub dock_backdrop: Option<backdrop::Backdrop>,
+    /// When this screen's glass was last re-read. Per screen, because one
+    /// timer for the whole desktop would have two screens taking it in
+    /// turns and each one's glass updating at half the intended rate.
+    pub last_backdrop: Option<Instant>,
+    /// Whether this screen shows each panel at all.
+    pub has_bar: bool,
+    pub has_dock: bool,
+}
+
+impl Strip {
+    fn new(output: String) -> Self {
+        Self {
+            output,
+            bar_rect: Rectangle::default(),
+            bar_items: Vec::new(),
+            bar_surface: Painted::new(),
+            dock_rect: None,
+            dock_items: Vec::new(),
+            dock_surface: Painted::new(),
+            dock_pointer: None,
+            dock_magnify: 0.0,
+            bar_backdrop: None,
+            dock_backdrop: None,
+            last_backdrop: None,
+            has_bar: false,
+            has_dock: false,
+        }
+    }
+
+    /// Repaint both surfaces next time round, whatever their keys say.
+    pub fn invalidate(&mut self) {
+        self.bar_surface.invalidate();
+        self.dock_surface.invalidate();
+    }
+}
+
+pub struct Panels {
+    pub metrics: Metrics,
+    pub status: Status,
+
+    /// The panels, one entry per screen that has any.
+    pub strips: Vec<Strip>,
+
+    /// Changes whenever any backdrop is re-read: the panels' appearance keys
+    /// carry it, which is how a new backdrop reaches the screen and how an
+    /// unchanged one costs nothing (`backend::backdrop`).
+    pub backdrop_generation: u32,
+
+    /// There is one pointer, so there is one hovered and one pressed item,
+    /// whichever screen they are on.
+    pub bar_hovered: Option<Item>,
+    pub bar_pressed: Option<Item>,
+    pub dock_hovered: Option<DockItem>,
+    pub dock_pressed: Option<DockItem>,
 
     /// The menu or Control Centre that is open, if any.
     pub open: Option<Open>,
@@ -183,49 +270,72 @@ pub struct Panels {
     pub apps: Apps,
     pub icons: IconCache,
     pub launcher: Option<OpenLauncher>,
+    /// Gathers a touchpad's fine scroll deltas into whole notches.
+    pub wheel: scroll::Wheel,
 }
 
 impl std::fmt::Debug for Panels {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Panels")
-            .field("bar", &self.bar_rect)
-            .field("dock", &self.dock_rect)
+            .field(
+                "strips",
+                &self
+                    .strips
+                    .iter()
+                    .map(|strip| (strip.output.as_str(), strip.bar_rect, strip.dock_rect))
+                    .collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
 
 impl Panels {
     /// What the scene behind the menu bar says, for Automatic appearance.
+    ///
+    /// Read off the first screen that has a bar. Appearance is one decision
+    /// for the whole desktop — a light menu bar on one monitor and a dark one
+    /// on the next would be two desktops — so one screen has to speak for all
+    /// of them, and the first is the stable choice.
     pub fn bar_reads_dark(&self) -> Option<bool> {
-        backdrop::Glassware::reads_dark(self.bar_backdrop.as_ref())
+        self.strips
+            .iter()
+            .find(|strip| strip.has_bar)
+            .and_then(|strip| backdrop::Glassware::reads_dark(strip.bar_backdrop.as_ref()))
+    }
+
+    /// The panels on a named screen.
+    pub fn strip(&self, output: &str) -> Option<&Strip> {
+        self.strips.iter().find(|strip| strip.output == output)
+    }
+
+    pub fn strip_mut(&mut self, output: &str) -> Option<&mut Strip> {
+        self.strips.iter_mut().find(|strip| strip.output == output)
+    }
+
+    /// Repaint every screen's panels next time round.
+    pub fn invalidate(&mut self) {
+        for strip in &mut self.strips {
+            strip.invalidate();
+        }
     }
 
     pub fn new(bar_height: i32) -> Self {
         Self {
             metrics: Metrics::new(bar_height),
             status: Status::new(),
-            bar_backdrop: None,
-            dock_backdrop: None,
+            strips: Vec::new(),
             backdrop_generation: 0,
-            last_backdrop: None,
-            bar_rect: Rectangle::default(),
-            bar_items: Vec::new(),
             bar_hovered: None,
             bar_pressed: None,
-            bar_surface: Painted::new(),
-            dock_rect: None,
-            dock_items: Vec::new(),
             dock_hovered: None,
             dock_pressed: None,
-            dock_pointer: None,
-            dock_magnify: 0.0,
-            dock_surface: Painted::new(),
             open: None,
             do_not_disturb: false,
             shape: Shape::new(&Metrics::new(bar_height)),
             apps: Apps::default(),
             icons: IconCache::default(),
             launcher: None,
+            wheel: scroll::Wheel::default(),
         }
     }
 
@@ -251,20 +361,26 @@ impl Panels {
                 )));
             }
         }
-        if let Some(dock) = self.dock_rect.filter(|rect| rect.to_f64().contains(point)) {
-            let _ = dock;
-            return Some(
-                layout::item_at(&self.dock_items, point)
-                    .map(PanelHit::Dock)
-                    .unwrap_or(PanelHit::DockSurface),
-            );
-        }
-        if self.bar_rect.to_f64().contains(point) {
-            return Some(
-                layout::item_at(&self.bar_items, point)
-                    .map(PanelHit::Bar)
-                    .unwrap_or(PanelHit::BarSurface),
-            );
+        // Whichever screen the point is on. The rectangles are in global
+        // coordinates and screens do not overlap, so at most one can match.
+        for strip in &self.strips {
+            if strip
+                .dock_rect
+                .is_some_and(|rect| rect.to_f64().contains(point))
+            {
+                return Some(
+                    layout::item_at(&strip.dock_items, point)
+                        .map(PanelHit::Dock)
+                        .unwrap_or(PanelHit::DockSurface),
+                );
+            }
+            if strip.bar_rect.to_f64().contains(point) {
+                return Some(
+                    layout::item_at(&strip.bar_items, point)
+                        .map(PanelHit::Bar)
+                        .unwrap_or(PanelHit::BarSurface),
+                );
+            }
         }
         None
     }
@@ -284,18 +400,55 @@ impl BitUiState {
     /// Taken out of the window zone by the same code that honours a layer
     /// surface's exclusive zone, so a window can no more be placed under the
     /// menu bar than under a panel of its own.
+    /// Only on the screens that actually have them. Reserving the bar's
+    /// strip on every screen while drawing the bar on one leaves a dead
+    /// band along the top of the others: no bar, and no window allowed
+    /// there either.
     pub fn panel_insets(&self, output: &Output) -> (i32, i32) {
         if !self.config.appearance.panels {
             return (0, 0);
         }
-        let top = self.panels.metrics.bar_height;
-        // The Dock only takes its strip when there is something in it.
-        let bottom = if self.dock_tiles(output).is_empty() {
-            0
+        // Before the first frame no strip exists yet, and a window mapped in
+        // that gap would be placed under a bar that is about to appear. The
+        // settings say what each screen is going to have, so they are asked
+        // directly rather than waiting for `sync_strips`.
+        let name = output.name();
+        let (has_bar, has_dock) = match self.panels.strip(&name) {
+            Some(strip) => (strip.has_bar, strip.has_dock),
+            None => self.panels_for(&name),
+        };
+
+        let top = if has_bar {
+            self.panels.metrics.bar_height
         } else {
+            0
+        };
+        // The Dock only takes its strip when there is something in it.
+        let bottom = if has_dock && !self.dock_tiles(output).is_empty() {
             self.panels.metrics.dock_zone()
+        } else {
+            0
         };
         (top, bottom)
+    }
+
+    /// Which panels a named screen should show, from the settings alone.
+    ///
+    /// The same decision [`Self::sync_strips`] makes, in a form that can be
+    /// asked before any strip exists.
+    fn panels_for(&self, name: &str) -> (bool, bool) {
+        use crate::shell::outputs::shows_on;
+        if !self.config.appearance.panels {
+            return (false, false);
+        }
+        let names: Vec<String> = self.space.outputs().map(|output| output.name()).collect();
+        let primary = crate::shell::outputs::primary(&names, &self.config.outputs);
+        let active = self.active_output().map(|output| output.name());
+        let (primary, active) = (primary.as_deref(), active.as_deref());
+        (
+            shows_on(self.config.appearance.menu_bar, name, primary, active),
+            shows_on(self.config.appearance.dock, name, primary, active),
+        )
     }
 
     /// The windows the Dock shows, oldest first so that tiles do not jump
@@ -319,12 +472,14 @@ impl BitUiState {
         }
         let elapsed = now.saturating_duration_since(self.last_panel_frame);
         self.last_panel_frame = now;
-        let Some(output) = self.active_output() else {
+        // Which screens show what, before anything is painted: a strip is
+        // created for each screen that has a panel and dropped for each that
+        // no longer does, so a screen unplugged or a setting changed takes
+        // effect on the next frame rather than leaving a bar behind.
+        self.sync_strips();
+        if self.panels.strips.is_empty() {
             return;
-        };
-        let Some(geometry) = self.space.output_geometry(&output) else {
-            return;
-        };
+        }
         // The Control Centre's own readings are only taken while it is
         // open; see `status::Status::refresh`.
         let detailed = matches!(
@@ -332,6 +487,14 @@ impl BitUiState {
             Some(Item::Status(Module::Controls))
         );
         self.panels.status.refresh(now, detailed);
+        // The volume is the one reading that costs a process, so it is asked
+        // for on the mixer thread rather than taken here, and only while the
+        // Control Centre is actually showing it.
+        if detailed {
+            if let Some(mixer) = self.mixer.as_ref() {
+                mixer.poll(now);
+            }
+        }
 
         // Automatic appearance can change under the desktop's feet — a dark
         // window moving under the bar is enough — so the palette everything
@@ -342,13 +505,103 @@ impl BitUiState {
             self.apply_appearance(dark);
         }
 
-        self.refresh_bar(&output, geometry);
-        self.refresh_dock(&output, geometry, elapsed);
+        let screens: Vec<(Output, Rectangle<i32, Logical>)> = self
+            .panels
+            .strips
+            .iter()
+            .filter_map(|strip| {
+                let output = self
+                    .space
+                    .outputs()
+                    .find(|output| output.name() == strip.output)?
+                    .clone();
+                let geometry = self.space.output_geometry(&output)?;
+                Some((output, geometry))
+            })
+            .collect();
+
+        for (output, geometry) in &screens {
+            self.refresh_bar(output, *geometry);
+            self.refresh_dock(output, *geometry, elapsed);
+        }
         self.refresh_popover(elapsed);
         self.refresh_launcher(elapsed);
     }
 
+    /// Bring the set of strips into line with the screens and the settings.
+    ///
+    /// Adds a strip for a screen that should have panels and has none, drops
+    /// one for a screen that is gone or has been switched off, and records
+    /// which of the two panels each screen shows. A strip that already exists
+    /// keeps its painted surfaces, so re-running this every frame costs two
+    /// comparisons per screen and no repaints.
+    fn sync_strips(&mut self) {
+        if !self.config.appearance.panels {
+            self.panels.strips.clear();
+            return;
+        }
+
+        let names: Vec<String> = self.space.outputs().map(|output| output.name()).collect();
+        // One decision per screen, taken once: `panels_for` is the same rule
+        // `panel_insets` uses, so the strip that is drawn and the strip that
+        // is reserved out of the window zone can never disagree.
+        let wanted: Vec<(String, bool, bool)> = names
+            .iter()
+            .map(|name| {
+                let (bar, dock) = self.panels_for(name);
+                (name.clone(), bar, dock)
+            })
+            .collect();
+
+        // Drop strips for screens that are gone or now show nothing.
+        self.panels.strips.retain(|strip| {
+            wanted
+                .iter()
+                .any(|(name, bar, dock)| *name == strip.output && (*bar || *dock))
+        });
+
+        for (name, has_bar, has_dock) in &wanted {
+            let (has_bar, has_dock) = (*has_bar, *has_dock);
+            if !has_bar && !has_dock {
+                continue;
+            }
+            match self.panels.strip_mut(name) {
+                Some(strip) => {
+                    if strip.has_bar != has_bar || strip.has_dock != has_dock {
+                        strip.has_bar = has_bar;
+                        strip.has_dock = has_dock;
+                        strip.invalidate();
+                    }
+                }
+                None => {
+                    let mut strip = Strip::new(name.clone());
+                    strip.has_bar = has_bar;
+                    strip.has_dock = has_dock;
+                    self.panels.strips.push(strip);
+                }
+            }
+        }
+
+        // Name order, so the first strip is a stable choice for the things
+        // that need one screen to speak for the desktop.
+        self.panels.strips.sort_by(|a, b| a.output.cmp(&b.output));
+    }
+
     fn refresh_bar(&mut self, output: &Output, geometry: Rectangle<i32, Logical>) {
+        let name = output.name();
+        if !self
+            .panels
+            .strip(&name)
+            .is_some_and(|strip| strip.has_bar)
+        {
+            // This screen shows no menu bar. Clear anything a previous
+            // setting left on it, so the strip does not keep rendering.
+            if let Some(strip) = self.panels.strip_mut(&name) {
+                strip.bar_rect = Rectangle::default();
+                strip.bar_items.clear();
+            }
+            return;
+        }
         let metrics = self.panels.metrics;
         let palette = self.palette;
         // One decision for the whole desktop: the appearance setting, with
@@ -437,29 +690,30 @@ impl BitUiState {
             backdrop: self.panels.backdrop_generation,
         };
 
-        let glass = self.panels.bar_backdrop.take();
-        self.panels.bar_surface.ensure(
-            bar.size.w,
-            bar.size.h,
-            &appearance,
-            |canvas| {
-                paint::paint_bar(
-                    canvas,
-                    &metrics,
-                    &palette,
-                    &appearance,
-                    glass.as_ref(),
-                    &mut fonts,
-                )
-            },
-        );
-        self.panels.bar_backdrop = glass;
+        if let Some(strip) = self.panels.strip_mut(&name) {
+            let glass = strip.bar_backdrop.take();
+            strip.bar_surface.ensure(
+                bar.size.w,
+                bar.size.h,
+                &appearance,
+                |canvas| {
+                    paint::paint_bar(
+                        canvas,
+                        &metrics,
+                        &palette,
+                        &appearance,
+                        glass.as_ref(),
+                        &mut fonts,
+                    )
+                },
+            );
+            strip.bar_backdrop = glass;
+            strip.bar_rect = bar;
+            strip.bar_items = items;
+        }
 
         self.font = body;
         self.font_strong = strong;
-        self.panels.bar_rect = bar;
-        self.panels.bar_items = items;
-        let _ = output;
     }
 
     fn refresh_dock(
@@ -468,6 +722,20 @@ impl BitUiState {
         geometry: Rectangle<i32, Logical>,
         elapsed: std::time::Duration,
     ) {
+        let name = output.name();
+        if !self
+            .panels
+            .strip(&name)
+            .is_some_and(|strip| strip.has_dock)
+        {
+            if let Some(strip) = self.panels.strip_mut(&name) {
+                strip.dock_rect = None;
+                strip.dock_items.clear();
+                strip.dock_pointer = None;
+                strip.dock_magnify = 0.0;
+            }
+            return;
+        }
         let metrics = self.panels.metrics;
         let on_dark = self.desktop_is_dark();
 
@@ -483,6 +751,7 @@ impl BitUiState {
         // order the Dock has had for twenty years.
         let mut tiles: Vec<Tile> = vec![Tile {
             item: DockItem::Launchpad,
+            builtin: None,
             icon: None,
             letter: String::new(),
             hue: 0,
@@ -495,6 +764,7 @@ impl BitUiState {
             let app_id = self.application_name(window);
             Tile {
                 item: DockItem::Window(self.window_id(window)),
+                builtin: (app_id == TERMINAL_APP_ID).then_some(paint::Builtin::Terminal),
                 icon: self
                     .panels
                     .apps
@@ -515,29 +785,30 @@ impl BitUiState {
         // Magnification eases in while the pointer is over the Dock and out
         // again when it leaves, so that a pointer crossing the Dock on its
         // way somewhere else does not make it jump.
-        let wanted = if self.panels.dock_pointer.is_some() {
-            1.0
-        } else {
-            0.0
-        };
-        self.panels.dock_magnify = super::controls::approach(
-            self.panels.dock_magnify,
+        let dock_pointer = self.panels.strip(&name).and_then(|strip| strip.dock_pointer);
+        let wanted = if dock_pointer.is_some() { 1.0 } else { 0.0 };
+        let magnify = super::controls::approach(
+            self.panels
+                .strip(&name)
+                .map(|strip| strip.dock_magnify)
+                .unwrap_or(0.0),
             wanted,
             elapsed,
             MAGNIFY_TIME,
         );
-        let lifts = layout::lifts(
-            tiles.len(),
-            self.panels.dock_pointer,
-            self.panels.dock_magnify,
-        );
+        if let Some(strip) = self.panels.strip_mut(&name) {
+            strip.dock_magnify = magnify;
+        }
+        let lifts = layout::lifts(tiles.len(), dock_pointer, magnify);
         for (tile, lift) in tiles.iter_mut().zip(lifts) {
             tile.lift = lift;
         }
 
         let Some(dock) = layout::dock_rect(&metrics, geometry, tiles.len()) else {
-            self.panels.dock_rect = None;
-            self.panels.dock_items.clear();
+            if let Some(strip) = self.panels.strip_mut(&name) {
+                strip.dock_rect = None;
+                strip.dock_items.clear();
+            }
             return;
         };
 
@@ -559,29 +830,8 @@ impl BitUiState {
             body: body.as_mut(),
             strong: strong.as_mut(),
         };
-        let glass = self.panels.dock_backdrop.take();
         let mut icons = std::mem::take(&mut self.panels.icons);
-        self.panels.dock_surface.ensure(
-            appearance.width,
-            appearance.height,
-            &appearance,
-            |canvas| {
-                paint::paint_dock(
-                    canvas,
-                    &metrics,
-                    &appearance,
-                    glass.as_ref(),
-                    &mut icons,
-                    &mut fonts,
-                )
-            },
-        );
-        self.panels.icons = icons;
-        self.panels.dock_backdrop = glass;
-        self.font = body;
-        self.font_strong = strong;
-
-        self.panels.dock_items = layout::lay_out_dock(
+        let items = layout::lay_out_dock(
             &metrics,
             dock,
             &appearance
@@ -590,7 +840,30 @@ impl BitUiState {
                 .map(|tile| tile.item)
                 .collect::<Vec<_>>(),
         );
-        self.panels.dock_rect = Some(dock);
+        if let Some(strip) = self.panels.strip_mut(&name) {
+            let glass = strip.dock_backdrop.take();
+            strip.dock_surface.ensure(
+                appearance.width,
+                appearance.height,
+                &appearance,
+                |canvas| {
+                    paint::paint_dock(
+                        canvas,
+                        &metrics,
+                        &appearance,
+                        glass.as_ref(),
+                        &mut icons,
+                        &mut fonts,
+                    )
+                },
+            );
+            strip.dock_backdrop = glass;
+            strip.dock_items = items;
+            strip.dock_rect = Some(dock);
+        }
+        self.panels.icons = icons;
+        self.font = body;
+        self.font_strong = strong;
     }
 
     /// A name for the application behind a window, for the menu bar: its own
@@ -659,10 +932,12 @@ impl BitUiState {
         };
         self.panels.bar_hovered = bar;
         self.panels.dock_hovered = dock;
-        self.panels.dock_pointer = self
-            .panels
-            .dock_rect
-            .and_then(|rect| layout::pointer_tile(&self.panels.metrics, rect, point));
+        let metrics = self.panels.metrics;
+        for strip in &mut self.panels.strips {
+            strip.dock_pointer = strip
+                .dock_rect
+                .and_then(|rect| layout::pointer_tile(&metrics, rect, point));
+        }
 
         let over = match hit {
             Some(PanelHit::Popover(hit)) => index_of(hit),
@@ -672,6 +947,57 @@ impl BitUiState {
             open.appearance.hovered = over;
         }
         hit.is_some()
+    }
+
+    /// A scroll over one of BitUI's own surfaces.
+    ///
+    /// Returns whether the shell took it. When it did, the scroll must not
+    /// also go to a client: the shell's surfaces are in front of every
+    /// window, and a scroll over an open menu used to reach the document
+    /// behind it.
+    pub fn shell_scroll(&mut self, vertical: f64, horizontal: f64, v120: Option<f64>) -> bool {
+        let hit = self.panel_under(self.pointer_location);
+        if hit.is_none() {
+            // Gathering a touchpad's drizzle only makes sense while the
+            // pointer stays over the thing being scrolled.
+            self.panels.wheel.reset();
+            return false;
+        }
+
+        // A wheel reports in 120ths of a notch and says so; a touchpad
+        // reports pixels and does not. Both are gathered up, so half a
+        // notch of either does nothing rather than everything.
+        let notches = match v120 {
+            Some(discrete) if discrete != 0.0 => self.panels.wheel.feed(discrete as f32, 120.0),
+            _ => {
+                // Sideways counts too: a tilt wheel, or a touchpad swiped
+                // at an angle, should not be silently dropped.
+                let delta = if vertical != 0.0 { vertical } else { horizontal };
+                self.panels.wheel.feed(delta as f32, PIXELS_PER_NOTCH)
+            }
+        };
+
+        match scroll::action(hit, notches) {
+            scroll::Scroll::Pass => false,
+            scroll::Scroll::Swallow => true,
+            scroll::Scroll::Page(delta) => {
+                self.turn_launcher_page(delta);
+                true
+            }
+            scroll::Scroll::Slide(slider, delta) => {
+                let now = self.slider_value(slider).unwrap_or(0.5);
+                self.set_slider(slider, (now + delta).clamp(0.0, 1.0));
+                true
+            }
+        }
+    }
+
+    /// What a slider reads right now.
+    fn slider_value(&self, slider: Slider) -> Option<f32> {
+        match slider {
+            Slider::Display => self.panels.status.readings.brightness,
+            Slider::Sound => self.panels.status.readings.volume,
+        }
     }
 
     /// Where a point is along a slider's track, if the Control Centre is
@@ -700,9 +1026,13 @@ impl BitUiState {
                 }
             }
             Slider::Sound => {
+                // The knob follows the pointer immediately; the machine
+                // catches up on the mixer thread. Doing it the other way
+                // round — set the volume, then draw what came back — is
+                // what made the slider lag behind the finger.
                 self.panels.status.readings.volume = Some(fraction);
-                if let Err(err) = status::set_volume(fraction) {
-                    tracing::warn!("could not set the volume: {err}");
+                if let Some(mixer) = self.mixer.as_ref() {
+                    mixer.set(fraction);
                 }
             }
         }
@@ -815,6 +1145,9 @@ impl BitUiState {
         }
         // A slider drag ends wherever the pointer is.
         if self.panels.open.as_ref().is_some_and(|open| open.dragging.is_some()) {
+            if let Some(mixer) = self.mixer.as_ref() {
+                mixer.released();
+            }
             if let Some(open) = self.panels.open.as_mut() {
                 open.dragging = None;
             }
@@ -930,6 +1263,31 @@ impl BitUiState {
         self.spawn(&format!("{program} {page}"));
     }
 
+    /// Open a terminal: a new window every time, because that is what
+    /// asking for a terminal means. Tabs are the terminal's own business.
+    pub fn open_terminal(&mut self) {
+        self.spawn(&terminal_binary());
+    }
+
+    /// A new volume, from the mixer thread.
+    ///
+    /// Ignored while the Sound slider is being dragged: the user's finger is
+    /// the authority then, and writing a reading over it is what made the
+    /// knob jump backwards every couple of seconds.
+    pub fn on_volume(&mut self, volume: f32) {
+        let dragging_sound = self
+            .panels
+            .open
+            .as_ref()
+            .is_some_and(|open| open.dragging == Some(Slider::Sound));
+        if dragging_sound {
+            return;
+        }
+        if self.panels.status.readings.volume != Some(volume) {
+            self.panels.status.readings.volume = Some(volume);
+        }
+    }
+
     /// A new picture of the radio, from the backend's thread.
     pub fn on_wifi(&mut self, wifi: crate::net::Wifi) {
         let was = std::mem::replace(&mut self.wifi, wifi);
@@ -937,7 +1295,31 @@ impl BitUiState {
         // be invalidated — but the bar's indicator is part of a repaint key
         // that does not know about any of this, so it is told.
         if was.powered != self.wifi.powered || was.connected() != self.wifi.connected() {
-            self.panels.bar_surface.invalidate();
+            for strip in &mut self.panels.strips {
+                strip.bar_surface.invalidate();
+            }
+        }
+    }
+
+    /// A fresh snapshot from the Bluetooth backend.
+    pub fn on_bluetooth(&mut self, bluetooth: crate::bt::Bluetooth) {
+        let was = std::mem::replace(&mut self.bluetooth, bluetooth);
+        // Same reasoning as `on_wifi`: the menu is rebuilt each frame, but
+        // the bar's own indicator sits behind a repaint key that knows
+        // nothing about any of this.
+        let changed = was.powered != self.bluetooth.powered
+            || was.connected().count() != self.bluetooth.connected().count();
+        if changed {
+            for strip in &mut self.panels.strips {
+                strip.bar_surface.invalidate();
+            }
+        }
+    }
+
+    /// Ask the Bluetooth adapter for something, if there is one.
+    pub fn bluetooth_command(&self, command: crate::bt::Command) {
+        if let Some(radio) = self.bt_radio.as_ref() {
+            radio.send(command);
         }
     }
 
@@ -961,6 +1343,35 @@ impl BitUiState {
             return;
         }
         self.set_radio(status::Radio::Wifi);
+    }
+
+    /// Turn the Bluetooth radio on or off.
+    ///
+    /// Falls back to the old indicator-only toggle when there is no
+    /// backend, so the menu bar icon still does something on a machine
+    /// with no BlueZ — exactly as the Wi-Fi one does.
+    pub fn toggle_bluetooth(&mut self) {
+        if self.bt_radio.is_some() && self.bluetooth.available {
+            self.bluetooth_command(crate::bt::Command::SetPowered(!self.bluetooth.powered));
+            return;
+        }
+        self.set_radio(status::Radio::Bluetooth);
+    }
+
+    /// Connect to, or drop, the device at this position in the list the
+    /// menu last drew.
+    fn connect_device(&mut self, index: usize, connect: bool) {
+        let Some(device) = self.bluetooth.device(index) else {
+            return;
+        };
+        let id = device.id.clone();
+        let name = device.name.clone();
+        tracing::info!(%name, connect, "Bluetooth");
+        self.bluetooth_command(if connect {
+            crate::bt::Command::Connect(id)
+        } else {
+            crate::bt::Command::Disconnect(id)
+        });
     }
 
     /// Join the network at this position in the list the menu last drew.
@@ -1151,12 +1562,39 @@ impl BitUiState {
     /// Open the popover that belongs to a bar item. Items without one — the
     /// clock, the readings — close whatever is open instead.
     pub fn open_popover(&mut self, item: Item) {
+        // Opening the Wi-Fi menu asks the radio to look around. `Command::Scan`
+        // was implemented and handled but never actually sent, so the menu
+        // showed whatever the last scan happened to find — and iwd only scans
+        // on its own every few minutes. A list of the networks that were there
+        // ten minutes ago is not a list of the networks that are there.
+        if item == Item::Status(Module::Wifi) {
+            self.send_radio(crate::net::Command::Scan);
+        }
+        // And opening the Bluetooth menu looks for devices, for the same
+        // reason. Discovery is stopped again when the menu closes: it
+        // costs power, and on 2.4GHz it is the same airtime anything
+        // playing over Bluetooth audio is using.
+        if item == Item::Status(Module::Bluetooth) {
+            self.bluetooth_command(crate::bt::Command::Discover);
+        }
         let Some(content) = self.popover_content(item) else {
             self.close_popover();
             return;
         };
-        let Some(anchor) = self
-            .panels
+        // The bar the pointer is at. With a menu bar on every screen the
+        // same item exists on each of them, and a menu has to come down from
+        // the one that was clicked rather than from whichever screen happens
+        // to be first.
+        let active = self.active_output().map(|output| output.name());
+        let Some(strip) = active
+            .as_deref()
+            .and_then(|name| self.panels.strip(name))
+            .filter(|strip| strip.has_bar)
+            .or_else(|| self.panels.strips.iter().find(|strip| strip.has_bar))
+        else {
+            return;
+        };
+        let Some(anchor) = strip
             .bar_items
             .iter()
             .find(|placed| placed.item == item)
@@ -1164,7 +1602,13 @@ impl BitUiState {
         else {
             return;
         };
-        let Some(output) = self.active_output() else {
+        let on_screen = strip.output.clone();
+        let Some(output) = self
+            .space
+            .outputs()
+            .find(|output| output.name() == on_screen)
+            .cloned()
+        else {
             return;
         };
         let Some(geometry) = self.space.output_geometry(&output) else {
@@ -1198,7 +1642,18 @@ impl BitUiState {
     }
 
     pub fn close_popover(&mut self) {
+        // Discovery only runs while its menu is on screen. It costs power,
+        // and on 2.4GHz it competes with whatever is already playing over
+        // a Bluetooth headset.
+        let was_bluetooth = self
+            .panels
+            .open
+            .as_ref()
+            .is_some_and(|open| open.anchor == Item::Status(Module::Bluetooth));
         self.panels.open = None;
+        if was_bluetooth {
+            self.bluetooth_command(crate::bt::Command::StopDiscovery);
+        }
     }
 
     /// What a bar item opens, if anything.
@@ -1242,6 +1697,9 @@ impl BitUiState {
             }
             Item::Status(Module::Controls) => Some(Content::Centre(self.centre_model())),
             Item::Status(Module::Wifi) => Some(Content::Menu(popover::wifi_menu(&self.wifi))),
+            Item::Status(Module::Bluetooth) => Some(Content::Menu(popover::bluetooth_menu(
+                &self.bluetooth,
+            ))),
             Item::Status(_) => None,
         }
     }
@@ -1356,8 +1814,19 @@ impl BitUiState {
             Action::ToggleWifi => self.toggle_wifi(),
             Action::ConnectNetwork(index) => self.connect_network(index as usize),
             Action::DisconnectNetwork => self.send_radio(crate::net::Command::Disconnect),
+            Action::OpenSettings => self.open_settings("appearance"),
+            Action::OpenTerminal => self.open_terminal(),
             Action::OpenNetworkSettings => self.open_settings("network"),
-            Action::ToggleBluetooth => self.set_radio(status::Radio::Bluetooth),
+            Action::ToggleBluetooth => self.toggle_bluetooth(),
+            Action::OpenBluetoothMenu => {
+                // The Control Centre makes way for the list, anchored
+                // under the bar's own Bluetooth icon.
+                self.close_popover();
+                self.open_popover(Item::Status(Module::Bluetooth));
+            }
+            Action::ConnectDevice(index) => self.connect_device(index as usize, true),
+            Action::DisconnectDevice(index) => self.connect_device(index as usize, false),
+            Action::OpenBluetoothSettings => self.open_settings("bluetooth"),
             Action::Activate(id) => {
                 if let Some(window) = self.window_by_id(id) {
                     if self.minimized.contains(&window) {

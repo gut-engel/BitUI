@@ -1,6 +1,6 @@
 //! `xdg-decoration`: who draws the window frame.
 //!
-//! **BitUI does. Always.** The four window controls are a defining feature and
+//! **BitUI does. Always.** The three window controls are a defining feature and
 //! must look and behave identically in every application, so BitUI grants
 //! server-side decorations to every toplevel and refuses client-side
 //! decorations to everyone who asks for them.
@@ -16,7 +16,7 @@
 //! compositor's strip plus whatever the toolkit insists on drawing. BitUI has
 //! no strip. Its controls are a small overlay on the window's own top-left
 //! corner, so even an application that refuses to give up its own chrome ends
-//! up with BitUI's four controls on top of it rather than with two stacked
+//! up with BitUI's three controls on top of it rather than with two stacked
 //! bars. The worst case is a cosmetic overlap, not a broken window.
 //!
 //! # Applications that never ask

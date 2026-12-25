@@ -370,8 +370,10 @@ mod tests {
         assert_eq!(Glassware::reads_dark(Some(&bright)), Some(false));
         assert_eq!(Glassware::reads_dark(None), None);
 
-        let mut appearance = Appearance::default();
-        appearance.theme = Theme::Auto;
+        let mut appearance = Appearance {
+            theme: Theme::Auto,
+            ..Default::default()
+        };
         assert!(appearance.is_dark(Some(true)));
         assert!(!appearance.is_dark(Some(false)));
         // ...but a desktop set to Light stays light over the darkest

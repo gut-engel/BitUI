@@ -137,6 +137,7 @@ impl BitUiState {
                     };
                 }
 
+
                 // An open menu takes Escape, and nothing else: BitUI's
                 // menus are not keyboard-driven yet (M3), so every other key
                 // goes where it would have gone.
@@ -161,11 +162,12 @@ impl BitUiState {
             Some(Intercepted::ClosePopover) => {
                 self.popover_escape();
             }
-            Some(Intercepted::Launcher(key)) => {
-                if key != LauncherKey::Text('\0') {
-                    self.launcher_key(key);
-                }
+            // The sentinel is what the filter yields for a key that is not
+            // text and not a launcher command — there is nothing to do with it.
+            Some(Intercepted::Launcher(key)) if key != LauncherKey::Text('\0') => {
+                self.launcher_key(key);
             }
+            Some(Intercepted::Launcher(_)) => {}
             None => {}
         }
     }
@@ -173,6 +175,7 @@ impl BitUiState {
     /// Carry out a bound action.
     fn run_action(&mut self, action: Action, serial: smithay::utils::Serial) {
         match action {
+            Action::Terminal => self.open_terminal(),
             Action::Quit => {
                 tracing::info!("quit requested from keybinding");
                 self.loop_signal.stop();
@@ -314,21 +317,19 @@ impl BitUiState {
     ///
     /// Nothing else does: a relative device reports movement forever, and a
     /// pointer that has left the output is a pointer the user cannot find.
-    /// The far edges are a pixel short of the boundary, so the pointer can
-    /// still reach the last column — where a window's resize halo is.
+    ///
+    /// Against each screen in turn, never against the union's bounding box.
+    /// Two screens of different heights side by side make an L, and the
+    /// corner of the bounding box that neither screen covers is a place the
+    /// pointer could previously be walked into and lost — visible nowhere,
+    /// with every click landing on nothing. See `shell::outputs::confine`.
     fn clamp_pointer(&self, position: Point<f64, Logical>) -> Point<f64, Logical> {
-        let Some(bounds) = self
+        let screens: Vec<_> = self
             .space
             .outputs()
             .filter_map(|output| self.space.output_geometry(output))
-            .reduce(|a, b| a.merge(b))
-        else {
-            return position;
-        };
-        let (min_x, min_y) = (bounds.loc.x as f64, bounds.loc.y as f64);
-        let max_x = ((bounds.loc.x + bounds.size.w) as f64 - 1.0).max(min_x);
-        let max_y = ((bounds.loc.y + bounds.size.h) as f64 - 1.0).max(min_y);
-        Point::from((position.x.clamp(min_x, max_x), position.y.clamp(min_y, max_y)))
+            .collect();
+        crate::shell::outputs::confine(&screens, position)
     }
 
     /// Put the pointer somewhere, and tell whatever is under it.
@@ -343,6 +344,7 @@ impl BitUiState {
         // the compositor. When the pointer is over one of them, clients are
         // told it has left rather than being sent a hover they cannot
         // explain.
+
         let owned_by_bitui = self.update_frame_hover(position);
         let under = if owned_by_bitui {
             None
@@ -381,6 +383,7 @@ impl BitUiState {
             return;
         }
 
+
         // Click-to-focus, but only for application windows: clicking the Dock
         // or the menu bar must not make a panel the "active application".
         if state == ButtonState::Pressed {
@@ -418,6 +421,19 @@ impl BitUiState {
 
         let horizontal = event.amount(Axis::Horizontal);
         let vertical = event.amount(Axis::Vertical);
+
+        // BitUI's own surfaces get the scroll first, and keep it. They are
+        // drawn in front of every window, so a scroll over an open menu
+        // that fell through to the client behind it scrolled a document
+        // the user could not even see.
+        if self.shell_scroll(
+            vertical.unwrap_or(0.0),
+            horizontal.unwrap_or(0.0),
+            event.amount_v120(Axis::Vertical),
+        ) {
+            return;
+        }
+
 
         let mut frame = AxisFrame::new(event.time_msec()).source(event.source());
 

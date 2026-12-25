@@ -280,7 +280,13 @@ impl BitUiState {
         point: Point<f64, Logical>,
     ) -> Option<(Window, Option<Control>)> {
         for window in self.space.elements().rev() {
-            if self.is_decorated(window) {
+            // Controls that are not out yet do not take the pointer: that
+            // corner is the application's until they are visible enough to
+            // aim at (`controls::REVEAL_ACTIVE`). The walk still falls
+            // through to the occlusion check below, so the point goes to
+            // this window's client rather than to a window behind it.
+            let out = self.controls_reveal(window) >= super::REVEAL_ACTIVE;
+            if self.is_decorated(window) && out {
                 if let Some(rect) = self.controls_rect(window) {
                     if rect.to_f64().contains(point) {
                         let local = point - rect.loc.to_f64();
@@ -507,7 +513,7 @@ impl BitUiState {
 
     /// Clamp a window position so its controls stay reachable.
     ///
-    /// The four controls are the only handle the user has on some windows, so
+    /// The three controls are the only handle the user has on some windows, so
     /// letting a window be dragged above the top of the work area — under the
     /// global menu bar, or off the screen — would make it impossible to close
     /// or move back. Sideways movement is clamped much more loosely: pushing a
@@ -517,7 +523,13 @@ impl BitUiState {
         window: &Window,
         location: Point<i32, Logical>,
     ) -> Point<i32, Logical> {
-        let Some(output) = self.active_output() else {
+        // The window's own screen, not the pointer's: on a second monitor
+        // those differ, and anything that reflows the layout would otherwise
+        // drag every window on it into the first screen's work area.
+        let Some(output) = self
+            .output_for_window(window)
+            .or_else(|| self.active_output())
+        else {
             return location;
         };
         let zone = self.window_zone(&output);
@@ -528,7 +540,7 @@ impl BitUiState {
 
         // With a notch the window's chrome starts above its own top edge, so
         // the window cannot go right up against the work area: it would push
-        // the notch off the top of the screen, taking the four controls with
+        // the notch off the top of the screen, taking the three controls with
         // it. Without one — or when the notch docks into the menu bar — the
         // window's top edge is its own and there is nothing to reserve.
         let min_y = zone.loc.y + self.notch_inset_for(window);

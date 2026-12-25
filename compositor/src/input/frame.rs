@@ -1,5 +1,5 @@
 //! Pointer interaction with the parts of the screen the compositor owns: the
-//! four window controls, the resize halo, and the force-kill dialog.
+//! three window controls, the resize halo, and the force-kill dialog.
 //!
 //! None of this belongs to any client, so the rule throughout is that when
 //! the pointer is over one of BitUI's own surfaces, clients are told the

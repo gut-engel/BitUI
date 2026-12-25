@@ -111,8 +111,13 @@ impl Status {
         self.readings.bluetooth = self.bluetooth_rfkill.as_deref().map(radio_is_on);
 
         if detailed {
+            // Brightness is a file in /sys, so reading it here costs a
+            // syscall. The volume is a `wpctl` process, so it is *not* read
+            // here — `shell::panel::mixer` owns it on a thread of its own,
+            // and posts it back. Reading it on this thread blocked the
+            // compositor for the length of a process spawn, twice a second,
+            // for as long as the Control Centre was open.
             self.readings.brightness = self.backlight.as_deref().and_then(read_brightness);
-            self.readings.volume = read_volume();
         }
     }
 }
@@ -122,7 +127,18 @@ fn first_line(path: &Path) -> Option<String> {
     Some(text.trim().to_owned())
 }
 
-/// The first `power_supply` that is a battery. A desktop has none.
+/// The first `power_supply` that is *this computer's* battery. A desktop
+/// has none.
+///
+/// The scope check is the whole difficulty. A wireless mouse or keyboard
+/// reports its own charge through the HID++ driver as
+/// `/sys/class/power_supply/hidpp_battery_0`, with `type` of `Battery` and
+/// a `capacity` like any laptop battery — so a desktop with a Logitech
+/// mouse grows a battery indicator showing the mouse's charge as the
+/// machine's. The kernel distinguishes them with `scope`: `Device` means
+/// the battery belongs to a peripheral, `System` means it powers the
+/// computer. A missing `scope` is a system battery, because the file
+/// postdates the laptops that have none.
 fn find_battery() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = std::fs::read_dir("/sys/class/power_supply")
         .ok()?
@@ -131,12 +147,24 @@ fn find_battery() -> Option<PathBuf> {
         .filter(|path| {
             first_line(&path.join("type")).as_deref() == Some("Battery")
                 && path.join("capacity").exists()
+                && powers_the_computer(path)
         })
         .collect();
     // Sorted, so a machine with two batteries picks the same one every time
     // rather than whichever the directory happened to list first.
     candidates.sort();
     candidates.into_iter().next()
+}
+
+/// Is this power supply the computer's own, rather than a peripheral's?
+fn powers_the_computer(path: &Path) -> bool {
+    match first_line(&path.join("scope")) {
+        Some(scope) => scope.eq_ignore_ascii_case("System"),
+        // No `scope` at all: an older battery, and those are all system
+        // ones. Peripherals that report a charge are a newer idea than the
+        // file is.
+        None => true,
+    }
 }
 
 fn read_battery(path: &Path) -> Option<Battery> {
@@ -234,17 +262,6 @@ pub fn set_brightness(fraction: f32) -> std::io::Result<()> {
     std::fs::write(path.join("brightness"), value.to_string())
 }
 
-/// Set the volume through WirePlumber, which is what owns it.
-pub fn set_volume(fraction: f32) -> std::io::Result<()> {
-    let value = format!("{:.2}", fraction.clamp(0.0, 1.0));
-    std::process::Command::new("wpctl")
-        .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &value])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|_| ())
-}
-
 /// The first backlight the kernel knows about, if any.
 fn find_backlight() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = std::fs::read_dir("/sys/class/backlight")
@@ -265,31 +282,6 @@ fn read_brightness(path: &Path) -> Option<f32> {
     (max > 0.0).then(|| (now / max).clamp(0.0, 1.0))
 }
 
-/// What the default sink is set to, through WirePlumber's own tool.
-///
-/// A process per reading, which is why this is only done while the Control
-/// Centre is open. Talking to PipeWire directly would mean linking its
-/// client library into the compositor for one number.
-fn read_volume() -> Option<f32> {
-    let out = std::process::Command::new("wpctl")
-        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    parse_volume(&text)
-}
-
-/// `wpctl` prints "Volume: 0.42", and "Volume: 0.42 [MUTED]" when muted.
-fn parse_volume(text: &str) -> Option<f32> {
-    // The first word has to be the label: `wpctl` prints other things too,
-    // and "Node 51 not found" read as a number is a volume of 5100%.
-    let mut words = text.split_whitespace();
-    if words.next()? != "Volume:" {
-        return None;
-    }
-    let volume = words.next()?.parse::<f32>().ok()?;
-    Some(volume.clamp(0.0, 1.0))
-}
 
 #[cfg(test)]
 mod tests {
@@ -323,19 +315,51 @@ mod tests {
     }
 
     #[test]
-    fn a_volume_is_read_out_of_what_wpctl_prints() {
-        assert_eq!(parse_volume("Volume: 0.42\n"), Some(0.42));
-        assert_eq!(parse_volume("Volume: 0.35 [MUTED]\n"), Some(0.35));
-        // Anything else is no reading at all, rather than a guess.
-        assert_eq!(parse_volume(""), None);
-        assert_eq!(parse_volume("Node 51 not found\n"), None);
-    }
-
-    #[test]
     fn a_missing_reading_is_absent_rather_than_zero() {
         // The one thing that must not happen is a bar that says 0% because
         // it could not find a battery.
         assert_eq!(read_battery(Path::new("/sys/class/power_supply/nothing")), None);
+    }
+
+    /// A desktop with a wireless mouse is not a laptop.
+    ///
+    /// `hidpp_battery_0` is a Logitech mouse or keyboard: `type` is
+    /// `Battery` and it has a `capacity`, so every check but the scope one
+    /// says to put it in the menu bar. Showing a mouse's charge as the
+    /// computer's battery is wrong on a desktop and misleading on a laptop,
+    /// where it would sit next to — or instead of — the real one.
+    #[test]
+    fn a_wireless_mouses_own_battery_is_not_the_computers() {
+        let dir = std::env::temp_dir().join(format!(
+            "bitui-battery-scope-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let write = |name: &str, scope: Option<&str>| {
+            let path = dir.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("type"), "Battery\n").unwrap();
+            std::fs::write(path.join("capacity"), "91\n").unwrap();
+            if let Some(scope) = scope {
+                std::fs::write(path.join("scope"), format!("{scope}\n")).unwrap();
+            }
+            path
+        };
+
+        let mouse = write("hidpp_battery_0", Some("Device"));
+        let laptop = write("BAT0", Some("System"));
+        let older = write("BAT1", None);
+
+        assert!(!powers_the_computer(&mouse), "a mouse is not the computer");
+        assert!(powers_the_computer(&laptop));
+        assert!(
+            powers_the_computer(&older),
+            "a battery from before `scope` existed is the system's"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(find_rfkill("not-a-radio"), None);
     }
 

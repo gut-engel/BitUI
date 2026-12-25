@@ -89,15 +89,24 @@ impl BitUiState {
         if !self.config.appearance.panels || !self.config.appearance.panel_glass {
             return false;
         }
-        let now = Instant::now();
-        if self
+        // This screen's own strip, and this screen's own timer.
+        let name = output.name();
+        let Some(index) = self
             .panels
+            .strips
+            .iter()
+            .position(|strip| strip.output == name)
+        else {
+            return false;
+        };
+        let now = Instant::now();
+        if self.panels.strips[index]
             .last_backdrop
             .is_some_and(|last| now.saturating_duration_since(last) < INTERVAL)
         {
             return false;
         }
-        self.panels.last_backdrop = Some(now);
+        self.panels.strips[index].last_backdrop = Some(now);
 
         let scale = output.current_scale().fractional_scale();
         let frame = output
@@ -114,8 +123,9 @@ impl BitUiState {
             local.to_physical_precise_round(scale)
         };
 
-        let bar = (!self.panels.bar_rect.is_empty()).then(|| to_physical(self.panels.bar_rect));
-        let dock = self.panels.dock_rect.map(to_physical);
+        let bar_rect = self.panels.strips[index].bar_rect;
+        let bar = (!bar_rect.is_empty()).then(|| to_physical(bar_rect));
+        let dock = self.panels.strips[index].dock_rect.map(to_physical);
 
         let mut read_any = false;
         for (region, from_above, bar_not_dock) in [
@@ -144,9 +154,9 @@ impl BitUiState {
                 continue;
             }
             if bar_not_dock {
-                self.panels.bar_backdrop = backdrop;
+                self.panels.strips[index].bar_backdrop = backdrop;
             } else {
-                self.panels.dock_backdrop = backdrop;
+                self.panels.strips[index].dock_backdrop = backdrop;
             }
         }
 

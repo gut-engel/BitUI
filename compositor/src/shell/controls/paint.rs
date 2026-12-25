@@ -1,4 +1,4 @@
-//! Painting the four window controls.
+//! Painting the three window controls.
 //!
 //! Four matte circles and nothing else: no face behind them, no border, no
 //! separator, no title. The window's own surface is the background, and the
@@ -317,7 +317,19 @@ fn reveal_fraction(steps: u8) -> f32 {
     steps.min(STEPS) as f32 / STEPS as f32
 }
 
-/// The notch: the surface the four controls sit on.
+/// A reveal as the painter will actually have drawn it.
+///
+/// The notch is painted at one of [`STEPS`] positions, but the window's own
+/// top-left corner is squared off by the shader, which can use any value it
+/// likes. Give the shader the raw progress and the two disagree for most of
+/// the animation: the notch is at one of the thirty-two positions while the
+/// corner is somewhere between two of them, so the join opens and closes as
+/// the controls slide. Both sides have to round the same way.
+pub fn quantised(progress: f32) -> f32 {
+    reveal_fraction(steps(progress))
+}
+
+/// The notch: the surface the three controls sit on.
 ///
 /// # Why there is one
 ///
@@ -325,7 +337,7 @@ fn reveal_fraction(steps: u8) -> f32 {
 /// For an application that leaves its top-left corner clear that is exactly
 /// right, and it is the whole point of a seamless window. For one that does
 /// not — a browser, whose tab strip and sidebar button start at the very top
-/// of the window — the four controls land on top of working controls of the
+/// of the window — the three controls land on top of working controls of the
 /// application's own, and both become hard to read and hard to hit.
 ///
 /// # It is an extension of the window, not a thing attached to it
@@ -368,12 +380,20 @@ fn paint_notch(
     // Clockwise from the top-left. The last two points run along the
     // window's top edge, where the notch and the window become one surface
     // and the boundary is never drawn.
+    //
+    // That bottom edge runs to `2 * fillet` rather than to `fillet`, and
+    // the reason is `round_corners`: it will not take more than half of
+    // either edge meeting at a corner, so a run of exactly `fillet` gets
+    // the radius halved and the curve comes out a stub. Twice the radius
+    // is the shortest run that lets the full one survive. Nothing is drawn
+    // in the extra width — it lies along `y = h`, which is the window's own
+    // top edge — so this costs no pixels, only room for the arc to exist.
     let outline = round_corners(
         &[
             (0.0, 0.0),
             (w, 0.0),
             (w, h),
-            (w + fillet, h),
+            (w + fillet * 2.0, h),
             (0.0, h),
         ],
         // The two top corners are the window's own radius. The third is the
@@ -546,6 +566,35 @@ fn paint_glyph(
 
 #[cfg(test)]
 mod tests {
+    /// The seam the user reported: the window's corner flickering between
+    /// joined to the notch and not. The painter rounds the reveal to one of
+    /// [`STEPS`] positions; the shader that squares the corner off has to
+    /// round it the same way, or for most of every slide the two describe
+    /// different reveals and the join opens.
+    #[test]
+    fn the_window_corner_and_the_notch_agree_on_how_far_out_it_is() {
+        for i in 0..=400 {
+            let raw = i as f32 / 400.0;
+            assert_eq!(
+                super::quantised(raw),
+                super::reveal_fraction(super::steps(raw)),
+                "at reveal {raw}"
+            );
+        }
+    }
+
+    /// And the agreed value is always one the painter can actually draw.
+    #[test]
+    fn a_quantised_reveal_is_one_of_the_positions_the_notch_has() {
+        for i in 0..=400 {
+            let raw = i as f32 / 400.0;
+            let q = super::quantised(raw);
+            let step = q * super::STEPS as f32;
+            assert!((step - step.round()).abs() < 1e-4, "{q} is between two steps");
+            assert!((0.0..=1.0).contains(&q));
+        }
+    }
+
     use super::*;
     use smithay::utils::{Point, Rectangle};
     use crate::shell::controls::geometry::button_hit;
@@ -882,7 +931,7 @@ mod tests {
         paint(&mut hovered, &metrics, &near);
 
         // Count pixels in the control row that differ. A glyph on each of the
-        // four controls is plenty.
+        // three controls is plenty.
         let mut changed = 0;
         for x in 0..metrics.controls_width() {
             for y in 0..metrics.height {
@@ -1320,6 +1369,89 @@ mod tests {
         assert_eq!(
             outside.a, 0.0,
             "the notch spills into the desktop beside it: {outside:?}"
+        );
+    }
+
+    /// The painted fillet and the one `notch_contains` answers for have to
+    /// be the same shape.
+    ///
+    /// They were not. `round_corners` will not eat more than half of either
+    /// edge at a corner, and the outline gave the fillet a run of exactly
+    /// its own radius — so it was drawn at half the radius while
+    /// hit-testing went on claiming the full quarter-circle. The corner
+    /// where the notch meets the window is the part of a window the eye is
+    /// most often on, and it had a stub where a curve was specified.
+    ///
+    /// Compared against `notch_contains` rather than against measurements
+    /// written down here, because agreeing with the hit test *is* the
+    /// property: a number in this file could be wrong in the same way the
+    /// paint was.
+    #[test]
+    fn the_painted_fillet_is_the_one_the_hit_test_describes() {
+        let metrics = Metrics::new(28);
+        let mut painted = surface(&metrics);
+        let state = notched();
+        paint(&mut painted, &metrics, &state);
+
+        let size = metrics.overlay_size();
+        let mut disagreed = Vec::new();
+        for y in 0..size.h {
+            for x in 0..size.w {
+                // The pixel's own middle, which is what coverage is
+                // measured from.
+                let inside = metrics
+                    .notch_contains(state.corner_radius, Point::from((x as f64 + 0.5, y as f64 + 0.5)));
+                let alpha = painted.pixel(x, y).a;
+                // Antialiasing makes the boundary itself a partial pixel,
+                // so only pixels that are definitely one thing or the
+                // other are compared.
+                let definitely = !(0.1..=0.9).contains(&alpha);
+                if definitely && (alpha > 0.5) != inside {
+                    disagreed.push((x, y, alpha, inside));
+                }
+            }
+        }
+        assert!(
+            disagreed.len() <= 2,
+            "paint and hit-testing describe different shapes at {} pixels: {:?}",
+            disagreed.len(),
+            &disagreed[..disagreed.len().min(8)]
+        );
+    }
+
+    /// And the curve is the full radius, not a stub: it has to start a
+    /// whole fillet above the window's edge.
+    #[test]
+    fn the_fillet_curves_for_its_whole_radius() {
+        let metrics = Metrics::new(28);
+        let mut painted = surface(&metrics);
+        paint(&mut painted, &metrics, &notched());
+
+        let rect = metrics.notch_rect();
+        let fillet = metrics.notch_fillet;
+        let reach = |painted: &mut Surface, y: i32| {
+            (0..metrics.overlay_size().w)
+                .filter(|x| painted.pixel(*x, y).a > 0.5)
+                .max()
+                .unwrap_or(0)
+        };
+
+        // One fillet above the window the shape is still just the notch...
+        let top_of_curve = reach(&mut painted, rect.size.h - fillet - 1);
+        assert!(
+            top_of_curve <= rect.size.w,
+            "the fillet starts too high: {top_of_curve}"
+        );
+        // ...and it widens on every row from there down to the window.
+        let mut last = top_of_curve;
+        for y in (rect.size.h - fillet)..rect.size.h {
+            let here = reach(&mut painted, y);
+            assert!(here >= last, "the fillet narrows at y={y}: {last} then {here}");
+            last = here;
+        }
+        assert!(
+            last > top_of_curve + fillet / 3,
+            "the curve is a stub: {top_of_curve} to {last} over {fillet} rows"
         );
     }
 

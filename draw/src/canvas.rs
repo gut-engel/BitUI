@@ -161,7 +161,7 @@ impl<'a> Canvas<'a> {
     /// Only the tests need this — the paint routines write and never read —
     /// and the tests need it a great deal: asserting on the pixels is what
     /// makes "RED is the leftmost control" a check rather than a claim.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn pixel(&self, x: i32, y: i32) -> Option<Rgba> {
         let offset = self.offset(x, y)?;
         let b = self.data[offset] as f32 / 255.0;
@@ -244,6 +244,84 @@ impl<'a> Canvas<'a> {
 
     /// Shared body of the rounded-rectangle fills: work out antialiased
     /// coverage per pixel, then ask `colour_at` what to put there.
+    /// Fill a squircle: straight edges, continuous corners.
+    ///
+    /// The shape every application icon on this desktop is cut to. See
+    /// [`SQUIRCLE_EXPONENT`] for why it is not simply a rounded rectangle.
+    pub fn squircle_with<F>(
+        &mut self,
+        rect: Rectangle<i32, Logical>,
+        radius: i32,
+        corners: Corners,
+        colour_at: F,
+    ) where
+        F: Fn(i32, i32) -> Rgba,
+    {
+        if rect.size.w <= 0 || rect.size.h <= 0 {
+            return;
+        }
+        let radius = radius.clamp(0, rect.size.w.min(rect.size.h) / 2) as f32;
+        for y in rect.loc.y..rect.loc.y + rect.size.h {
+            for x in rect.loc.x..rect.loc.x + rect.size.w {
+                let coverage = if radius <= 0.0 {
+                    1.0
+                } else {
+                    squircle_coverage(rect, radius, corners, x, y)
+                };
+                if coverage > 0.0 {
+                    self.blend_with_coverage(x, y, colour_at(x, y), coverage);
+                }
+            }
+        }
+    }
+
+    /// Blend premultiplied BGRA pixels in, cut to a squircle.
+    ///
+    /// This is how an application's own icon is drawn: masked to the
+    /// shape rather than laid on top of a plate drawn in that shape, so
+    /// the artwork reaches the edge the way an app icon does.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blend_rgba_squircle(
+        &mut self,
+        rect: Rectangle<i32, Logical>,
+        radius: i32,
+        pixels: &[u8],
+        alpha: f32,
+    ) {
+        let (w, h) = (rect.size.w, rect.size.h);
+        if w <= 0 || h <= 0 || pixels.len() < (w * h * 4) as usize {
+            return;
+        }
+        let radius = radius.clamp(0, w.min(h) / 2) as f32;
+        for row in 0..h {
+            for column in 0..w {
+                let (x, y) = (rect.loc.x + column, rect.loc.y + row);
+                let coverage = if radius <= 0.0 {
+                    1.0
+                } else {
+                    squircle_coverage(rect, radius, Corners::ALL, x, y)
+                };
+                if coverage <= 0.0 {
+                    continue;
+                }
+                let pixel = &pixels[((row * w + column) * 4) as usize..][..4];
+                // Straight-alpha RGBA, the same as `blend_rgba`: that is
+                // what `shell::panel::apps` decodes icons into.
+                let a = pixel[3] as f32 / 255.0 * alpha;
+                if a <= 0.0 {
+                    continue;
+                }
+                let colour = Rgba::new(
+                    pixel[0] as f32 / 255.0,
+                    pixel[1] as f32 / 255.0,
+                    pixel[2] as f32 / 255.0,
+                    a,
+                );
+                self.blend_with_coverage(x, y, colour, coverage);
+            }
+        }
+    }
+
     pub fn rounded_rect_with<F>(
         &mut self,
         rect: Rectangle<i32, Logical>,
@@ -441,14 +519,17 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// An antialiased circular outline, `thickness` pixels wide, drawn inside
-    /// `radius`. Used for the rim that gives an Aqua control its depth.
     /// A ring, drawn only for part of the way round: from `start` radians
     /// clockwise through `sweep` radians, with zero at twelve o'clock.
     ///
     /// Clockwise from the top because that is how a thing that is filling up
     /// reads — a progress ring, a timer — and because the one place BitUI
     /// uses it is RED filling as it is held down.
+    // A geometric primitive: every argument is an independent scalar of the
+    // shape, and bundling them into a struct would only move the argument
+    // list to the call site. Same judgement as the two painters in
+    // `shell/panel` that carry this allow.
+    #[allow(clippy::too_many_arguments)]
     pub fn stroke_arc(
         &mut self,
         cx: f32,
@@ -647,6 +728,74 @@ fn disc_coverage(cx: f32, cy: f32, radius: f32, x: i32, y: i32) -> f32 {
 
 /// Coverage for a pixel of a rounded rectangle: 1.0 away from the rounded
 /// corners, and the matching disc's coverage inside one.
+/// How square a squircle's corner is.
+///
+/// A rounded rectangle turns its corner on a circular arc, which meets the
+/// straight edge at a sudden change of curvature. The eye reads that join
+/// as a flat spot, which is why a plain rounded square never quite looks
+/// like an application icon however carefully the radius is chosen.
+///
+/// A superellipse — `|x|^n + |y|^n = 1` — has no such join: the curvature
+/// eases in, so the corner flows out of the edge instead of starting at
+/// it. Apple calls the result a continuous corner. The exponent sets how
+/// square it is: 2 is exactly a circle, and the squircle used for icons
+/// sits around 5.
+pub const SQUIRCLE_EXPONENT: f32 = 5.0;
+
+/// Coverage of one squircle corner, antialiased.
+///
+/// The straight edges are left straight — only the corners differ from a
+/// rounded rectangle — so this is a drop-in replacement for
+/// [`corner_coverage`] and nothing else about the shape changes.
+fn squircle_coverage(
+    rect: Rectangle<i32, Logical>,
+    radius: f32,
+    corners: Corners,
+    x: i32,
+    y: i32,
+) -> f32 {
+    let left = rect.loc.x as f32;
+    let top = rect.loc.y as f32;
+    let right = (rect.loc.x + rect.size.w) as f32;
+    let bottom = (rect.loc.y + rect.size.h) as f32;
+    let px = x as f32 + 0.5;
+    let py = y as f32 + 0.5;
+
+    let in_left = px < left + radius;
+    let in_right = px > right - radius;
+    let in_top = py < top + radius;
+    let in_bottom = py > bottom - radius;
+
+    let centre = match (in_left, in_right, in_top, in_bottom) {
+        (true, _, true, _) if corners.top_left => Some((left + radius, top + radius)),
+        (_, true, true, _) if corners.top_right => Some((right - radius, top + radius)),
+        (true, _, _, true) if corners.bottom_left => Some((left + radius, bottom - radius)),
+        (_, true, _, true) if corners.bottom_right => Some((right - radius, bottom - radius)),
+        _ => None,
+    };
+
+    let Some((cx, cy)) = centre else {
+        return 1.0;
+    };
+    if radius <= 0.0 {
+        return 1.0;
+    }
+
+    // Normalised distance from the corner's centre, measured in the
+    // superellipse's own metric: 1.0 exactly on the curve.
+    let dx = ((px - cx) / radius).abs();
+    let dy = ((py - cy) / radius).abs();
+    let n = SQUIRCLE_EXPONENT;
+    let reach = (dx.powf(n) + dy.powf(n)).powf(1.0 / n);
+
+    // Turn that back into pixels so the edge is softened by the same half
+    // pixel as every other shape here. The gradient of the metric is
+    // roughly one radius per unit, which is exact on the axes and close
+    // enough everywhere else for a one-pixel feather.
+    let distance = (reach - 1.0) * radius;
+    (0.5 - distance).clamp(0.0, 1.0)
+}
+
 fn corner_coverage(
     rect: Rectangle<i32, Logical>,
     radius: f32,
@@ -721,7 +870,7 @@ fn distance_to_segment(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> 
 /// whether the result looks *right*. Setting `BITUI_REFERENCE_IMAGES=<dir>`
 /// while running the tests drops the painted surfaces there as images, so the
 /// design can be reviewed without driving the whole compositor.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub fn dump_reference_image(name: &str, data: &[u8], width: i32, height: i32) {
     let Ok(dir) = std::env::var("BITUI_REFERENCE_IMAGES") else {
         return;
@@ -827,6 +976,129 @@ pub fn round_corners(points: &[(f32, f32)], radii: &[f32]) -> Vec<(f32, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn filled(side: i32, radius: i32, squircle: bool) -> Vec<f32> {
+        let mut data = vec![0u8; (side * side * 4) as usize];
+        {
+            let mut canvas = Canvas::new(&mut data, side, side).unwrap();
+            let rect = Rectangle::new(Point::from((0, 0)), Size::from((side, side)));
+            let white = Rgba::new(1.0, 1.0, 1.0, 1.0);
+            if squircle {
+                canvas.squircle_with(rect, radius, Corners::ALL, |_, _| white);
+            } else {
+                canvas.rounded_rect_with(rect, radius, Corners::ALL, |_, _| white);
+            }
+        }
+        let canvas = Canvas::new(&mut data, side, side).unwrap();
+        (0..side)
+            .flat_map(|y| (0..side).map(move |x| (x, y)))
+            .map(|(x, y)| canvas.pixel(x, y).map_or(0.0, |p| p.a))
+            .collect()
+    }
+
+    /// The whole point of the shape: a squircle keeps more of its corner
+    /// than a circular arc does, because the curve eases out of the edge
+    /// instead of starting abruptly.
+    #[test]
+    fn a_squircle_is_fuller_in_the_corners_than_a_rounded_rectangle() {
+        let side = 64;
+        let radius = 20;
+        let round: f32 = filled(side, radius, false).iter().sum();
+        let squircle: f32 = filled(side, radius, true).iter().sum();
+        assert!(
+            squircle > round,
+            "the squircle ({squircle}) covered no more than the rounded rect ({round})"
+        );
+        // ...but it is still a rounded shape, not the whole square.
+        assert!(
+            squircle < (side * side) as f32,
+            "the squircle filled the entire square, so it has no corners at all"
+        );
+    }
+
+    /// Straight edges stay straight: only the corners differ. If the sides
+    /// bulged, icons in a row would not line up.
+    #[test]
+    fn the_sides_of_a_squircle_are_straight() {
+        let side = 64;
+        let alpha = filled(side, 20, true);
+        let at = |x: i32, y: i32| alpha[(y * side + x) as usize];
+        // Down the middle of each edge, well clear of the corners.
+        for offset in 26..38 {
+            assert!(at(0, offset) > 0.99, "the left edge is dented at y={offset}");
+            assert!(at(side - 1, offset) > 0.99, "the right edge is dented at y={offset}");
+            assert!(at(offset, 0) > 0.99, "the top edge is dented at x={offset}");
+            assert!(at(offset, side - 1) > 0.99, "the bottom edge is dented at x={offset}");
+        }
+    }
+
+    /// The corner is actually cut away — a squircle is not a square with
+    /// an outline, which is what the Dock used to draw.
+    #[test]
+    fn the_corner_of_a_squircle_is_cut_away() {
+        let side = 64;
+        let alpha = filled(side, 20, true);
+        let at = |x: i32, y: i32| alpha[(y * side + x) as usize];
+        assert!(at(0, 0) < 0.01, "the very corner pixel is still filled in");
+        assert!(at(1, 1) < 0.2, "the corner is barely rounded at all");
+    }
+
+    /// Four-fold symmetry: the shape must not lean.
+    #[test]
+    fn a_squircle_is_the_same_in_all_four_corners() {
+        let side = 64;
+        let alpha = filled(side, 20, true);
+        let at = |x: i32, y: i32| alpha[(y * side + x) as usize];
+        for y in 0..20 {
+            for x in 0..20 {
+                let a = at(x, y);
+                for (bx, by) in [
+                    (side - 1 - x, y),
+                    (x, side - 1 - y),
+                    (side - 1 - x, side - 1 - y),
+                ] {
+                    assert!(
+                        (a - at(bx, by)).abs() < 0.02,
+                        "({x},{y}) and ({bx},{by}) differ: {a} against {}",
+                        at(bx, by)
+                    );
+                }
+            }
+        }
+    }
+
+    /// Masking artwork to the shape has to cut the same corner as filling
+    /// it, or an icon would show square shoulders over its own plate.
+    #[test]
+    fn masked_artwork_is_cut_to_the_same_shape() {
+        let side = 48;
+        let radius = 14;
+        // Straight-alpha RGBA, and deliberately not grey: an all-white
+        // image reads the same whichever channel order is assumed, so it
+        // cannot catch the masking function disagreeing with `blend_rgba`
+        // about the format. This one can.
+        let mut art = vec![0u8; (side * side * 4) as usize];
+        for pixel in art.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[255, 64, 0, 255]);
+        }
+        let mut data = vec![0u8; (side * side * 4) as usize];
+        {
+            let mut canvas = Canvas::new(&mut data, side, side).unwrap();
+            let rect = Rectangle::new(Point::from((0, 0)), Size::from((side, side)));
+            canvas.blend_rgba_squircle(rect, radius, &art, 1.0);
+        }
+        let canvas = Canvas::new(&mut data, side, side).unwrap();
+        let at = |x: i32, y: i32| canvas.pixel(x, y).map_or(0.0, |p| p.a);
+        assert!(at(0, 0) < 0.01, "the artwork kept its square corner");
+        assert!(at(side / 2, 0) > 0.99, "the artwork lost its straight edge");
+        assert!(at(side / 2, side / 2) > 0.99, "the middle of the artwork is missing");
+
+        // And it is the colour it was given, in the right order.
+        let middle = canvas.pixel(side / 2, side / 2).unwrap();
+        assert!(middle.r > 0.9, "red came out at {}", middle.r);
+        assert!((middle.g - 64.0 / 255.0).abs() < 0.02, "green came out at {}", middle.g);
+        assert!(middle.b < 0.05, "blue came out at {}", middle.b);
+    }
 
     fn buffer(w: i32, h: i32) -> Vec<u8> {
         vec![0u8; w as usize * h as usize * BYTES_PER_PIXEL]

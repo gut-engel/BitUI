@@ -14,6 +14,97 @@ use crate::shell::controls::paint::Palette;
 use crate::shell::draw::canvas::{Canvas, Corners, Rgba};
 use crate::shell::draw::text::Font;
 
+/// Draw an application's icon the way an application icon is drawn.
+///
+/// Straight sides, continuous corners, a shadow under it and no rim around
+/// it. The Dock used to lay the artwork on a translucent rounded box and
+/// outline the box, which is why every icon read as a sticker stuck to a
+/// tile rather than as an icon.
+///
+/// Two kinds of artwork arrive here and they cannot be treated the same.
+/// A finished application icon already fills its square, so it is simply
+/// cut to shape. Most icons on a Linux desktop are not that: they are a
+/// glyph floating on transparency, and cutting *those* to shape does
+/// nothing at all, leaving a symbol hanging in the Dock beside solid
+/// icons. Those get a plate in their own colour to sit on.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_app_icon(
+    canvas: &mut Canvas<'_>,
+    rect: Rectangle<i32, Logical>,
+    radius: i32,
+    pixels: &[u8],
+    coverage: f32,
+    tint: (u8, u8, u8),
+    alpha: f32,
+) {
+    let side = rect.size.w.min(rect.size.h);
+    icon_shadow(canvas, rect, radius, alpha);
+
+    if coverage >= super::apps::FILLS_THE_SQUARE {
+        canvas.blend_rgba_squircle(rect, radius, pixels, alpha);
+    } else {
+        let base = Rgba::new(
+            tint.0 as f32 / 255.0,
+            tint.1 as f32 / 255.0,
+            tint.2 as f32 / 255.0,
+            alpha,
+        );
+        // Lifted off black and pulled back from white: a plate has to read
+        // as a surface at both ends of the range.
+        let base = base.mix(Rgba::new(0.5, 0.52, 0.56, alpha), 0.28);
+        canvas.squircle_with(rect, radius, Corners::ALL, |_, y| {
+            let down = (y - rect.loc.y) as f32 / side.max(1) as f32;
+            base.lighten(0.10 * (1.0 - down)).darken(0.10 * down)
+        });
+        let inset = (side as f32 * 0.17).round() as i32;
+        let inner = side - inset * 2;
+        if inner > 0 {
+            let scaled = super::apps::resample(pixels, side, inner);
+            canvas.blend_rgba(
+                rect.loc.x + inset,
+                rect.loc.y + inset,
+                inner,
+                inner,
+                &scaled,
+                alpha,
+            );
+        }
+    }
+
+    // A gloss along the top, the way a physical object catches the light.
+    // Very slight: enough to give the shape a direction.
+    canvas.squircle_with(rect, radius, Corners::ALL, |_, y| {
+        let down = (y - rect.loc.y) as f32 / side.max(1) as f32;
+        let strength = (1.0 - down * 3.0).max(0.0) * 0.07 * alpha;
+        Rgba::hexa(0xFFFFFF, strength)
+    });
+}
+
+/// A soft drop shadow under an application icon.
+///
+/// What separates an icon from the Dock's glass behind it. Drawn as a few
+/// squircles of the same shape, each a little larger and fainter, offset
+/// downwards — cheap, and at this size indistinguishable from a blur.
+fn icon_shadow(
+    canvas: &mut Canvas<'_>,
+    rect: Rectangle<i32, Logical>,
+    radius: i32,
+    alpha: f32,
+) {
+    const RINGS: i32 = 3;
+    for ring in (1..=RINGS).rev() {
+        let grow = ring;
+        let shadow = Rectangle::new(
+            Point::from((rect.loc.x - grow, rect.loc.y - grow + ring + 1)),
+            Size::from((rect.size.w + grow * 2, rect.size.h + grow * 2)),
+        );
+        let strength = 0.07 * alpha / ring as f32;
+        canvas.squircle_with(shadow, radius + grow, Corners::ALL, |_, _| {
+            Rgba::hexa(0x000000, strength)
+        });
+    }
+}
+
 /// System green: a battery taking power in, and nothing else in the panels.
 pub const CHARGING: Rgba = Rgba::new(0.188, 0.820, 0.345, 1.0);
 
@@ -65,10 +156,62 @@ pub enum DockItem {
     Window(u32),
 }
 
+/// BitUI's terminal icon: a dark squircle with a prompt on it.
+///
+/// Drawn rather than loaded. The terminal is part of the compositor, so
+/// it installs no `.desktop` file and there is no icon on disk to find.
+fn paint_terminal_icon(
+    canvas: &mut Canvas<'_>,
+    rect: Rectangle<i32, Logical>,
+    radius: i32,
+    pressed: bool,
+) {
+    let dim = if pressed { 0.82 } else { 1.0 };
+    let side = rect.size.w.min(rect.size.h);
+
+    icon_shadow(canvas, rect, radius, 1.0);
+    // Near-black, a shade lighter at the top, the way a real icon is lit.
+    canvas.squircle_with(rect, radius, Corners::ALL, |_, y| {
+        let down = y as f32 / rect.size.h.max(1) as f32;
+        let value = (0.16 - down * 0.07) * dim;
+        Rgba::new(value, value, value + 0.012 * dim, 1.0)
+    });
+
+    // The prompt: a chevron and a cursor bar, in the green a terminal
+    // prompt is.
+    let green = Rgba::new(0.32 * dim, 0.84 * dim, 0.45 * dim, 1.0);
+    let unit = (side as f32 / 14.0).max(1.0);
+    let thickness = unit.max(1.5);
+    let left = rect.loc.x as f32 + side as f32 * 0.26;
+    let middle = rect.loc.y as f32 + rect.size.h as f32 * 0.5;
+    let reach = side as f32 * 0.16;
+
+    canvas.stroke_line(left, middle - reach, left + reach, middle, thickness, green);
+    canvas.stroke_line(left + reach, middle, left, middle + reach, thickness, green);
+    let bar = Rectangle::new(
+        Point::from((
+            (left + reach * 1.9).round() as i32,
+            (middle + reach * 0.55).round() as i32,
+        )),
+        Size::from(((reach * 1.5).round() as i32, thickness.round().max(1.0) as i32)),
+    );
+    canvas.rounded_rect_with(bar, 0, Corners::ALL, |_, _| green);
+}
+
+/// A BitUI program that ships no icon file, because it ships no
+/// `.desktop` file either: it is part of the desktop, not installed into
+/// it. Its icon is drawn instead of loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Builtin {
+    Terminal,
+}
+
 /// One Dock tile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tile {
     pub item: DockItem,
+    /// Set when this is one of BitUI's own programs.
+    pub builtin: Option<Builtin>,
     /// The icon the application installed, looked up from its `.desktop`
     /// entry. `None` falls back to the lettered tile below.
     pub icon: Option<String>,
@@ -461,35 +604,28 @@ fn paint_tile(
     let radius = (side as f32 * 0.24).round() as i32;
 
     if tile.item == DockItem::Launchpad {
-        paint_launchpad(canvas, rect, radius, dress, pressed);
+        paint_launchpad(canvas, rect, radius, pressed);
+        return;
+    }
+    if tile.builtin == Some(Builtin::Terminal) {
+        paint_terminal_icon(canvas, rect, radius, pressed);
         return;
     }
 
     // The application's own icon if it installed one.
-    let drawn = tile
-        .icon
-        .as_ref()
-        .and_then(|name| icons.get(name, side).map(|icon| icon.pixels.clone()));
+    let drawn = tile.icon.as_ref().and_then(|name| {
+        icons
+            .get(name, side)
+            .map(|icon| (icon.pixels.clone(), icon.coverage, icon.tint))
+    });
     match drawn {
-        Some(pixels) => {
-            canvas.blend_rgba(
-                rect.loc.x,
-                rect.loc.y,
-                side,
-                side,
-                &pixels,
-                if tile.minimized { 0.55 } else { 1.0 },
-            );
+        Some((pixels, coverage, tint)) => {
+            let alpha = if tile.minimized { 0.50 } else { 1.0 };
+            paint_app_icon(canvas, rect, radius, &pixels, coverage, tint, alpha);
             if pressed {
-                // Pressed icons darken: there is nothing else to show that
-                // the click landed on an icon BitUI did not draw.
-                canvas.rounded_rect_gradient(
-                    rect,
-                    radius,
-                    Corners::ALL,
-                    Rgba::hexa(0x000000, 0.22),
-                    Rgba::hexa(0x000000, 0.22),
-                );
+                canvas.squircle_with(rect, radius, Corners::ALL, |_, _| {
+                    Rgba::hexa(0x000000, 0.30)
+                });
             }
         }
         // Nothing installed an icon: a lettered tile, as before.
@@ -507,8 +643,11 @@ fn paint_tile(
             } else {
                 face
             };
-            canvas.rounded_rect_gradient(rect, radius, Corners::ALL, face.lighten(0.08), face);
-            canvas.rounded_rect_stroke(rect, radius, Corners::ALL, 1.0, dress.edge.with_alpha(0.25));
+            icon_shadow(canvas, rect, radius, 1.0);
+            canvas.squircle_with(rect, radius, Corners::ALL, |_, y| {
+                let down = (y - rect.loc.y) as f32 / side.max(1) as f32;
+                face.lighten(0.08 * (1.0 - down))
+            });
             if let Some(font) = fonts.strong.as_deref_mut().or(fonts.body.as_deref_mut()) {
                 let size = side as f32 * 0.46;
                 let width = font.measure(&tile.letter, size);
@@ -547,7 +686,8 @@ fn paint_tile(
     );
 }
 
-/// The Launchpad tile: a pale slab with a grid of coloured keys on it.
+/// The Launchpad tile: a dark rounded slab with a grid of rounded square
+/// app icons on it, in the style of the macOS Launchpad.
 ///
 /// Drawn rather than loaded, because it stands for BitUI's own grid and no
 /// icon theme has one — and because it is the tile that must look the same
@@ -556,30 +696,23 @@ fn paint_launchpad(
     canvas: &mut Canvas<'_>,
     rect: Rectangle<i32, Logical>,
     radius: i32,
-    dress: &Glassware,
     pressed: bool,
 ) {
-    let slab = if dress.label.r > 0.5 {
-        // On a dark Dock the slab is a dark slate, so the keys show.
-        Rgba::hexa(0x3A3A3C, 0.92)
-    } else {
-        Rgba::hexa(0xF2F2F7, 0.96)
-    };
+    let slab = Rgba::hex(0x000000).with_alpha(0.45);
     let slab = if pressed { slab.darken(0.14) } else { slab };
-    canvas.rounded_rect_gradient(rect, radius, Corners::ALL, slab.lighten(0.05), slab);
-    canvas.rounded_rect_stroke(rect, radius, Corners::ALL, 1.0, dress.edge.with_alpha(0.22));
+    canvas.rounded_rect_gradient(rect, radius, Corners::ALL, slab.lighten(0.08), slab);
+    canvas.rounded_rect_stroke(rect, radius, Corners::ALL, 1.0, Rgba::hexa(0xFFFFFF, 0.10));
 
-    // Nine keys in three rows, in the colours of the window controls and
-    // the accents BitUI uses elsewhere: it should read as *this* desktop's
-    // grid rather than as a generic nine-square icon.
+    // A grid of rounded squares in macOS system colours, representing the
+    // apps that Live in Launchpad. Nine keys in three rows.
     const KEYS: [u32; 9] = [
-        0xFF5F57, 0xFEBC2E, 0x28C840, 0x0A84FF, 0xBF5AF2, 0xFF9F0A, 0x30D158, 0x64D2FF, 0xFF375F,
+        0xFF3B30, 0xFFCC00, 0x34C759, 0x007AFF, 0xAF52DE, 0xFF9500, 0x30D158, 0x00A2FF, 0xFF2D55,
     ];
-    let inset = (rect.size.w as f32 * 0.17).round() as i32;
+    let inset = (rect.size.w as f32 * 0.14).round() as i32;
     let span = rect.size.w - inset * 2;
-    let gap = (span as f32 * 0.14).round() as i32;
+    let gap = (span as f32 * 0.12).round() as i32;
     let key = ((span - gap * 2) / 3).max(1);
-    let key_radius = (key as f32 * 0.28).round().max(1.0) as i32;
+    let key_radius = (key as f32 * 0.26).round().max(1.0) as i32;
     for (index, colour) in KEYS.iter().enumerate() {
         let column = index as i32 % 3;
         let row = index as i32 / 3;
@@ -590,8 +723,10 @@ fn paint_launchpad(
             )),
             Size::from((key, key)),
         );
-        let colour = Rgba::hexa(*colour, 0.95);
-        canvas.rounded_rect_gradient(at, key_radius, Corners::ALL, colour.lighten(0.10), colour);
+        let colour = Rgba::hex(*colour);
+        let face = colour.with_alpha(0.92);
+        canvas.rounded_rect_gradient(at, key_radius, Corners::ALL, face.lighten(0.12), face);
+        canvas.rounded_rect_stroke(at, key_radius, Corners::ALL, 1.0, Rgba::hexa(0xFFFFFF, 0.18));
     }
 }
 
@@ -634,6 +769,136 @@ pub fn hue_for(app_id: &str) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A solid block of colour: artwork that already fills its square.
+    fn solid(side: i32, rgb: (u8, u8, u8)) -> Vec<u8> {
+        let mut pixels = vec![0u8; (side * side * 4) as usize];
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[rgb.0, rgb.1, rgb.2, 255]);
+        }
+        pixels
+    }
+
+    /// A small shape floating on transparency: what most Linux icons are.
+    fn glyph(side: i32, rgb: (u8, u8, u8)) -> Vec<u8> {
+        let mut pixels = vec![0u8; (side * side * 4) as usize];
+        let (lo, hi) = (side / 3, side * 2 / 3);
+        for y in lo..hi {
+            for x in lo..hi {
+                let i = ((y * side + x) * 4) as usize;
+                pixels[i..i + 4].copy_from_slice(&[rgb.0, rgb.1, rgb.2, 255]);
+            }
+        }
+        pixels
+    }
+
+    /// The two kinds of artwork have to be told apart, because the right
+    /// treatment for one is the wrong treatment for the other.
+    #[test]
+    fn a_full_icon_and_a_bare_glyph_are_told_apart() {
+        let side = 64;
+        let (full, _) = super::super::apps::survey(&solid(side, (200, 40, 40)));
+        let (sparse, tint) = super::super::apps::survey(&glyph(side, (0, 120, 255)));
+        assert!(full >= FILLS_THE_SQUARE_REF, "solid artwork measured {full}");
+        assert!(sparse < FILLS_THE_SQUARE_REF, "a bare glyph measured {sparse}");
+        // The tint is the glyph's colour, not an average with the
+        // transparent background — a plate tinted by the emptiness around
+        // the symbol would come out grey for every icon.
+        assert!(tint.2 > 200 && tint.0 < 40, "the tint came out {tint:?}");
+    }
+
+    const FILLS_THE_SQUARE_REF: f32 = super::super::apps::FILLS_THE_SQUARE;
+
+    /// A sparse glyph must end up on a plate that reaches the edges of the
+    /// tile. Without it the symbol floats, which is the thing that makes a
+    /// Linux dock look unlike a macOS one.
+    #[test]
+    fn a_bare_glyph_is_given_a_plate_to_sit_on() {
+        let side = 64;
+        let mut data = vec![0u8; (side * side * 4) as usize];
+        let rect = Rectangle::new(Point::from((0, 0)), Size::from((side, side)));
+        let pixels = glyph(side, (0, 120, 255));
+        let (coverage, tint) = super::super::apps::survey(&pixels);
+        {
+            let mut canvas = Canvas::new(&mut data, side, side).unwrap();
+            paint_app_icon(&mut canvas, rect, 15, &pixels, coverage, tint, 1.0);
+        }
+        let canvas = Canvas::new(&mut data, side, side).unwrap();
+        // The middle of each edge is well outside the glyph, so anything
+        // opaque there is the plate.
+        for (x, y) in [(side / 2, 1), (side / 2, side - 2), (1, side / 2)] {
+            let pixel = canvas.pixel(x, y).unwrap();
+            assert!(pixel.a > 0.9, "no plate at ({x},{y}): alpha {}", pixel.a);
+        }
+        // And the corner is still cut away.
+        assert!(canvas.pixel(0, 0).unwrap().a < 0.35, "the plate has a square corner");
+    }
+
+    /// Finished artwork is cut to shape and otherwise left alone: no plate
+    /// is invented behind it and no rim is drawn around it.
+    #[test]
+    fn finished_artwork_is_only_cut_to_shape() {
+        let side = 64;
+        let mut data = vec![0u8; (side * side * 4) as usize];
+        let rect = Rectangle::new(Point::from((0, 0)), Size::from((side, side)));
+        let pixels = solid(side, (220, 50, 40));
+        let (coverage, tint) = super::super::apps::survey(&pixels);
+        {
+            let mut canvas = Canvas::new(&mut data, side, side).unwrap();
+            paint_app_icon(&mut canvas, rect, 15, &pixels, coverage, tint, 1.0);
+        }
+        let canvas = Canvas::new(&mut data, side, side).unwrap();
+        assert!(canvas.pixel(0, 0).unwrap().a < 0.35, "the icon kept a square corner");
+        let middle = canvas.pixel(side / 2, side / 2).unwrap();
+        assert!(middle.r > 0.80 && middle.b < 0.30, "the artwork was recoloured: {middle:?}");
+    }
+
+    /// Pixels, how much of the square they cover, and their average
+    /// colour: everything `paint_app_icon` needs about one icon.
+    type Artwork = (Vec<u8>, f32, (u8, u8, u8));
+
+    /// Renders real system icons through the Dock's own painter, for a
+    /// person to look at. Skipped where the machine has no icon theme.
+    #[test]
+    fn the_dock_icons_render_for_review() {
+        let side = 96;
+        let gap = 16;
+        let names = [
+            "firefox", "ark", "assistant", "calf", "org.kde.dolphin", "code",
+        ];
+        let mut found: Vec<Artwork> = Vec::new();
+        let mut cache = super::super::apps::IconCache::default();
+        for name in names {
+            if let Some(icon) = cache.get(name, side) {
+                found.push((icon.pixels.clone(), icon.coverage, icon.tint));
+            }
+        }
+        if found.is_empty() {
+            eprintln!("no system icons found; skipping the review render");
+            return;
+        }
+        let width = (side + gap) * found.len() as i32 + gap;
+        let height = side + gap * 2;
+        let mut data = vec![0u8; (width * height * 4) as usize];
+        {
+            let mut canvas = Canvas::new(&mut data, width, height).unwrap();
+            // A mid grey behind, so the shadow and the edges are visible.
+            canvas.rounded_rect_gradient(
+                Rectangle::new(Point::from((0, 0)), Size::from((width, height))),
+                0,
+                Corners::ALL,
+                Rgba::new(0.17, 0.18, 0.20, 1.0),
+                Rgba::new(0.17, 0.18, 0.20, 1.0),
+            );
+            for (index, (pixels, coverage, tint)) in found.iter().enumerate() {
+                let x = gap + index as i32 * (side + gap);
+                let rect = Rectangle::new(Point::from((x, gap)), Size::from((side, side)));
+                let radius = (side as f32 * 0.24).round() as i32;
+                paint_app_icon(&mut canvas, rect, radius, pixels, *coverage, *tint, 1.0);
+            }
+        }
+        bitui_draw::canvas::dump_reference_image("dock-icons", &data, width, height);
+    }
 
     #[test]
     fn an_application_keeps_its_colour() {

@@ -204,7 +204,7 @@ fn main() -> Result<()> {
                 XdgShell::bind(&globals, &qh).map_err(|e| anyhow!("xdg_wm_base unavailable: {e}"))?;
             let surface = compositor.create_surface(&qh);
             // Ask for server-side decorations, so the probe also reports
-            // whether BitUI is drawing the four window controls.
+            // whether BitUI is drawing the three window controls.
             let window =
                 shell.create_window(surface, WindowDecorations::RequestServer, &qh);
             window.set_title("BitUI probe");

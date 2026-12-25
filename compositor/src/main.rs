@@ -1,7 +1,7 @@
 //! BitUI compositor.
 //!
 //! A Wayland compositor for the BitUI desktop environment. Window management
-//! policy, the four window controls, and the privileged protocols the BitUI
+//! policy, the three window controls, and the privileged protocols the BitUI
 //! shell needs all live here.
 //!
 //! Run nested inside an existing session for development:
@@ -12,6 +12,7 @@
 //! it from the log and launches clients against it.
 
 mod backend;
+mod bt;
 mod config;
 mod dbus;
 mod focus;
@@ -49,6 +50,12 @@ smithay::backend::allocator=warn";
 
     tracing::info!("BitUI compositor {}", env!("CARGO_PKG_VERSION"));
 
+    // `--greeter` runs the login screen instead of a session: the same
+    // compositor, with nothing but the greeter on it. That is what gives
+    // the login screen the desktop's own look rather than a separate
+    // toolkit's idea of it.
+    let greeter = std::env::args().any(|arg| arg == "--greeter");
+
     let mut event_loop: EventLoop<BitUiState> =
         EventLoop::try_new().context("failed to create event loop")?;
     let display: Display<BitUiState> =
@@ -60,7 +67,12 @@ smithay::backend::allocator=warn";
         ListeningSocketSource::new_auto().context("failed to bind a Wayland socket")?;
     let socket_name = listening_socket.socket_name().to_string_lossy().to_string();
 
-    let config = crate::config::Config::load();
+    let mut config = crate::config::Config::load();
+    if greeter {
+        // No menu bar and no Dock on a login screen: there is no session
+        // to put in them, and nothing on them would do anything.
+        config.appearance.panels = false;
+    }
     let mut state = BitUiState::new(
         &display_handle,
         event_loop.get_signal(),
@@ -103,8 +115,22 @@ smithay::backend::allocator=warn";
     // The Wi-Fi backend, on its own thread: it talks to a daemon that can
     // take seconds to answer, and nothing here may wait for it.
     state.radio = net::start(&event_loop.handle(), state.config.network.backend);
+    // And the Bluetooth backend, for the same reason: pairing and
+    // connecting both take seconds of radio time.
+    state.bt_radio = bt::start(&event_loop.handle(), state.config.bluetooth.backend);
+    state.mixer = shell::panel::mixer::start(&event_loop.handle());
 
     tracing::info!("listening on WAYLAND_DISPLAY={socket_name}");
+
+    if greeter {
+        // Launched once the socket is up, so it has something to connect
+        // to. If it cannot start there is nothing else on the screen, so
+        // the failure is logged loudly rather than left to look like a
+        // hang.
+        let program = shell::panel::greeter_binary();
+        tracing::info!("starting the login screen: {program}");
+        state.spawn(&program);
+    }
 
     // NOTE: do *not* set WAYLAND_DISPLAY in our own environment here. The
     // nested backend is itself a Wayland client, and it connects using this
