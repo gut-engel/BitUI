@@ -58,6 +58,9 @@ pub struct Status {
     /// Whether the last poll included the readings only the Control Centre
     /// needs, so that opening it does not wait for the next round.
     last_detailed: bool,
+    /// What the clock should say. Kept here rather than read from
+    /// the config at each poll, so a reload is one assignment.
+    pub clock: crate::config::ClockConfig,
 }
 
 impl Default for Status {
@@ -76,6 +79,7 @@ impl Status {
             backlight: find_backlight(),
             last_poll: None,
             last_detailed: false,
+            clock: crate::config::ClockConfig::default(),
         };
         status.poll(Instant::now(), false);
         status
@@ -84,9 +88,15 @@ impl Status {
     /// Take the readings again if they are due. Returns whether anything the
     /// bar draws has changed, so an idle desktop repaints nothing.
     pub fn refresh(&mut self, now: Instant, detailed: bool) -> bool {
+        // A clock showing seconds has to be read every second; a
+        // clock showing minutes does not, and reading it sixty times
+        // a minute for a digit nobody is shown is pure waste.
+        let interval = POLL.min(Duration::from_secs(
+            super::clock::poll_seconds(&self.clock),
+        ));
         let due = self
             .last_poll
-            .is_none_or(|last| now.saturating_duration_since(last) >= POLL);
+            .is_none_or(|last| now.saturating_duration_since(last) >= interval);
         // Opening the Control Centre asks for readings that were not being
         // taken a moment ago, and they have to be there on its first frame.
         let newly_detailed = detailed && !self.last_detailed;
@@ -98,13 +108,23 @@ impl Status {
         before != self.readings
     }
 
+    /// Read everything again now, whatever the schedule says.
+    ///
+    /// For a settings change: the reading is a function of the
+    /// settings as well as of the time, so it is wrong the moment
+    /// they change rather than when the next poll is due.
+    pub fn refresh_now(&mut self) {
+        let detailed = self.last_detailed;
+        self.poll(Instant::now(), detailed);
+    }
+
     fn poll(&mut self, now: Instant, detailed: bool) {
         self.last_poll = Some(now);
         self.last_detailed = detailed;
 
-        let clock = chrono::Local::now();
-        self.readings.time = clock.format("%H:%M").to_string();
-        self.readings.date = clock.format("%a %-d %b").to_string();
+        let now_local = chrono::Local::now();
+        self.readings.time = super::clock::time_of(now_local, &self.clock);
+        self.readings.date = super::clock::date_of(now_local, &self.clock);
 
         self.readings.battery = self.battery_path.as_deref().and_then(read_battery);
         self.readings.wifi = self.wifi_rfkill.as_deref().map(radio_is_on);

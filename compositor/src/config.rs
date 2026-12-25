@@ -15,6 +15,7 @@ use serde::Deserialize;
 pub struct Config {
     pub appearance: Appearance,
     pub network: Network,
+    pub clock: ClockConfig,
     pub bluetooth: Bluetooth,
     pub window_controls: WindowControls,
     pub input: InputConfig,
@@ -66,6 +67,36 @@ pub struct OutputConfig {
     /// refusing to light up a screen over a number in a file is the
     /// worse failure.
     pub refresh: Option<f64>,
+}
+
+/// What the menu bar's clock shows.
+///
+/// Its own section because it is the first setting that is purely
+/// about reading rather than about how the desktop looks or what it
+/// talks to: `[clock] twenty_four_hour = false`.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClockConfig {
+    /// 13:05 rather than 1:05 pm.
+    pub twenty_four_hour: bool,
+    /// Show seconds. Off by default: it makes the clock redraw sixty
+    /// times a minute instead of six, for a digit nobody reads.
+    pub show_seconds: bool,
+    /// Show the date beside the time.
+    pub show_date: bool,
+    /// Include the day of the week in the date.
+    pub show_weekday: bool,
+}
+
+impl Default for ClockConfig {
+    fn default() -> Self {
+        Self {
+            twenty_four_hour: true,
+            show_seconds: false,
+            show_date: true,
+            show_weekday: true,
+        }
+    }
 }
 
 /// Which daemon the Wi-Fi menu asks.
@@ -527,6 +558,41 @@ impl Config {
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect()
+    }
+}
+
+#[cfg(test)]
+mod scroll_direction_tests {
+    use super::*;
+
+    /// A mouse wheel is not inverted unless somebody asks for it.
+    ///
+    /// Turning the wheel away from you moves the page up, as it has
+    /// since the wheel existed. The touchpad is the other way, which
+    /// is why the two have separate settings: one switch gets one of
+    /// the devices wrong whichever way it is set.
+    #[test]
+    fn the_wheel_is_not_inverted_and_the_touchpad_is() {
+        let input = InputConfig::default();
+        assert!(
+            !input.mouse_natural_scroll,
+            "a mouse wheel must not be inverted by default"
+        );
+        assert!(
+            input.natural_scroll,
+            "a touchpad follows the fingers by default"
+        );
+    }
+
+    /// And the file can say otherwise for either, independently.
+    #[test]
+    fn each_device_can_be_set_on_its_own() {
+        let config: Config = toml::from_str(
+            "[input]\nmouse_natural_scroll = true\nnatural_scroll = false\n",
+        )
+        .expect("a config");
+        assert!(config.input.mouse_natural_scroll);
+        assert!(!config.input.natural_scroll);
     }
 }
 

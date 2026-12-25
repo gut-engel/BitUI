@@ -32,6 +32,9 @@ pub fn draw(canvas: &mut Canvas<'_>, pane: Pane, x: i32, y: i32, colour: Rgba) {
         Pane::Wallpaper => wallpaper(canvas, x, y, colour),
         Pane::Desktop => desktop(canvas, x, y, colour),
         Pane::Shortcuts => shortcuts(canvas, x, y, colour),
+        Pane::Mouse => mouse(canvas, x, y, colour),
+        Pane::Keyboard => keyboard(canvas, x, y, colour),
+        Pane::Time => clock(canvas, x, y, colour),
         Pane::Displays => displays(canvas, x, y, colour),
         Pane::Network => network(canvas, x, y, colour),
         Pane::About => about(canvas, x, y, colour),
@@ -245,6 +248,16 @@ pub fn row(canvas: &mut Canvas<'_>, id: &Id, x: i32, y: i32, colour: Rgba) {
         Id::CursorHeight | Id::InvertCursor => arrow(canvas, b, colour),
         Id::Wobbly | Id::WobblyStrength => wave(canvas, b, colour),
         Id::Wallpaper | Id::WallpaperPreview => frame(canvas, b, colour),
+        Id::MouseNaturalScroll | Id::MouseSpeed | Id::LeftHanded | Id::MiddleEmulation => {
+            mouse_mark(canvas, b, colour)
+        }
+        Id::NaturalScroll | Id::TouchpadSpeed | Id::TapToClick | Id::DisableWhileTyping => {
+            pad(canvas, b, colour)
+        }
+        Id::KeyboardLayout | Id::KeyboardVariant => keycap(canvas, b, colour),
+        Id::RepeatDelay | Id::RepeatRate => repeat(canvas, b, colour),
+        Id::TwentyFourHour | Id::ShowSeconds => clock_mark(canvas, b, colour),
+        Id::ShowDate | Id::ShowWeekday => calendar(canvas, b, colour),
         Id::NetworkBackend => signal(canvas, b, colour),
         Id::BluetoothBackend => bluetooth(canvas, b, colour),
         Id::ScreenScale(_) | Id::ScreenPrimary(_) | Id::ScreenEnabled(_) => {
@@ -266,6 +279,86 @@ pub fn has_row_icon(id: &Id) -> bool {
 
 /// The square an icon is drawn in, so each shape can be written in
 /// terms of its own box rather than of the caller's coordinates.
+/// A mouse: a rounded body with a scroll wheel at the top.
+fn mouse(canvas: &mut Canvas<'_>, x: i32, y: i32, colour: Rgba) {
+    let w = SIZE - 6;
+    let body = rect(x + 3, y + 1, w, SIZE - 2);
+    canvas.rounded_rect_stroke(body, w / 2, Corners::ALL, 1.4, colour);
+    // The wheel, and the seam it sits in.
+    canvas.fill_rect(rect(x + SIZE / 2, y + 4, 1, 4), colour);
+    canvas.fill_rect(rect(x + 3, y + SIZE / 2 - 1, w, 1), colour.with_alpha(colour.a * 0.5));
+}
+
+/// A keyboard: a case with three rows of keys.
+fn keyboard(canvas: &mut Canvas<'_>, x: i32, y: i32, colour: Rgba) {
+    let case = rect(x, y + 3, SIZE, SIZE - 6);
+    canvas.rounded_rect_stroke(case, 2, Corners::ALL, 1.3, colour);
+    let dim = colour.with_alpha(colour.a * 0.8);
+    for row in 0..2 {
+        for key in 0..4 {
+            canvas.fill_rect(rect(x + 3 + key * 3, y + 6 + row * 3, 2, 2), dim);
+        }
+    }
+    // The space bar.
+    canvas.fill_rect(rect(x + 5, y + 12, SIZE - 10, 1), dim);
+}
+
+/// A clock face with hands.
+fn clock(canvas: &mut Canvas<'_>, x: i32, y: i32, colour: Rgba) {
+    let cx = x as f32 + SIZE as f32 / 2.0;
+    let cy = y as f32 + SIZE as f32 / 2.0;
+    let radius = SIZE as f32 / 2.0 - 1.4;
+    canvas.stroke_circle(cx, cy, radius, 1.4, colour);
+    // Ten past ten, which is how a clock is always drawn: it leaves
+    // the face open rather than striking through it.
+    canvas.stroke_line(cx, cy, cx + radius * 0.46, cy - radius * 0.30, 1.3, colour);
+    canvas.stroke_line(cx, cy, cx - radius * 0.34, cy - radius * 0.48, 1.3, colour);
+}
+
+/// The row mark for a mouse setting: the same shape, smaller.
+fn mouse_mark(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    let w = b.side - 7;
+    canvas.rounded_rect_stroke(b.rect(3, 1, w, b.side - 2), w / 2, Corners::ALL, 1.2, colour);
+    canvas.fill_rect(b.rect(b.side / 2 - 1, 3, 1, 3), colour);
+}
+
+/// A touchpad: a wide rounded rectangle with a finger on it.
+fn pad(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    canvas.rounded_rect_stroke(b.rect(0, 2, b.side, b.side - 5), 2, Corners::ALL, 1.2, colour);
+    let (cx, cy) = b.centre();
+    canvas.fill_circle(cx + 1.5, cy, 1.6, colour);
+}
+
+/// Two chevrons chasing each other: something that repeats.
+fn repeat(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    let (cx, cy) = b.centre();
+    let reach = b.side as f32 * 0.22;
+    for step in [-1.0_f32, 1.0] {
+        let at = cx + step * reach * 0.9;
+        canvas.stroke_line(at - reach * 0.5, cy - reach, at + reach * 0.3, cy, 1.2, colour);
+        canvas.stroke_line(at + reach * 0.3, cy, at - reach * 0.5, cy + reach, 1.2, colour);
+    }
+}
+
+/// The row mark for a clock setting.
+fn clock_mark(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    let (cx, cy) = b.centre();
+    let radius = b.side as f32 / 2.0 - 1.4;
+    canvas.stroke_circle(cx, cy, radius, 1.2, colour);
+    canvas.stroke_line(cx, cy, cx + radius * 0.46, cy - radius * 0.28, 1.1, colour);
+    canvas.stroke_line(cx, cy, cx - radius * 0.3, cy - radius * 0.46, 1.1, colour);
+}
+
+/// A calendar: a page with its two hanging tabs.
+fn calendar(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    canvas.rounded_rect_stroke(b.rect(1, 3, b.side - 2, b.side - 5), 2, Corners::ALL, 1.2, colour);
+    canvas.fill_rect(b.rect(4, 1, 1, 3), colour);
+    canvas.fill_rect(b.rect(b.side - 5, 1, 1, 3), colour);
+    // The week's rule under the month.
+    canvas.fill_rect(b.rect(2, 7, b.side - 4, 1), colour.with_alpha(colour.a * 0.6));
+}
+
+
 #[derive(Clone, Copy)]
 struct Box_ {
     x: i32,

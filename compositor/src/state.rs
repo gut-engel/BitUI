@@ -146,6 +146,14 @@ pub struct BitUiState {
     pub space: Space<Window>,
     /// Popups (menus, tooltips) for both xdg and layer-shell parents.
     pub popups: PopupManager,
+    /// Every input device currently plugged in.
+    ///
+    /// Device settings used to be applied once, when a device
+    /// appeared, so changing the pointer speed or the scroll
+    /// direction in Settings did nothing until the mouse was
+    /// unplugged and plugged back in. Holding them lets a reload
+    /// reach the devices that are already here.
+    pub input_devices: Vec<smithay::reexports::input::Device>,
     /// Windows the user minimized. They are unmapped from the space, so they
     /// are held here to stay reachable (by Alt+Tab now, by the Dock in M4).
     pub minimized: Vec<Window>,
@@ -389,6 +397,7 @@ impl BitUiState {
             keymap,
             space: Space::default(),
             popups: PopupManager::default(),
+            input_devices: Vec::new(),
             minimized: Vec::new(),
             compositor_state,
             xdg_shell_state,
@@ -478,6 +487,13 @@ impl BitUiState {
 
         self.keymap = crate::input::bindings::Keymap::from_config(&config.keybindings);
 
+        // Pointer speed, scroll direction, tap-to-click: properties
+        // of each device, pushed back into libinput. Without this a
+        // change in Settings waited for the device to be unplugged.
+        for device in &mut self.input_devices {
+            crate::input::devices::apply(device, &config.input);
+        }
+
         let mut controls_metrics =
             crate::shell::controls::geometry::Metrics::new(config.appearance.controls_height);
         if let Some(halo) = config.appearance.resize_halo {
@@ -487,6 +503,12 @@ impl BitUiState {
 
         self.palette = Palette::for_theme(config.appearance.theme);
         self.palette_is_dark = config.appearance.is_dark(None);
+
+        // The clock, and a reading taken straight away: waiting for
+        // the next poll would leave the bar showing the old format
+        // for up to ten seconds after the setting changed.
+        self.panels.status.clock = config.clock;
+        self.panels.status.refresh_now();
 
         // The bar's height changes every measurement the panels are built
         // from, so the metrics and the menu shape are rebuilt. The strips

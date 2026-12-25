@@ -25,6 +25,7 @@
 //! sixty megabytes of budget for a toolkit shell (ARCHITECTURE.md §11).
 
 pub mod apps;
+pub mod clock;
 pub mod backdrop;
 pub mod glyph;
 pub mod launcher;
@@ -764,7 +765,11 @@ impl BitUiState {
             let app_id = self.application_name(window);
             Tile {
                 item: DockItem::Window(self.window_id(window)),
-                builtin: (app_id == TERMINAL_APP_ID).then_some(paint::Builtin::Terminal),
+                builtin: match app_id.as_str() {
+                    TERMINAL_APP_ID => Some(paint::Builtin::Terminal),
+                    SETTINGS_APP_ID => Some(paint::Builtin::Settings),
+                    _ => None,
+                },
                 icon: self
                     .panels
                     .apps

@@ -162,6 +162,70 @@ pub fn paint_lettered_tile(
     font.draw(canvas, x, y, letter, size, Rgba::hexa(0xFFFFFF, 0.96));
 }
 
+/// The Settings icon: a gear on a graphite face.
+///
+/// Drawn rather than installed, like the terminal's, so BitUI's own
+/// programs look the same on a machine with no icon theme at all —
+/// which is most of them until something else is installed. A gear
+/// says "settings" in every desktop there has ever been, so there is
+/// nothing to invent here beyond drawing it properly.
+fn paint_settings_icon(
+    canvas: &mut Canvas<'_>,
+    rect: Rectangle<i32, Logical>,
+    radius: i32,
+    pressed: bool,
+) {
+    use std::f32::consts::TAU;
+
+    let dim = if pressed { 0.82 } else { 1.0 };
+    let side = rect.size.w.min(rect.size.h) as f32;
+
+    icon_shadow(canvas, rect, radius, 1.0);
+    // Graphite, lighter at the top: the same lighting every other
+    // icon on this desktop is drawn with.
+    canvas.squircle_with(rect, radius, Corners::ALL, |_, y| {
+        let down = (y - rect.loc.y) as f32 / rect.size.h.max(1) as f32;
+        let eased = down * down * (3.0 - 2.0 * down);
+        let value = (0.42 - eased * 0.16) * dim;
+        Rgba::new(value, value, value + 0.02 * dim, 1.0)
+    });
+    canvas.squircle_with(
+        Rectangle::new(rect.loc, Size::from((rect.size.w, (side / 5.0) as i32))),
+        radius,
+        Corners::TOP,
+        |_, y| {
+            let down = (y - rect.loc.y) as f32 / (side / 5.0).max(1.0);
+            Rgba::hexa(0xFFFFFF, 0.14 * (1.0 - down) * (1.0 - down))
+        },
+    );
+
+    let cx = rect.loc.x as f32 + rect.size.w as f32 / 2.0;
+    let cy = rect.loc.y as f32 + rect.size.h as f32 / 2.0;
+    let face = Rgba::new(0.96 * dim, 0.96 * dim, 0.98 * dim, 1.0);
+
+    // The teeth, as spokes around the rim. Eight is what reads as a
+    // gear at Dock size; more becomes a sunburst and fewer a star.
+    const TEETH: usize = 8;
+    let outer = side * 0.34;
+    let inner = side * 0.235;
+    let tooth = (side * 0.085).max(2.0);
+    for index in 0..TEETH {
+        let angle = TAU * index as f32 / TEETH as f32;
+        let (sin, cos) = angle.sin_cos();
+        canvas.stroke_line(
+            cx + cos * inner,
+            cy + sin * inner,
+            cx + cos * outer,
+            cy + sin * outer,
+            tooth,
+            face,
+        );
+    }
+    // The body, and the hole through it.
+    canvas.fill_circle(cx, cy, side * 0.235, face);
+    canvas.fill_circle(cx, cy, side * 0.095, Rgba::new(0.30 * dim, 0.30 * dim, 0.32 * dim, 1.0));
+}
+
 /// The corner radius of an application icon, as a share of its side.
 ///
 /// Apple's own icon grid puts the radius at about 0.225 of the icon
@@ -304,6 +368,7 @@ fn paint_terminal_icon(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Builtin {
     Terminal,
+    Settings,
 }
 
 /// One Dock tile.
@@ -711,6 +776,10 @@ fn paint_tile(
         paint_terminal_icon(canvas, rect, radius, pressed);
         return;
     }
+    if tile.builtin == Some(Builtin::Settings) {
+        paint_settings_icon(canvas, rect, radius, pressed);
+        return;
+    }
 
     // The application's own icon if it installed one.
     let drawn = tile.icon.as_ref().and_then(|name| {
@@ -1021,6 +1090,40 @@ mod tests {
             }
         }
         bitui_draw::canvas::dump_reference_image("lettered-tiles", &data, width, height);
+    }
+
+    /// BitUI's own icons, for a person to look at.
+    #[test]
+    fn the_builtin_icons_render_for_review() {
+        let side = 96;
+        let gap = 16;
+        let width = (side + gap) * 2 + gap;
+        let height = side + gap * 2;
+        let mut data = vec![0u8; (width * height * 4) as usize];
+        {
+            let mut canvas = Canvas::new(&mut data, width, height).unwrap();
+            canvas.rounded_rect_gradient(
+                Rectangle::new(Point::from((0, 0)), Size::from((width, height))),
+                0,
+                Corners::ALL,
+                Rgba::new(0.17, 0.18, 0.20, 1.0),
+                Rgba::new(0.17, 0.18, 0.20, 1.0),
+            );
+            let radius = icon_radius(side);
+            paint_terminal_icon(
+                &mut canvas,
+                Rectangle::new(Point::from((gap, gap)), Size::from((side, side))),
+                radius,
+                false,
+            );
+            paint_settings_icon(
+                &mut canvas,
+                Rectangle::new(Point::from((gap * 2 + side, gap)), Size::from((side, side))),
+                radius,
+                false,
+            );
+        }
+        bitui_draw::canvas::dump_reference_image("builtin-icons", &data, width, height);
     }
 
     #[test]

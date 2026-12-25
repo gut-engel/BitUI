@@ -954,6 +954,10 @@ fn start_input(event_loop: &mut EventLoop<'static, BitUiState>, state: &BitUiSta
             if let smithay::backend::input::InputEvent::DeviceAdded { device } = &event {
                 let mut device = device.clone();
                 crate::input::devices::apply(&mut device, &state.config.input);
+                state.input_devices.push(device);
+            }
+            if let smithay::backend::input::InputEvent::DeviceRemoved { device } = &event {
+                state.input_devices.retain(|held| held != device);
             }
             state.process_input_event(event);
         })

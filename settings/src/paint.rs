@@ -711,6 +711,7 @@ mod tests {
             pictures: &[],
             apps: &[],
             draft: None,
+            text_focus: None,
         }
     }
 
@@ -720,6 +721,7 @@ mod tests {
             pictures: &[],
             apps: &[],
             draft: None,
+            text_focus: None,
         }
     }
 
@@ -765,7 +767,8 @@ mod tests {
                     pictures: &pictures,
                     apps: &apps,
                     draft: None,
-                };
+            text_focus: None,
+        };
                 let rows = rows(&settings, pane, &catalogue);
                 let layout = layout(ui_size(w, h), &rows, 0);
                 let mut data = canvas_of(w, h);
@@ -835,6 +838,7 @@ mod tests {
             pictures: &pictures,
             apps: &apps,
             draft: None,
+            text_focus: None,
         };
         for pane in Pane::ALL {
             cases.push((pane, ui::rows(&settings, pane, &catalogue)));

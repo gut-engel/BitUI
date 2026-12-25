@@ -522,9 +522,14 @@ impl BitUiState {
             return;
         }
 
-        let natural = self.config.input.natural_scroll;
-        let sign = if natural { -1.0 } else { 1.0 };
-
+        // No sign is applied here. Natural scrolling is a property of
+        // a device, and `input::devices` already asks libinput to
+        // apply it per device — the wheel keeps the conventional
+        // direction, the touchpad follows the fingers. Flipping the
+        // sign again here did both of those harm: it inverted the
+        // mouse wheel, which has its own setting and was never asked
+        // to invert, and it undid the touchpad's inversion by
+        // applying a second one on top.
         let v120_h = event.amount_v120(Axis::Horizontal);
         let v120_v = event.amount_v120(Axis::Vertical);
         let horizontal = scroll_pixels(event.amount(Axis::Horizontal), v120_h);
@@ -545,10 +550,10 @@ impl BitUiState {
         self.deliver_axis(
             event.time_msec(),
             event.source(),
-            horizontal.map(|h| h * sign),
-            vertical.map(|v| v * sign),
-            v120_h.map(|d| d * sign),
-            v120_v.map(|d| d * sign),
+            horizontal,
+            vertical,
+            v120_h,
+            v120_v,
         );
     }
 

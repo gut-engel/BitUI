@@ -51,19 +51,25 @@ pub enum Pane {
     Wallpaper,
     Desktop,
     Shortcuts,
+    Mouse,
+    Keyboard,
     Displays,
     Network,
+    Time,
     About,
 }
 
 impl Pane {
-    pub const ALL: [Pane; 7] = [
+    pub const ALL: [Pane; 10] = [
         Pane::Appearance,
         Pane::Wallpaper,
         Pane::Desktop,
         Pane::Shortcuts,
+        Pane::Mouse,
+        Pane::Keyboard,
         Pane::Displays,
         Pane::Network,
+        Pane::Time,
         Pane::About,
     ];
 
@@ -74,8 +80,11 @@ impl Pane {
             Pane::Wallpaper => "Wallpaper",
             Pane::Desktop => "Desktop & Dock",
             Pane::Shortcuts => "Shortcuts",
+            Pane::Mouse => "Mouse & Touchpad",
+            Pane::Keyboard => "Keyboard",
             Pane::Displays => "Displays",
             Pane::Network => "Network & Bluetooth",
+            Pane::Time => "Date & Time",
             Pane::About => "About",
         }
     }
@@ -88,8 +97,11 @@ impl Pane {
             Pane::Wallpaper => "wallpaper",
             Pane::Desktop => "desktop",
             Pane::Shortcuts => "shortcuts",
+            Pane::Mouse => "mouse",
+            Pane::Keyboard => "keyboard",
             Pane::Displays => "displays",
             Pane::Network => "network",
+            Pane::Time => "time",
             Pane::About => "about",
         }
     }
@@ -109,6 +121,9 @@ impl Pane {
             "keys" | "keyboard" | "keybindings" | "shortcut" => Pane::Shortcuts,
             "wifi" | "wi-fi" | "wlan" | "bluetooth" | "bt" => Pane::Network,
             "display" | "screens" | "screen" => Pane::Displays,
+            "pointer" | "trackpad" | "touchpad" | "mouse & touchpad" => Pane::Mouse,
+            "keys board" | "typing" | "layout" => Pane::Keyboard,
+            "clock" | "date" | "date & time" | "time & date" => Pane::Time,
             _ => Pane::Appearance,
         }
     }
@@ -121,6 +136,26 @@ impl Pane {
 /// holding a borrow on the settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Id {
+    // Mouse & Touchpad
+    MouseNaturalScroll,
+    MouseSpeed,
+    LeftHanded,
+    MiddleEmulation,
+    NaturalScroll,
+    TouchpadSpeed,
+    TapToClick,
+    DisableWhileTyping,
+    // Keyboard
+    KeyboardLayout,
+    KeyboardVariant,
+    RepeatDelay,
+    RepeatRate,
+    // Date & Time
+    TwentyFourHour,
+    ShowSeconds,
+    ShowDate,
+    ShowWeekday,
+
     Theme,
     Panels,
     PanelGlass,
@@ -262,6 +297,30 @@ impl Row {
         }
     }
 
+    /// A row holding a line of text the person types.
+    ///
+    /// Not focused here: focus belongs to whichever field was last
+    /// clicked, which the page cannot know from the settings alone.
+    fn text_focused(
+        id: Id,
+        focused: bool,
+        label: &str,
+        detail: &str,
+        value: &str,
+        placeholder: &'static str,
+    ) -> Row {
+        Row {
+            id,
+            label: label.to_owned(),
+            detail: detail.to_owned(),
+            control: Control::Text {
+                value: value.to_owned(),
+                placeholder: placeholder.to_owned(),
+                focused,
+            },
+        }
+    }
+
     fn note(label: &str, detail: &str) -> Row {
         Row {
             id: Id::Note,
@@ -287,6 +346,9 @@ pub struct Catalogue<'a> {
     pub apps: &'a [(String, String)],
     /// The shortcut being put together, if the form is open.
     pub draft: Option<&'a crate::shortcuts::Draft>,
+    /// Which plain text row has the cursor, so it can be drawn with
+    /// one. A row cannot know this from the settings alone.
+    pub text_focus: Option<Id>,
 }
 
 impl Catalogue<'_> {
@@ -607,6 +669,132 @@ pub fn rows(settings: &Settings, pane: Pane, catalogue: &Catalogue<'_>) -> Vec<R
             }
             rows
         }
+        Pane::Mouse => vec![
+            Row::toggle(
+                Id::MouseNaturalScroll,
+                "Natural scrolling (mouse)",
+                "Off: turning the wheel away from you moves the page up, \
+                 as a wheel always has.",
+                settings.mouse_natural_scroll,
+            ),
+            Row::slider(
+                Id::MouseSpeed,
+                "Pointer speed",
+                "Zero is the speed the mouse itself reports.",
+                settings.mouse_speed,
+                model::POINTER_SPEED,
+                "",
+            ),
+            Row::toggle(
+                Id::LeftHanded,
+                "Swap the buttons",
+                "The right button becomes the main one.",
+                settings.left_handed,
+            ),
+            Row::toggle(
+                Id::MiddleEmulation,
+                "Both buttons are the middle one",
+                "For a mouse with no middle button: press left and right together.",
+                settings.middle_emulation,
+            ),
+            Row::toggle(
+                Id::NaturalScroll,
+                "Natural scrolling (touchpad)",
+                "On: the content follows your fingers. A touchpad has its own \
+                 setting because one switch gets the other device wrong.",
+                settings.natural_scroll,
+            ),
+            Row::slider(
+                Id::TouchpadSpeed,
+                "Touchpad speed",
+                "",
+                settings.touchpad_speed,
+                model::POINTER_SPEED,
+                "",
+            ),
+            Row::toggle(
+                Id::TapToClick,
+                "Tap to click",
+                "Tap the touchpad instead of pressing it, and tap-and-drag to drag.",
+                settings.tap_to_click,
+            ),
+            Row::toggle(
+                Id::DisableWhileTyping,
+                "Ignore the touchpad while typing",
+                "Stops the heel of a hand moving the pointer mid-sentence.",
+                settings.disable_while_typing,
+            ),
+        ],
+        Pane::Keyboard => vec![
+            Row::text_focused(
+                Id::KeyboardLayout,
+                catalogue.text_focus.as_ref() == Some(&Id::KeyboardLayout),
+                "Layout",
+                "An X keyboard layout name, such as us, de or gb. \
+                 Empty uses whatever the system is set to.",
+                &settings.keyboard_layout,
+                "system default",
+            ),
+            Row::text_focused(
+                Id::KeyboardVariant,
+                catalogue.text_focus.as_ref() == Some(&Id::KeyboardVariant),
+                "Variant",
+                "Such as nodeadkeys or colemak. Empty for the plain layout.",
+                &settings.keyboard_variant,
+                "none",
+            ),
+            Row::slider(
+                Id::RepeatDelay,
+                "Delay until a key repeats",
+                "How long a key is held before it starts repeating.",
+                settings.repeat_delay_ms,
+                model::REPEAT_DELAY,
+                "ms",
+            ),
+            Row::slider(
+                Id::RepeatRate,
+                "Repeat rate",
+                "How many times a second a held key repeats.",
+                settings.repeat_rate,
+                model::REPEAT_RATE,
+                "/s",
+            ),
+            Row::note(
+                "Shortcuts",
+                "Keyboard shortcuts have a page of their own.",
+            ),
+        ],
+        Pane::Time => vec![
+            Row::toggle(
+                Id::TwentyFourHour,
+                "24-hour clock",
+                "Off shows 1:05 pm rather than 13:05.",
+                settings.twenty_four_hour,
+            ),
+            Row::toggle(
+                Id::ShowSeconds,
+                "Show seconds",
+                "Off by default: it redraws the bar sixty times a minute \
+                 instead of six.",
+                settings.show_seconds,
+            ),
+            Row::toggle(
+                Id::ShowDate,
+                "Show the date",
+                "Beside the time in the menu bar.",
+                settings.show_date,
+            ),
+            Row::toggle(
+                Id::ShowWeekday,
+                "Show the day of the week",
+                "Sat 9 Mar rather than 9 Mar.",
+                settings.show_weekday,
+            ),
+            Row::note(
+                "Time zone",
+                "BitUI follows the system time zone. Change it with timedatectl.",
+            ),
+        ],
         Pane::Displays => displays_rows(settings, screens),
         Pane::Network => vec![
             Row::choice(
@@ -1155,6 +1343,20 @@ pub fn apply(settings: &mut Settings, hit: &Hit, catalogue: &Catalogue<'_>) -> b
             Id::ControlsNotch => settings.controls_notch = !settings.controls_notch,
             Id::InvertCursor => settings.invert_cursor = !settings.invert_cursor,
             Id::Wobbly => settings.wobbly = !settings.wobbly,
+            Id::MouseNaturalScroll => {
+                settings.mouse_natural_scroll = !settings.mouse_natural_scroll
+            }
+            Id::NaturalScroll => settings.natural_scroll = !settings.natural_scroll,
+            Id::LeftHanded => settings.left_handed = !settings.left_handed,
+            Id::MiddleEmulation => settings.middle_emulation = !settings.middle_emulation,
+            Id::TapToClick => settings.tap_to_click = !settings.tap_to_click,
+            Id::DisableWhileTyping => {
+                settings.disable_while_typing = !settings.disable_while_typing
+            }
+            Id::TwentyFourHour => settings.twenty_four_hour = !settings.twenty_four_hour,
+            Id::ShowSeconds => settings.show_seconds = !settings.show_seconds,
+            Id::ShowDate => settings.show_date = !settings.show_date,
+            Id::ShowWeekday => settings.show_weekday = !settings.show_weekday,
             Id::ScreenPrimary(name) => {
                 // Exactly one screen is the main one, so this chooses
                 // rather than toggles: turning the current one off would
@@ -1253,6 +1455,10 @@ pub fn apply(settings: &mut Settings, hit: &Hit, catalogue: &Catalogue<'_>) -> b
                 Id::CornerRadius => (model::CORNER_RADIUS, |s, v| s.window_corner_radius = v),
                 Id::CursorHeight => (model::CURSOR_HEIGHT, |s, v| s.cursor_height = v),
                 Id::WobblyStrength => (model::WOBBLY_STRENGTH, |s, v| s.wobbly_strength = v),
+                Id::MouseSpeed => (model::POINTER_SPEED, |s, v| s.mouse_speed = v),
+                Id::TouchpadSpeed => (model::POINTER_SPEED, |s, v| s.touchpad_speed = v),
+                Id::RepeatDelay => (model::REPEAT_DELAY, |s, v| s.repeat_delay_ms = v),
+                Id::RepeatRate => (model::REPEAT_RATE, |s, v| s.repeat_rate = v),
                 _ => return false,
             };
             field(settings, value_at(bounds.0, bounds.1, *fraction));
@@ -1269,6 +1475,7 @@ mod tests {
             pictures,
             apps: &[],
             draft: None,
+            text_focus: None,
         }
     }
 
@@ -1382,6 +1589,7 @@ mod tests {
             pictures: &[],
             apps: &[],
             draft: None,
+            text_focus: None,
         }
     }
 
@@ -1391,6 +1599,7 @@ mod tests {
             pictures: &[],
             apps: &[],
             draft: None,
+            text_focus: None,
         }
     }
 

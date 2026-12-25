@@ -328,7 +328,47 @@ pub struct Settings {
     pub wobbly_strength: i32,
     pub shortcuts: Vec<Shortcut>,
     pub screens: Vec<Screen>,
+
+    // --- pointing devices, from `[input]` ---
+    /// Whether a mouse wheel is inverted. Off: turning the wheel away
+    /// from you goes up, as it has since the wheel existed. The
+    /// touchpad has its own, because one switch gets one of them
+    /// wrong whichever way it is set.
+    pub mouse_natural_scroll: bool,
+    /// Whether a touchpad scrolls the content with the fingers.
+    pub natural_scroll: bool,
+    /// Pointer speed, -100..100, zero being the device's own.
+    pub mouse_speed: i32,
+    pub touchpad_speed: i32,
+    pub tap_to_click: bool,
+    /// Ignore the touchpad just after a keystroke.
+    pub disable_while_typing: bool,
+    pub left_handed: bool,
+    /// Both buttons together count as the middle one.
+    pub middle_emulation: bool,
+
+    // --- keyboard, from `[input]` ---
+    pub keyboard_layout: String,
+    pub keyboard_variant: String,
+    /// How long a held key waits before repeating, in milliseconds.
+    pub repeat_delay_ms: i32,
+    /// How many repeats a second once it starts.
+    pub repeat_rate: i32,
+
+    // --- the clock, from `[clock]` ---
+    pub twenty_four_hour: bool,
+    pub show_seconds: bool,
+    pub show_date: bool,
+    pub show_weekday: bool,
 }
+
+/// Pointer speed, as the config counts it: -100..100 in the file,
+/// -1.0..1.0 in the compositor.
+pub const POINTER_SPEED: (i32, i32) = (-100, 100);
+/// How long a held key waits before repeating.
+pub const REPEAT_DELAY: (i32, i32) = (150, 800);
+/// Repeats a second.
+pub const REPEAT_RATE: (i32, i32) = (10, 60);
 
 impl Default for Settings {
     /// The compositor's own defaults, repeated here deliberately.
@@ -349,6 +389,22 @@ impl Default for Settings {
             wallpaper: None,
             wobbly: false,
             wobbly_strength: 55,
+            mouse_natural_scroll: false,
+            natural_scroll: true,
+            mouse_speed: 0,
+            touchpad_speed: 0,
+            tap_to_click: true,
+            disable_while_typing: true,
+            left_handed: false,
+            middle_emulation: false,
+            keyboard_layout: String::new(),
+            keyboard_variant: String::new(),
+            repeat_delay_ms: 200,
+            repeat_rate: 25,
+            twenty_four_hour: true,
+            show_seconds: false,
+            show_date: true,
+            show_weekday: true,
             shortcuts: Vec::new(),
             controls_reveal: Reveal::Hover,
             controls_notch: true,
@@ -503,6 +559,78 @@ impl Settings {
             }
         }
 
+        // Pointing devices and the keyboard, from `[input]`.
+        if let Some(input) = document.get("input").and_then(|item| item.as_table_like()) {
+            let boolean = |key: &str| input.get(key).and_then(|v| v.as_bool());
+            let integer = |key: &str| {
+                input.get(key).and_then(|v| v.as_integer()).map(|v| v as i32)
+            };
+            let string = |key: &str| input.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+            // Speeds are a fraction in the file and a whole number
+            // here, because a slider is easier to reason about in
+            // steps than in hundredths.
+            let speed = |key: &str| {
+                input
+                    .get(key)
+                    .and_then(|v| v.as_float())
+                    .map(|v| (v * 100.0).round() as i32)
+            };
+
+            if let Some(value) = boolean("mouse_natural_scroll") {
+                settings.mouse_natural_scroll = value;
+            }
+            if let Some(value) = boolean("natural_scroll") {
+                settings.natural_scroll = value;
+            }
+            if let Some(value) = speed("mouse_speed") {
+                settings.mouse_speed = clamp(value, POINTER_SPEED);
+            }
+            if let Some(value) = speed("touchpad_speed") {
+                settings.touchpad_speed = clamp(value, POINTER_SPEED);
+            }
+            if let Some(value) = boolean("tap_to_click") {
+                settings.tap_to_click = value;
+            }
+            if let Some(value) = boolean("disable_while_typing") {
+                settings.disable_while_typing = value;
+            }
+            if let Some(value) = boolean("left_handed") {
+                settings.left_handed = value;
+            }
+            if let Some(value) = boolean("middle_emulation") {
+                settings.middle_emulation = value;
+            }
+            if let Some(value) = string("keyboard_layout") {
+                settings.keyboard_layout = value;
+            }
+            if let Some(value) = string("keyboard_variant") {
+                settings.keyboard_variant = value;
+            }
+            if let Some(value) = integer("repeat_delay_ms") {
+                settings.repeat_delay_ms = clamp(value, REPEAT_DELAY);
+            }
+            if let Some(value) = integer("repeat_rate") {
+                settings.repeat_rate = clamp(value, REPEAT_RATE);
+            }
+        }
+
+        // The clock.
+        if let Some(clock) = document.get("clock").and_then(|item| item.as_table_like()) {
+            let boolean = |key: &str| clock.get(key).and_then(|v| v.as_bool());
+            if let Some(value) = boolean("twenty_four_hour") {
+                settings.twenty_four_hour = value;
+            }
+            if let Some(value) = boolean("show_seconds") {
+                settings.show_seconds = value;
+            }
+            if let Some(value) = boolean("show_date") {
+                settings.show_date = value;
+            }
+            if let Some(value) = boolean("show_weekday") {
+                settings.show_weekday = value;
+            }
+        }
+
         // The shortcuts, in the order the file lists them. BTreeMap in
         // the compositor means that order is the key's, which is at
         // least stable; Settings shows custom ones first because those
@@ -598,6 +726,33 @@ impl Settings {
             appearance["cursor_height"] = value(clamp(self.cursor_height, CURSOR_HEIGHT) as i64);
             appearance["invert_cursor"] = value(self.invert_cursor);
             let _ = &defaults;
+        }
+
+        {
+            let input = table(document, "input");
+            input["mouse_natural_scroll"] = value(self.mouse_natural_scroll);
+            input["natural_scroll"] = value(self.natural_scroll);
+            // Back to the fraction the compositor reads.
+            input["mouse_speed"] =
+                value(clamp(self.mouse_speed, POINTER_SPEED) as f64 / 100.0);
+            input["touchpad_speed"] =
+                value(clamp(self.touchpad_speed, POINTER_SPEED) as f64 / 100.0);
+            input["tap_to_click"] = value(self.tap_to_click);
+            input["disable_while_typing"] = value(self.disable_while_typing);
+            input["left_handed"] = value(self.left_handed);
+            input["middle_emulation"] = value(self.middle_emulation);
+            input["keyboard_layout"] = value(self.keyboard_layout.clone());
+            input["keyboard_variant"] = value(self.keyboard_variant.clone());
+            input["repeat_delay_ms"] = value(clamp(self.repeat_delay_ms, REPEAT_DELAY) as i64);
+            input["repeat_rate"] = value(clamp(self.repeat_rate, REPEAT_RATE) as i64);
+        }
+
+        {
+            let clock = table(document, "clock");
+            clock["twenty_four_hour"] = value(self.twenty_four_hour);
+            clock["show_seconds"] = value(self.show_seconds);
+            clock["show_date"] = value(self.show_date);
+            clock["show_weekday"] = value(self.show_weekday);
         }
 
         {
@@ -773,6 +928,24 @@ mod tests {
                     primary: false,
                 },
             ],
+            // The new sections, set to the opposite of their
+            // defaults so a round trip has to carry them.
+            mouse_natural_scroll: true,
+            natural_scroll: false,
+            mouse_speed: 25,
+            touchpad_speed: -10,
+            tap_to_click: false,
+            disable_while_typing: false,
+            left_handed: true,
+            middle_emulation: true,
+            keyboard_layout: "de".to_owned(),
+            keyboard_variant: "nodeadkeys".to_owned(),
+            repeat_delay_ms: 300,
+            repeat_rate: 40,
+            twenty_four_hour: false,
+            show_seconds: true,
+            show_date: false,
+            show_weekday: false,
         };
         assert_eq!(ordered(round_trip(&settings)), ordered(settings));
     }

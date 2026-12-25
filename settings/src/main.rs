@@ -120,6 +120,7 @@ fn main() -> anyhow::Result<()> {
         apps: shortcuts::installed(),
         preview: None,
         draft: None,
+        text_focus: None,
         modifiers: Modifiers::default(),
     };
 
@@ -268,6 +269,12 @@ struct App {
     preview: Option<(std::path::PathBuf, bitui_draw::picture::Picture)>,
     /// The shortcut being put together, if the form is open.
     draft: Option<shortcuts::Draft>,
+    /// Which plain text row has the cursor, if any.
+    ///
+    /// Separate from the shortcut form's own focus: that form is a
+    /// thing being built and cancelled, while these are settings
+    /// being edited in place.
+    text_focus: Option<ui::Id>,
     /// What is held down, for naming a captured combination.
     modifiers: Modifiers,
 }
@@ -298,6 +305,10 @@ impl App {
             return None;
         };
         match id {
+            ui::Id::KeyboardLayout | ui::Id::KeyboardVariant => {
+                self.text_focus = Some(id.clone());
+                Some((true, false))
+            }
             ui::Id::ShortcutNew => {
                 self.draft = Some(Draft::default());
                 Some((true, false))
@@ -373,6 +384,54 @@ impl App {
     /// Returns true if the key was taken by the form, which is what
     /// stops Escape from closing the window mid-capture and stops `q`
     /// from quitting while a command is being typed.
+    /// Type into a plain text setting, if one has the cursor.
+    ///
+    /// Returns whether the key was taken, and whether the settings
+    /// changed and so need writing.
+    fn text_key(&mut self, event: &KeyEvent) -> Option<bool> {
+        let held = self.modifiers;
+        let id = self.text_focus.clone()?;
+        let field: &mut String = match id {
+            ui::Id::KeyboardLayout => &mut self.settings.keyboard_layout,
+            ui::Id::KeyboardVariant => &mut self.settings.keyboard_variant,
+            _ => return None,
+        };
+        let before = field.clone();
+        match event.keysym {
+            Keysym::Escape | Keysym::Return | Keysym::KP_Enter | Keysym::Tab => {
+                self.text_focus = None;
+            }
+            Keysym::BackSpace => {
+                field.pop();
+            }
+            _ => {
+                let Some(text) = &event.utf8 else {
+                    self.dirty = true;
+                    return Some(false);
+                };
+                if held.ctrl || held.logo || held.alt {
+                    return Some(false);
+                }
+                for ch in text.chars() {
+                    // A layout name is a short word: letters, digits
+                    // and the odd dash. Anything else is a typo at
+                    // best and is silently dropped rather than
+                    // written into the config.
+                    let allowed = ch.is_ascii_alphanumeric() || ch == '-' || ch == '_';
+                    if allowed && field.chars().count() < 32 {
+                        field.push(ch.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        self.dirty = true;
+        let changed = match id {
+            ui::Id::KeyboardLayout => self.settings.keyboard_layout != before,
+            _ => self.settings.keyboard_variant != before,
+        };
+        Some(changed)
+    }
+
     fn draft_key(&mut self, event: &KeyEvent) -> bool {
         use crate::shortcuts::{self, Focus};
         let held = self.modifiers;
@@ -455,6 +514,7 @@ impl App {
             pictures,
             apps,
             draft,
+            text_focus,
             ..
         } = self;
         let catalogue = ui::Catalogue {
@@ -462,6 +522,7 @@ impl App {
             pictures,
             apps,
             draft: draft.as_ref(),
+            text_focus: text_focus.clone(),
         };
         let changed = ui::apply(settings, hit, &catalogue);
         if changed {
@@ -477,6 +538,7 @@ impl App {
             pictures: &self.pictures,
             apps: &self.apps,
             draft: self.draft.as_ref(),
+            text_focus: self.text_focus.clone(),
         }
     }
 
@@ -886,6 +948,14 @@ impl KeyboardHandler for App {
         // The form first. While it is listening, Escape means "stop
         // listening" and `q` is a key to bind, not a reason to quit.
         if self.draft_key(&event) {
+            return;
+        }
+        // Then a text setting with the cursor in it, for the same
+        // reason: while one is being typed into, `q` is a letter.
+        if let Some(changed) = self.text_key(&event) {
+            if changed {
+                self.save();
+            }
             return;
         }
         match event.keysym {
