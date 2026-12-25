@@ -1,0 +1,58 @@
+# Maintainer: BitUI
+#
+# Build and install BitUI the Arch way:
+#
+#     cd packaging/arch && makepkg -si
+#
+# This builds from the checkout above it, so it packages what you have
+# rather than fetching a release.
+pkgname=bitui
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="An independent desktop environment for Linux, on Wayland"
+arch=('x86_64')
+url="https://github.com/gut-engel/BitUI"
+license=('GPL-3.0-or-later')
+# What the compositor links against.
+depends=('wayland' 'libinput' 'libxkbcommon' 'mesa' 'libglvnd' 'systemd-libs' 'libdrm')
+# Not linked, but needed to run from a TTY rather than nested, and to use
+# BitUI's own login screen.
+optdepends=(
+  'seatd: run from a TTY without logind'
+  'greetd: use BitUI'"'"'s own login screen'
+  'ttf-jetbrains-mono-nerd: icon glyphs in the terminal'
+)
+makedepends=('cargo')
+provides=('bitui-compositor' 'bitui-terminal' 'bitui-settings' 'bitui-greeter')
+source=()
+
+build() {
+  cd "$startdir/../.."
+  export RUSTUP_TOOLCHAIN=stable
+  cargo build --release --workspace --locked
+}
+
+check() {
+  cd "$startdir/../.."
+  export RUSTUP_TOOLCHAIN=stable
+  cargo test --release --workspace --locked
+}
+
+package() {
+  cd "$startdir/../.."
+  for binary in bitui-compositor bitui-settings bitui-terminal bitui-greeter; do
+    install -Dm0755 "target/release/$binary" "$pkgdir/usr/bin/$binary"
+  done
+
+  install -Dm0644 /dev/stdin "$pkgdir/usr/share/wayland-sessions/bitui.desktop" <<'DESKTOP'
+[Desktop Entry]
+Name=BitUI
+Comment=BitUI desktop
+Exec=/usr/bin/bitui-compositor
+Type=Application
+DesktopNames=BitUI
+DESKTOP
+
+  install -Dm0644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm0644 ARCHITECTURE.md "$pkgdir/usr/share/doc/$pkgname/ARCHITECTURE.md"
+}

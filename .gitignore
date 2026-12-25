@@ -19,3 +19,6 @@ CMakeFiles/
 # Local
 *.log
 .DS_Store
+packaging/arch/pkg/
+packaging/arch/src/
+packaging/arch/*.pkg.tar.*

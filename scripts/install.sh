@@ -17,6 +17,7 @@ SESSIONDIR="$PREFIX/share/wayland-sessions"
 DO_GREETER=0
 UNINSTALL=0
 ASSUME_YES=0
+SKIP_TESTS=0
 
 BINARIES=(bitui-compositor bitui-settings bitui-terminal bitui-greeter)
 
@@ -28,6 +29,7 @@ Usage: scripts/install.sh [options]
                  Read the warning it prints before saying yes.
   --uninstall    remove what this script installed.
   --prefix DIR   install under DIR instead of /usr/local.
+  --skip-tests   install without running the test suite first.
   --yes          do not ask for confirmation.
   --help         this.
 
@@ -41,6 +43,7 @@ while [[ $# -gt 0 ]]; do
     --greeter) DO_GREETER=1 ;;
     --uninstall) UNINSTALL=1 ;;
     --prefix) PREFIX="$2"; BINDIR="$PREFIX/bin"; SESSIONDIR="$PREFIX/share/wayland-sessions"; shift ;;
+    --skip-tests) SKIP_TESTS=1 ;;
     --yes|-y) ASSUME_YES=1 ;;
     --help|-h) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -59,10 +62,23 @@ confirm() {
   [[ "$answer" == [yY] || "$answer" == [yY][eE][sS] ]]
 }
 
+# Whether writing into $PREFIX needs root at all. Installing into a
+# directory you own — ~/.local, say — should not ask for a password, and
+# asking for one you do not need teaches people to type it without
+# looking.
+needs_root() {
+  local dir="$1"
+  # Walk up to the nearest directory that exists: /usr/local/bin may not.
+  while [[ ! -e "$dir" && "$dir" != "/" ]]; do
+    dir=$(dirname "$dir")
+  done
+  [[ ! -w "$dir" ]]
+}
+
 # Everything that writes outside the build tree goes through this, so the
 # whole script can be read for what it touches.
 run_root() {
-  if [[ $EUID -eq 0 ]]; then
+  if [[ $EUID -eq 0 ]] || ! needs_root "$PREFIX"; then
     "$@"
   else
     sudo "$@"
@@ -86,25 +102,96 @@ if (( UNINSTALL )); then
   exit 0
 fi
 
-# --- build ----------------------------------------------------------------
+# --- what BitUI needs -----------------------------------------------------
+#
+# Checked before anything is built, because finding out that libinput is
+# missing after a ten-minute compile is a waste of ten minutes.
 
 cd "$(dirname "$0")/.."
-say "Building"
+
+# Shared libraries the compositor links against, and the Arch package that
+# provides each. Other distributions name them differently; the check below
+# reports what is missing either way, so the names are a hint and not a
+# requirement.
+declare -A NEEDED_LIBS=(
+  [libwayland-server.so.0]=wayland
+  [libinput.so.10]=libinput
+  [libxkbcommon.so.0]=libxkbcommon
+  [libgbm.so.1]=mesa
+  [libEGL.so.1]=libglvnd
+  [libudev.so.1]=systemd-libs
+  [libdrm.so.2]=libdrm
+)
+
+say "Checking what is installed"
+missing_pkgs=()
+for lib in "${!NEEDED_LIBS[@]}"; do
+  # ldconfig knows the real search path; looking only in /usr/lib misses
+  # multilib and anything installed elsewhere.
+  #
+  # Matched as a fixed string, because a soname is full of dots and as a
+  # pattern those match anything. And *not* with `grep -q`: this script
+  # runs under `set -o pipefail`, and -q exits at the first match, which
+  # kills ldconfig with SIGPIPE and makes the pipeline fail — so every
+  # library that was present came back missing, and the installer refused
+  # to run on a perfectly good machine.
+  if ! ldconfig -p 2>/dev/null | grep -F -- "$lib" >/dev/null; then
+    missing_pkgs+=("${NEEDED_LIBS[$lib]}")
+    warn "missing $lib (${NEEDED_LIBS[$lib]})"
+  fi
+done
+
 if ! command -v cargo >/dev/null; then
-  echo "cargo is not installed. BitUI is written in Rust: install rustup first." >&2
+  missing_pkgs+=(rust)
+  warn "cargo is not installed; BitUI is written in Rust"
+fi
+# A seat manager is a runtime need, not a build one: BitUI does not link
+# against libseat, so this is a warning rather than a refusal. Without one
+# the compositor still runs nested inside another Wayland session, but it
+# cannot open input devices or the GPU from a bare TTY.
+if ! systemctl is-active systemd-logind >/dev/null 2>&1 \
+   && ! systemctl is-active seatd >/dev/null 2>&1; then
+  warn "no seat manager is running. BitUI will run nested inside another"
+  warn "Wayland session, but not from a TTY. Install and enable seatd, or"
+  warn "use logind, before running it as your desktop."
+fi
+
+if (( ${#missing_pkgs[@]} )); then
+  # Sort and de-duplicate: one library missing often means one package.
+  readarray -t missing_pkgs < <(printf '%s\n' "${missing_pkgs[@]}" | sort -u)
+  echo
+  if command -v pacman >/dev/null; then
+    echo "Install what is missing, then run this again:" >&2
+    echo "    sudo pacman -S --needed ${missing_pkgs[*]}" >&2
+  else
+    echo "These are missing (Arch package names; yours may differ):" >&2
+    echo "    ${missing_pkgs[*]}" >&2
+  fi
   exit 1
 fi
+note "everything BitUI links against is present"
+
+# --- build ----------------------------------------------------------------
+
+say "Building"
+note "a cold build takes a few minutes; there is a lot of Rust here"
 cargo build --release --workspace
 note "built"
 
 # Refuse to install something that does not pass its own tests. Installing
 # a desktop that fails its tests is how you end up unable to log in.
-say "Checking"
-if cargo test --workspace --quiet 2>&1 | tail -5; then
-  note "tests pass"
+if (( SKIP_TESTS )); then
+  warn "skipping the tests because --skip-tests was given"
 else
-  echo "the tests do not pass; refusing to install" >&2
-  exit 1
+  say "Checking"
+  if cargo test --workspace --quiet >/dev/null 2>&1; then
+    note "tests pass"
+  else
+    echo "the tests do not pass; refusing to install." >&2
+    echo "Run 'cargo test --workspace' to see why, or --skip-tests to" >&2
+    echo "install anyway." >&2
+    exit 1
+  fi
 fi
 
 # --- install --------------------------------------------------------------

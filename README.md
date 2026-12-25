@@ -34,14 +34,37 @@ absent, not faked.
 
 ## Installing
 
+On Arch:
+
+```sh
+git clone https://github.com/gut-engel/BitUI
+cd BitUI/packaging/arch && makepkg -si
+```
+
+Then log out and pick **BitUI** from your login screen's session list.
+A cold build takes a few minutes — it is a lot of Rust.
+
+Or without a package:
+
+
 ```sh
 scripts/install.sh              # build, test, install into /usr/local
 scripts/install.sh --greeter    # and use BitUI's own login screen
 scripts/install.sh --uninstall  # put everything back
 ```
 
-It refuses to install if the tests do not pass, because a desktop that
-fails its own tests is one you may not be able to log out of.
+It checks what BitUI links against before building anything, and tells
+you the `pacman` line to fix it; it refuses to install if the tests do not
+pass, because a desktop that fails its own tests is one you may not be
+able to log out of. `--skip-tests` overrides that, and `--prefix ~/.local`
+installs without touching anything root owns.
+
+### What it needs
+
+`wayland libinput libxkbcommon mesa libglvnd systemd-libs libdrm`, plus
+`cargo` to build. Optional: `seatd` to run from a TTY rather than nested
+inside another Wayland session, `greetd` for the login screen, and any
+Nerd Font if your shell prompt uses icon glyphs.
 
 `--greeter` is separate and opt-in. BitUI's login screen is a
 [greetd](https://sr.ht/~kennylevinsen/greetd/) greeter: greetd owns the PAM
