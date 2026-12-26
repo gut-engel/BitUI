@@ -250,5 +250,41 @@ fn preflight() -> std::result::Result<Vec<String>, String> {
         }
     }
 
+    // Something to type on. BitUI opens the evdev nodes itself, so
+    // reading them is a matter of group membership: on Arch they are
+    // root:input, and greetd's own user is created in `video` but not
+    // in `input`. A login screen nobody can type a password into
+    // looks exactly like a broken one.
+    let events: Vec<std::path::PathBuf> = std::fs::read_dir("/dev/input")
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("event"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let readable = events
+        .iter()
+        .filter(|path| std::fs::File::open(path).is_ok())
+        .count();
+    if events.is_empty() {
+        notes.push("input: no evdev devices yet (none attached?)".to_owned());
+    } else if readable == 0 {
+        return Err(format!(
+            "none of the {} input devices in /dev/input can be opened as \
+             this user, so there would be no keyboard and no mouse.\n  \
+             Add the user running BitUI to the `input` group:\n    \
+             sudo usermod -aG input <user>",
+            events.len()
+        ));
+    } else {
+        notes.push(format!("input: {readable} of {} readable", events.len()));
+    }
+
     Ok(notes)
 }

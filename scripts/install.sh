@@ -16,6 +16,7 @@ DO_GREETER=0
 UNINSTALL=0
 ASSUME_YES=0
 SKIP_TESTS=0
+NO_BUILD=0
 START_GREETER=0
 
 BINARIES=(bitui-compositor bitui-settings bitui-terminal bitui-files bitui-greeter)
@@ -38,6 +39,10 @@ Usage: scripts/install.sh [options]
   --uninstall    remove what this script installed.
   --prefix DIR   install under DIR instead of /usr/local.
   --skip-tests   install without running the test suite first.
+  --no-build     install the binaries already in target/release instead
+                 of building. For packagers, and for testing an install
+                 on a machine with no Rust toolchain. Implies
+                 --skip-tests, since there is nothing fresh to test.
   --start        with --greeter, start the login manager now. This ends
                  your current graphical session.
   --yes          do not ask for confirmation.
@@ -54,6 +59,7 @@ while [[ $# -gt 0 ]]; do
     --uninstall) UNINSTALL=1 ;;
     --prefix) PREFIX="$2"; shift ;;
     --skip-tests) SKIP_TESTS=1 ;;
+    --no-build) NO_BUILD=1; SKIP_TESTS=1 ;;
     --start) START_GREETER=1 ;;
     --yes|-y) ASSUME_YES=1 ;;
     --help|-h) usage; exit 0 ;;
@@ -134,10 +140,14 @@ run_as_greeter_can_read() {
 # running the installer.
 run_as_greeter() {
   local user="${BITUI_GREETER_USER:-greeter}"
-  if [[ $EUID -eq 0 ]]; then
-    setpriv --reuid "$user" --regid "$user" --clear-groups \
-      env -u WAYLAND_DISPLAY -u DISPLAY "$@" 2>/dev/null \
-      || sudo -u "$user" env -u WAYLAND_DISPLAY -u DISPLAY "$@"
+  # `runuser`/`sudo -u` rather than `setpriv --clear-groups`: the
+  # supplementary groups are the whole point here. The greeter user
+  # reads /dev/input through the `input` group, and clearing the
+  # groups made the check fail for the one reason it exists to
+  # test, then pass on a fallback — running it twice and reporting
+  # the second answer.
+  if [[ $EUID -eq 0 ]] && command -v runuser >/dev/null 2>&1; then
+    runuser -u "$user" -- env -u WAYLAND_DISPLAY -u DISPLAY "$@"
   else
     sudo -u "$user" env -u WAYLAND_DISPLAY -u DISPLAY "$@"
   fi
@@ -254,14 +264,20 @@ done
 # Checked here, before the build, so --skip-tests cannot step past
 # it: skipping the tests is reasonable, and it must not also skip
 # finding out that the desktop cannot run.
-if ! fc-match sans >/dev/null 2>&1 \
-  && ! find /usr/share/fonts /usr/local/share/fonts -name '*.ttf' -o \
-          -name '*.otf' 2>/dev/null | grep -q .; then
+#
+# Font *files*, not fontconfig: a minimal install has no fc-match
+# either, and what the compositor needs is a file it can read.
+# `-print -quit` rather than a pipe to `grep -q`, because this
+# script runs under `set -o pipefail` and grep leaving early makes
+# find a failure, which reported "no font" on a machine with
+# plenty.
+if [[ -z $(find /usr/share/fonts /usr/local/share/fonts "$HOME/.local/share/fonts" \
+  \( -name '*.ttf' -o -name '*.otf' -o -name '*.ttc' \) -print -quit 2>/dev/null) ]]; then
   missing_pkgs+=(ttf-dejavu)
   warn "no font is installed; BitUI draws its own text and needs one"
 fi
 
-if ! command -v cargo >/dev/null; then
+if (( ! NO_BUILD )) && ! command -v cargo >/dev/null; then
   missing_pkgs+=(rust)
   warn "cargo is not installed; BitUI is written in Rust"
 fi
@@ -293,10 +309,21 @@ note "everything BitUI links against is present"
 
 # --- build ----------------------------------------------------------------
 
+if (( NO_BUILD )); then
+  say "Using the binaries already built"
+  for binary in "${BINARIES[@]}"; do
+    if [[ ! -x "target/release/$binary" ]]; then
+      die "--no-build was given but target/release/$binary is not there.
+Build first with: cargo build --release --workspace"
+    fi
+  done
+  note "all ${#BINARIES[@]} are present"
+else
 say "Building"
 note "a cold build takes a few minutes; there is a lot of Rust here"
 cargo build --release --workspace
 note "built"
+fi
 
 # Refuse to install something that does not pass its own tests. Installing
 # a desktop that fails its tests is how you end up unable to log in.
@@ -521,6 +548,20 @@ done
 # and the first anybody knew of it was a black screen after a
 # reboot. Run as the greeter's own user, because that is who will
 # run it for real.
+# BitUI opens the evdev nodes itself rather than going through
+# libseat, so reading them is group membership: /dev/input/event* is
+# root:input, and greetd creates its user in `video` but not in
+# `input`. Without this the login screen draws perfectly and ignores
+# the keyboard, which is a worse failure than not starting at all
+# because it looks like it is working.
+for group in input video; do
+  if getent group "$group" >/dev/null 2>&1 \
+    && ! id -nG "$GREETER_USER" 2>/dev/null | tr ' ' '\n' | grep -qx "$group"; then
+    run_system usermod -aG "$group" "$GREETER_USER"
+    note "added $GREETER_USER to the $group group"
+  fi
+done
+
 say "Checking that BitUI can start before making it the login screen"
 if ! run_as_greeter "$BINDIR/bitui-compositor" --check; then
   echo
