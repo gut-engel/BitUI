@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -40,7 +41,20 @@ pub struct Config {
 }
 
 /// Where wallpapers come from, and whether to change them.
-#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+impl Appearance {
+    /// How the Dock should hide, as the Dock's own module wants it.
+    pub fn dock_hiding(&self) -> crate::shell::panel::autohide::Settings {
+        let defaults = crate::shell::panel::autohide::Settings::default();
+        crate::shell::panel::autohide::Settings {
+            enabled: self.dock_autohide,
+            reveal_delay: Duration::from_millis(self.dock_reveal_delay_ms as u64),
+            hide_delay: Duration::from_millis(self.dock_hide_delay_ms as u64),
+            ..defaults
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Wallpaper {
     /// Folders to look in. Empty means the usual places —
@@ -54,9 +68,65 @@ pub struct Wallpaper {
     pub interval_minutes: u32,
     /// Whether to go round in order or jump about.
     pub shuffle: bool,
+    /// How a picture is made to fit a screen of another shape:
+    /// `zoomed`, `fit`, `stretched`, `centred` or `tiled`. Empty means
+    /// `zoomed`, which is right for nearly every photograph.
+    ///
+    /// Held as written rather than parsed into an enum, so that a
+    /// spelling this build does not know is a warning and a sensible
+    /// default rather than a config file that will not load at all.
+    pub fit: String,
+    /// Whether to say so when a picture costs more to load than the
+    /// compositor's whole memory budget (ARCHITECTURE.md §11).
+    ///
+    /// On by default, because the cost is real and invisible: an 8K
+    /// photograph is a few megabytes on disk and around half a
+    /// gigabyte while it is being decoded, and on a machine with
+    /// little memory that is the difference between a desktop and the
+    /// out-of-memory killer. Off once the user has said they know.
+    pub warn_large_wallpaper: bool,
+}
+
+impl Default for Wallpaper {
+    /// Written out rather than derived, because one of these must not
+    /// be a zero value: `#[derive(Default)]` would make
+    /// `warn_large_wallpaper` false and quietly turn the warning off
+    /// for everyone who has never edited their config.
+    fn default() -> Self {
+        Self {
+            folders: Vec::new(),
+            rotate: false,
+            shuffle: false,
+            interval_minutes: 0,
+            fit: String::new(),
+            warn_large_wallpaper: true,
+        }
+    }
 }
 
 impl Wallpaper {
+    /// How to fit a picture to the screen.
+    ///
+    /// An unknown name falls back to zoomed and says so once. The
+    /// alternative — refusing the whole configuration file over one
+    /// misspelt word — would take the user's panel layout and keyboard
+    /// settings down with it.
+    pub fn fit(&self) -> bitui_draw::picture::Fit {
+        if self.fit.trim().is_empty() {
+            return bitui_draw::picture::Fit::default();
+        }
+        match bitui_draw::picture::Fit::parse(&self.fit) {
+            Some(fit) => fit,
+            None => {
+                tracing::warn!(
+                    "wallpaper: unknown fit {:?}, using zoomed;                      try zoomed, fit, stretched, centred or tiled",
+                    self.fit
+                );
+                bitui_draw::picture::Fit::default()
+            }
+        }
+    }
+
     /// How often to change, never faster than a minute.
     ///
     /// Zero in the file would otherwise mean "change every frame",
@@ -347,6 +417,29 @@ pub struct Appearance {
     /// Height of the menu bar, in logical pixels. Everything else in the bar
     /// and the Dock is sized from this.
     pub bar_height: i32,
+    /// Whether the Dock stays out of the way until the pointer goes to the
+    /// bottom of the screen and waits there.
+    ///
+    /// Off by default: a Dock you cannot see is a Dock a newcomer does not
+    /// know about, and that is the wrong first impression. On, it gives the
+    /// screen back to the windows.
+    pub dock_autohide: bool,
+    /// How long the pointer must rest at the bottom of the screen before a
+    /// hidden Dock comes out, in milliseconds.
+    ///
+    /// The delay is what makes hiding bearable: without it the Dock leaps
+    /// out whenever the pointer crosses the bottom of the screen on its way
+    /// somewhere else. Taste and pointing device both come into it — a
+    /// trackpad and a mouse do not agree — so it is a number, not a
+    /// constant.
+    pub dock_reveal_delay_ms: u32,
+    /// How long after the pointer leaves before the Dock goes away again,
+    /// in milliseconds.
+    ///
+    /// Not zero. The gap between the trigger strip and the Dock itself
+    /// reads as "gone" for a frame or two, and a Dock that vanishes as you
+    /// reach for it cannot be clicked.
+    pub dock_hide_delay_ms: u32,
     /// A picture for the desktop, the login screen and the lock screen.
     ///
     /// Any format the build can decode — PNG, JPEG, GIF, WebP, BMP,
@@ -381,6 +474,9 @@ impl Default for Appearance {
             panel_glass: true,
             menu_bar: Placement::Every,
             dock: Placement::Active,
+            dock_autohide: false,
+            dock_reveal_delay_ms: 300,
+            dock_hide_delay_ms: 400,
             bar_height: 28,
             wallpaper: None,
             // Off by default. It is a lovely thing to turn on and a
@@ -722,6 +818,7 @@ folders = ["/srv/walls", "/home/someone/Pictures/Nature"]
 rotate = true
 shuffle = false
 interval_minutes = 15
+fit = "tiled"
 "#;
         let config: Config = toml::from_str(written).expect("the compositor must read this");
         assert_eq!(
@@ -735,8 +832,46 @@ interval_minutes = 15
         assert!(!config.wallpaper.shuffle);
         assert_eq!(config.wallpaper.interval_minutes, 15);
         assert_eq!(config.wallpaper.interval(), std::time::Duration::from_secs(900));
+        assert_eq!(config.wallpaper.fit(), bitui_draw::picture::Fit::Tile);
         // And the named folders are what is searched.
         assert_eq!(config.wallpaper.search().len(), 2);
+    }
+
+    /// An unset fit is zoomed, which is what a photograph wants.
+    #[test]
+    fn a_wallpaper_with_nothing_said_about_fit_is_zoomed() {
+        let config: Config = toml::from_str("[wallpaper]\nrotate = false\n")
+            .expect("a config");
+        assert_eq!(config.wallpaper.fit(), bitui_draw::picture::Fit::Cover);
+        assert_eq!(Config::default().wallpaper.fit(), bitui_draw::picture::Fit::Cover);
+    }
+
+    /// Every fit the Settings app can offer must survive the round trip.
+    #[test]
+    fn every_offered_fit_is_understood_by_the_compositor() {
+        use bitui_draw::picture::Fit;
+        for (written, expected) in [
+            ("zoomed", Fit::Cover),
+            ("fit", Fit::Contain),
+            ("stretched", Fit::Stretch),
+            ("centred", Fit::Centre),
+            ("tiled", Fit::Tile),
+        ] {
+            let text = format!("[wallpaper]\nfit = \"{written}\"\n");
+            let config: Config = toml::from_str(&text).expect("a config");
+            assert_eq!(config.wallpaper.fit(), expected, "fit = {written:?}");
+        }
+    }
+
+    /// A misspelt fit must not take the rest of the file down with it.
+    #[test]
+    fn an_unknown_fit_falls_back_rather_than_failing_the_whole_config() {
+        let config: Config = toml::from_str(
+            "[wallpaper]\nfit = \"squished\"\ninterval_minutes = 7\n",
+        )
+        .expect("the file must still load");
+        assert_eq!(config.wallpaper.fit(), bitui_draw::picture::Fit::Cover);
+        assert_eq!(config.wallpaper.interval_minutes, 7, "the rest still applies");
     }
 
     /// Every key Settings writes into `[themes]`.

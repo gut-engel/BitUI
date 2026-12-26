@@ -70,6 +70,9 @@ fn main() -> anyhow::Result<()> {
 
     let path = model::config_path();
     let settings = Settings::load(path.as_deref());
+    // Settings is an application like any other: it takes the desktop's
+    // interface text size rather than being the one window that ignores it.
+    paint::set_text_size(settings.font_size);
 
     let connection = Connection::connect_to_env()?;
     let (globals, queue) = registry_queue_init(&connection)?;
@@ -1084,6 +1087,10 @@ impl App {
             tracing::error!(%error, path = %path.display(), "could not write the settings");
             return;
         }
+        // Including this window: dragging the text size slider has to
+        // change the text you are dragging it with, not only the rest
+        // of the desktop once the compositor reloads.
+        paint::set_text_size(self.settings.font_size);
         apply_now();
     }
 

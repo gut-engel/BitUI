@@ -271,6 +271,10 @@ pub struct BitUiState {
     pub wallpaper_chosen: Option<(std::path::PathBuf, u64)>,
     /// Where the rotation has got to, when one is running.
     pub wallpaper_rotation: crate::shell::wallpaper::Rotation,
+    /// A picture whose decode cost more than the whole memory budget,
+    /// waiting to be shown to the user. Cleared once they have been
+    /// told, and never set at all once they have said not to.
+    pub wallpaper_warning: Option<crate::shell::wallpaper::TooLarge>,
     /// What the client under the pointer last asked for: a named shape, its
     /// own surface of pixels, or nothing at all. See `SeatHandler::cursor_image`.
     pub cursor_status: CursorImageStatus,
@@ -369,7 +373,10 @@ impl BitUiState {
         }
 
         let palette = Palette::for_theme(config.appearance.theme);
-        let panels = crate::shell::panel::Panels::new(config.appearance.bar_height);
+        let panels = crate::shell::panel::Panels::new(
+            config.appearance.bar_height,
+            config.themes.font_size,
+        );
         // Automatic starts dark and corrects itself on the first frame that
         // has a backdrop to read, which is a twentieth of a second later.
         let starts_dark = config.appearance.is_dark(None);
@@ -444,6 +451,7 @@ impl BitUiState {
             wallpaper_size: None,
             wallpaper_chosen: None,
             wallpaper_rotation: Default::default(),
+            wallpaper_warning: None,
             cursor_status: CursorImageStatus::default_named(),
             frame_cursor: None,
             edge_sampler: crate::backend::edge::EdgeSampler::new(),
@@ -518,7 +526,10 @@ impl BitUiState {
         // themselves are left alone: `sync_strips` rebuilds them against
         // the outputs on the next refresh, and throwing them away here
         // would drop the frosted backdrops with them.
-        let bar = crate::shell::panel::layout::Metrics::new(config.appearance.bar_height);
+        let bar = crate::shell::panel::layout::Metrics::new(
+            config.appearance.bar_height,
+            config.themes.font_size,
+        );
         self.panels.shape = crate::shell::panel::popover::Shape::new(&bar);
         self.panels.metrics = bar;
         // Whatever is open was laid out against the old metrics.

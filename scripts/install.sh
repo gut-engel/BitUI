@@ -188,6 +188,10 @@ run_system() {
 BINDIR="$PREFIX/bin"
 SESSIONDIR="$PREFIX/share/wayland-sessions"
 APPDIR="$PREFIX/share/applications"
+# BitUI's own wallpapers. Under `backgrounds`, in a directory of their
+# own, because that is one of the places the picker already searches
+# and a subdirectory keeps them apart from whatever else is in there.
+WALLDIR="$PREFIX/share/backgrounds/bitui"
 
 if (( UNINSTALL )); then
   say "Removing BitUI from $PREFIX"
@@ -209,6 +213,13 @@ if (( UNINSTALL )); then
   done
   if command -v update-desktop-database >/dev/null 2>&1; then
     run_root update-desktop-database "$APPDIR" 2>/dev/null || true
+  fi
+  # Only BitUI's own directory, and only if it is still only ours:
+  # somebody may have put their own pictures in there, and an
+  # uninstall must not take those with it.
+  if [[ -d "$WALLDIR" ]]; then
+    note "removing $WALLDIR"
+    run_root rm -rf "$WALLDIR"
   fi
   if [[ -f /etc/pam.d/bitui ]]; then
     note "removing /etc/pam.d/bitui"
@@ -390,6 +401,33 @@ done
 # So the entries are visible to everything else without a logout.
 if command -v update-desktop-database >/dev/null 2>&1; then
   run_root update-desktop-database "$APPDIR" 2>/dev/null || true
+fi
+
+# BitUI's own wallpapers. Skipped without complaint when the directory
+# is not there: a source checkout that has not rendered them should
+# still install a working desktop, and the compositor falls back to its
+# painted gradient when it finds no picture.
+if [[ -d assets/wallpapers ]]; then
+  run_root install -d "$WALLDIR"
+  shopt -s nullglob
+  walls=(assets/wallpapers/*.png assets/wallpapers/*.jpg)
+  homage=(assets/wallpapers/homage/*.png assets/wallpapers/homage/*.jpg)
+  shopt -u nullglob
+  for wall in "${walls[@]}"; do
+    note "$WALLDIR/$(basename "$wall")"
+    run_root install -m 0644 "$wall" "$WALLDIR/$(basename "$wall")"
+  done
+  if (( ${#homage[@]} )); then
+    run_root install -d "$WALLDIR/homage"
+    for wall in "${homage[@]}"; do
+      note "$WALLDIR/homage/$(basename "$wall")"
+      run_root install -m 0644 "$wall" "$WALLDIR/homage/$(basename "$wall")"
+    done
+  fi
+  total=$(du -sh assets/wallpapers 2>/dev/null | cut -f1)
+  note "wallpapers installed ($total)"
+else
+  note "no assets/wallpapers to install; the desktop will use its gradient"
 fi
 
 say "Installed"

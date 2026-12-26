@@ -59,6 +59,19 @@ pub fn time_of(at: DateTime<Local>, config: &ClockConfig) -> String {
     }
 }
 
+/// The date and the time, as one piece of text for the bar.
+///
+/// Two spaces between them rather than one: a single space reads as a
+/// date and time that have run together, and a separator character
+/// would be one more thing to look at in a bar that is meant to be
+/// quiet. Just the time when the date is off.
+pub fn bar_text(date: &str, time: &str) -> String {
+    if date.is_empty() {
+        return time.to_owned();
+    }
+    format!("{date}  {time}")
+}
+
 /// The date as the bar should show it, or nothing when it is off.
 pub fn date_of(at: DateTime<Local>, config: &ClockConfig) -> String {
     match date_pattern(config) {
@@ -129,6 +142,20 @@ mod tests {
 
         config.twenty_four_hour = false;
         assert_eq!(time_of(afternoon(), &config), "1:05:07 pm");
+    }
+
+    #[test]
+    fn the_bar_shows_the_date_beside_the_time() {
+        assert_eq!(bar_text("Sat 9 Mar", "14:32"), "Sat 9 Mar  14:32");
+    }
+
+    #[test]
+    fn with_the_date_off_the_bar_shows_the_time_alone() {
+        assert_eq!(
+            bar_text("", "14:32"),
+            "14:32",
+            "and no stray spaces where the date would have been"
+        );
     }
 
     #[test]

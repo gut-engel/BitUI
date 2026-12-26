@@ -24,6 +24,7 @@
 //! It costs a megabyte of pixel buffers and no processes at all, against
 //! sixty megabytes of budget for a toolkit shell (ARCHITECTURE.md §11).
 
+pub mod autohide;
 pub mod apps;
 pub mod clock;
 pub mod backdrop;
@@ -210,6 +211,8 @@ pub struct Strip {
     /// Whether this screen shows each panel at all.
     pub has_bar: bool,
     pub has_dock: bool,
+    /// How far out of the way the Dock is, when it hides itself.
+    pub dock_hiding: autohide::Hiding,
 }
 
 impl Strip {
@@ -229,6 +232,7 @@ impl Strip {
             last_backdrop: None,
             has_bar: false,
             has_dock: false,
+            dock_hiding: autohide::Hiding::default(),
         }
     }
 
@@ -250,6 +254,14 @@ pub struct Panels {
     /// carry it, which is how a new backdrop reaches the screen and how an
     /// unchanged one costs nothing (`backend::backdrop`).
     pub backdrop_generation: u32,
+
+    /// Where the pointer last was, in global coordinates.
+    ///
+    /// A hiding Dock has to know whether the pointer is at the bottom of
+    /// the screen on a frame where it has not moved — the pointer resting
+    /// still in the strip is exactly the gesture — so its position has to
+    /// be remembered rather than only reacted to.
+    pub pointer: Option<Point<f64, Logical>>,
 
     /// There is one pointer, so there is one hovered and one pressed item,
     /// whichever screen they are on.
@@ -320,19 +332,21 @@ impl Panels {
         }
     }
 
-    pub fn new(bar_height: i32) -> Self {
+    pub fn new(bar_height: i32, font_size: i32) -> Self {
+        let metrics = Metrics::new(bar_height, font_size);
         Self {
-            metrics: Metrics::new(bar_height),
+            metrics,
             status: Status::new(),
             strips: Vec::new(),
             backdrop_generation: 0,
+            pointer: None,
             bar_hovered: None,
             bar_pressed: None,
             dock_hovered: None,
             dock_pressed: None,
             open: None,
             do_not_disturb: false,
-            shape: Shape::new(&Metrics::new(bar_height)),
+            shape: Shape::new(&metrics),
             apps: Apps::default(),
             icons: IconCache::default(),
             launcher: None,
@@ -424,13 +438,53 @@ impl BitUiState {
         } else {
             0
         };
-        // The Dock only takes its strip when there is something in it.
-        let bottom = if has_dock && !self.dock_tiles(output).is_empty() {
+        // The Dock only takes its strip when there is something in it —
+        // and a Dock that hides itself claims nothing at all, which is
+        // the point of hiding it: the windows get the screen back.
+        let bottom = if has_dock
+            && !self.config.appearance.dock_autohide
+            && !self.dock_tiles(output).is_empty()
+        {
             self.panels.metrics.dock_zone()
         } else {
             0
         };
         (top, bottom)
+    }
+
+    /// Advance each screen's Dock hiding to `now`.
+    ///
+    /// Returns whether anything moved, which is what tells the backend
+    /// another frame is wanted. A Dock at rest — fully out or fully away
+    /// — costs one comparison per screen and asks for nothing.
+    pub fn refresh_dock_hiding(&mut self, now: std::time::Instant) -> bool {
+        let settings = self.config.appearance.dock_hiding();
+        let pointer = self.panels.pointer;
+
+        // Each screen's own rectangle, gathered first: the loop below
+        // needs `&mut self.panels` and these need `&self.space`.
+        let screens: Vec<(String, Option<Rectangle<i32, Logical>>)> = self
+            .space
+            .outputs()
+            .map(|output| (output.name(), self.space.output_geometry(output)))
+            .collect();
+
+        let mut moved = false;
+        for strip in &mut self.panels.strips {
+            let Some((_, Some(screen))) = screens.iter().find(|(name, _)| *name == strip.output)
+            else {
+                continue;
+            };
+            let state = autohide::pointer_state(
+                pointer,
+                *screen,
+                strip.dock_rect,
+                strip.dock_hiding.visible(),
+                &settings,
+            );
+            moved |= strip.dock_hiding.update(now, state, &settings);
+        }
+        moved
     }
 
     /// Which panels a named screen should show, from the settings alone.
@@ -631,7 +685,11 @@ impl BitUiState {
             match item {
                 Item::App => application.clone(),
                 Item::Windows => "Window".to_owned(),
-                Item::Status(Module::Clock) => readings.time.clone(),
+                // The date was being worked out every tick and thrown
+                // away: the setting changed it, nothing showed it.
+                Item::Status(Module::Clock) => {
+                    clock::bar_text(&readings.date, &readings.time)
+                }
                 Item::Status(Module::Battery) => readings
                     .battery
                     .map(|battery| format!("{}%", battery.percent))
@@ -864,6 +922,22 @@ impl BitUiState {
             );
             strip.dock_backdrop = glass;
             strip.dock_items = items;
+            // Slid down by however much of it is hidden. Moving the
+            // rectangle rather than only what is painted means the
+            // hit-testing, the magnification and the glass behind it all
+            // follow without each having to know about hiding: a Dock
+            // that is off the bottom of the screen cannot be clicked
+            // because it is not there, not because of a second rule
+            // saying so.
+            let hidden = 1.0 - strip.dock_hiding.shown();
+            let dock = if hidden > 0.0 {
+                let travel = dock.size.h + metrics.dock_margin;
+                let mut slid = dock;
+                slid.loc.y += (travel as f32 * hidden).round() as i32;
+                slid
+            } else {
+                dock
+            };
             strip.dock_rect = Some(dock);
         }
         self.panels.icons = icons;
@@ -938,6 +1012,7 @@ impl BitUiState {
         self.panels.bar_hovered = bar;
         self.panels.dock_hovered = dock;
         let metrics = self.panels.metrics;
+        self.panels.pointer = Some(point);
         for strip in &mut self.panels.strips {
             strip.dock_pointer = strip
                 .dock_rect

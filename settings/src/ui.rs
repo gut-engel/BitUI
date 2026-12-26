@@ -167,6 +167,9 @@ pub enum Id {
     LiquidGlass,
     MenuBar,
     DockPlacement,
+    DockAutohide,
+    DockRevealDelay,
+    DockHideDelay,
     BarHeight,
     ControlsReveal,
     ControlsNotch,
@@ -188,6 +191,8 @@ pub enum Id {
     WallpaperFolder(String),
     WallpaperFolderNew,
     WallpaperFolderAdd,
+    WallpaperFit,
+    WallpaperWarnLarge,
     WallpaperRotate,
     WallpaperInterval,
     WallpaperShuffle,
@@ -562,6 +567,30 @@ pub fn rows(settings: &Settings, pane: Pane, catalogue: &Catalogue<'_>) -> Vec<R
                 settings.dock,
                 Placement::label,
             ),
+            Row::toggle(
+                Id::DockAutohide,
+                "Hide the Dock until needed",
+                "It stays out of the way and comes out when the pointer \
+                 rests at the bottom of the screen.",
+                settings.dock_autohide,
+            ),
+            Row::slider(
+                Id::DockRevealDelay,
+                "Wait before it appears",
+                "Long enough that crossing the bottom of the screen on the \
+                 way somewhere else does not bring it out.",
+                settings.dock_reveal_delay,
+                model::DOCK_DELAY,
+                "ms",
+            ),
+            Row::slider(
+                Id::DockHideDelay,
+                "Wait before it goes away",
+                "Long enough to reach it after leaving the edge.",
+                settings.dock_hide_delay,
+                model::DOCK_DELAY,
+                "ms",
+            ),
             Row::slider(
                 Id::BarHeight,
                 "Menu bar height",
@@ -871,6 +900,21 @@ pub fn rows(settings: &Settings, pane: Pane, catalogue: &Catalogue<'_>) -> Vec<R
                 });
             }
 
+            // How it is fitted. Beside the picture, because it is a
+            // property of the picture and not of the folders.
+            let fit = model::wallpaper_fit_index(&settings.wallpaper_fit);
+            rows.push(Row {
+                id: Id::WallpaperFit,
+                label: "How it fits".to_owned(),
+                detail: "When the picture is not the same shape as the screen."
+                    .to_owned(),
+                control: Control::Stepper {
+                    value: model::WALLPAPER_FITS[fit].1.to_owned(),
+                    index: fit,
+                    count: model::WALLPAPER_FITS.len(),
+                },
+            });
+
             // Where to look. Empty means the usual places, and
             // saying so is better than an empty list that looks
             // broken.
@@ -878,8 +922,10 @@ pub fn rows(settings: &Settings, pane: Pane, catalogue: &Catalogue<'_>) -> Vec<R
                 id: Id::Note,
                 label: "Where to look".to_owned(),
                 detail: if settings.wallpaper_folders.is_empty() {
-                    "Your Pictures and Wallpapers folders, and the system's. Add \
-                     your own below to look somewhere else instead."
+                    "BitUI's own wallpapers. Nothing in your home is searched \
+                     unless you say so, so the list stays wallpapers rather \
+                     than every photograph you own. Add a folder below to \
+                     include your own."
                         .to_owned()
                 } else {
                     String::new()
@@ -941,6 +987,15 @@ pub fn rows(settings: &Settings, pane: Pane, catalogue: &Catalogue<'_>) -> Vec<R
                     settings.wallpaper_shuffle,
                 ));
             }
+
+            rows.push(Row::toggle(
+                Id::WallpaperWarnLarge,
+                "Warn me about large pictures",
+                "A big photograph can need several hundred megabytes while it is \
+                 being loaded, which on a machine short of memory is worth \
+                 knowing. Turn this off once you have decided you do not mind.",
+                settings.wallpaper_warn_large,
+            ));
 
             if settings.wallpaper.is_some() {
                 rows.push(Row {
@@ -1842,12 +1897,16 @@ pub fn apply(settings: &mut Settings, hit: &Hit, catalogue: &Catalogue<'_>) -> b
         Hit::Toggle(id) => match id {
             Id::Panels => settings.panels = !settings.panels,
             Id::PanelGlass => settings.panel_glass = !settings.panel_glass,
+            Id::DockAutohide => settings.dock_autohide = !settings.dock_autohide,
             Id::LiquidGlass => settings.liquid_glass = !settings.liquid_glass,
             Id::ControlsNotch => settings.controls_notch = !settings.controls_notch,
             Id::InvertCursor => settings.invert_cursor = !settings.invert_cursor,
             Id::Wobbly => settings.wobbly = !settings.wobbly,
             Id::ThemeManaging => settings.theme_managing = !settings.theme_managing,
             Id::ThemeBrowse => settings.browse_online = !settings.browse_online,
+            Id::WallpaperWarnLarge => {
+                settings.wallpaper_warn_large = !settings.wallpaper_warn_large
+            }
             Id::WallpaperRotate => settings.wallpaper_rotate = !settings.wallpaper_rotate,
             Id::WallpaperShuffle => settings.wallpaper_shuffle = !settings.wallpaper_shuffle,
             Id::MouseNaturalScroll => {
@@ -1909,6 +1968,16 @@ pub fn apply(settings: &mut Settings, hit: &Hit, catalogue: &Catalogue<'_>) -> b
                     Some(value) => settings.network_backend = *value,
                     None => return false,
                 },
+                Id::WallpaperFit => {
+                    // Index 0 is the previous arrow and 1 the next, as
+                    // for every stepper. Walking wraps at both ends so
+                    // the list can be reached from either direction.
+                    let count = model::WALLPAPER_FITS.len() as i32;
+                    let now = model::wallpaper_fit_index(&settings.wallpaper_fit) as i32;
+                    let step = if *index == 0 { -1 } else { 1 };
+                    let next = (now + step).rem_euclid(count) as usize;
+                    settings.wallpaper_fit = model::WALLPAPER_FITS[next].0.to_owned();
+                }
                 Id::Wallpaper => {
                     // Index 0 is the previous arrow and 1 the next one
                     // for the stepper; the Remove row is a single
@@ -1959,6 +2028,8 @@ pub fn apply(settings: &mut Settings, hit: &Hit, catalogue: &Catalogue<'_>) -> b
         Hit::Slider(id, fraction) => {
             let (bounds, field): (_, fn(&mut Settings, i32)) = match id {
                 Id::BarHeight => (model::BAR_HEIGHT, |s, v| s.bar_height = v),
+                Id::DockRevealDelay => (model::DOCK_DELAY, |s, v| s.dock_reveal_delay = v),
+                Id::DockHideDelay => (model::DOCK_DELAY, |s, v| s.dock_hide_delay = v),
                 Id::CornerRadius => (model::CORNER_RADIUS, |s, v| s.window_corner_radius = v),
                 Id::CursorHeight => (model::CURSOR_HEIGHT, |s, v| s.cursor_height = v),
                 Id::WobblyStrength => (model::WOBBLY_STRENGTH, |s, v| s.wobbly_strength = v),
@@ -2322,6 +2393,51 @@ mod tests {
                     continue;
                 }
                 assert!(!row.label.trim().is_empty(), "{pane:?} has a nameless row");
+            }
+        }
+    }
+
+    /// Every switch and slider on every page must actually do something.
+    ///
+    /// A row is declared in one place and acted on in another, and
+    /// nothing connects them but the `Id`: add a row and forget the arm
+    /// in `apply` and you get a control that draws, highlights, moves
+    /// under the pointer and changes nothing at all. That is worse than
+    /// a missing setting, because it looks like a working one. It
+    /// happened with the Dock's hiding, which is why this is here.
+    #[test]
+    fn every_switch_and_slider_changes_something() {
+        let names = ["eDP-1".to_owned()];
+        let screens = with_screens(&names);
+        for pane in Pane::ALL {
+            let rows = rows(&Settings::default(), pane, &screens);
+            for row in rows {
+                match row.control {
+                    Control::Toggle { .. } => {
+                        let mut settings = Settings::default();
+                        let before = settings.clone();
+                        apply(&mut settings, &Hit::Toggle(row.id.clone()), &screens);
+                        assert_ne!(
+                            settings, before,
+                            "{pane:?}: the switch {:?} ({}) is wired to nothing",
+                            row.id, row.label
+                        );
+                    }
+                    Control::Slider { min, max, .. } if min != max => {
+                        // Both ends, because a slider already sitting at
+                        // one of them would not move towards it.
+                        let mut settings = Settings::default();
+                        let before = settings.clone();
+                        apply(&mut settings, &Hit::Slider(row.id.clone(), 0.0), &screens);
+                        apply(&mut settings, &Hit::Slider(row.id.clone(), 1.0), &screens);
+                        assert_ne!(
+                            settings, before,
+                            "{pane:?}: the slider {:?} ({}) is wired to nothing",
+                            row.id, row.label
+                        );
+                    }
+                    _ => {}
+                }
             }
         }
     }

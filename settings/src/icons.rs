@@ -394,7 +394,9 @@ pub fn row(canvas: &mut Canvas<'_>, id: &Id, x: i32, y: i32, colour: Rgba) {
         Id::Theme => contrast(canvas, b, colour),
         Id::Panels | Id::MenuBar => bar(canvas, b, colour),
         Id::PanelGlass | Id::LiquidGlass => layers(canvas, b, colour),
-        Id::DockPlacement => dock(canvas, b, colour),
+        Id::DockPlacement | Id::DockAutohide => dock(canvas, b, colour),
+        // The two delays are about time, not about the Dock.
+        Id::DockRevealDelay | Id::DockHideDelay => clock_mark(canvas, b, colour),
         Id::BarHeight => ruler(canvas, b, colour),
         Id::ControlsReveal => lights(canvas, b, colour),
         Id::ControlsNotch => notch(canvas, b, colour),
@@ -441,6 +443,9 @@ pub fn row(canvas: &mut Canvas<'_>, id: &Id, x: i32, y: i32, colour: Rgba) {
         }
         Id::WallpaperRotate | Id::WallpaperInterval => repeat(canvas, b, colour),
         Id::WallpaperShuffle => shuffle(canvas, b, colour),
+        // About the shape of the screen, so it is the screen.
+        Id::WallpaperFit => screen(canvas, b, colour),
+        Id::WallpaperWarnLarge => caution(canvas, b, colour),
         Id::Note => {}
     }
 }
@@ -682,6 +687,23 @@ fn bluetooth(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
 fn screen(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
     canvas.rounded_rect_stroke(b.rect(0, 2, b.side, b.side - 7), 2, Corners::ALL, 1.2, colour);
     canvas.fill_rect(b.rect(b.side / 2 - 3, b.side - 4, 6, 1), colour);
+}
+
+/// A caution triangle: the one mark that has to read as a warning
+/// rather than as decoration, so it is the familiar shape and not a
+/// cleverer one.
+fn caution(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    let (cx, _) = b.centre();
+    let top = b.y as f32 + 2.0;
+    let base = b.y as f32 + b.side as f32 - 3.0;
+    let half = (b.side as f32) / 2.0 - 1.0;
+    canvas.stroke_line(cx, top, cx + half, base, 1.2, colour);
+    canvas.stroke_line(cx + half, base, cx - half, base, 1.2, colour);
+    canvas.stroke_line(cx - half, base, cx, top, 1.2, colour);
+    // The bar and the dot, with a gap between them: without the gap it
+    // is a line, and a line in a triangle is not a warning sign.
+    canvas.fill_rect(rect(cx as i32, (top + 4.0) as i32, 1, 4), colour);
+    canvas.fill_rect(rect(cx as i32, (base - 3.0) as i32, 1, 1), colour);
 }
 
 fn keycap(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {

@@ -310,6 +310,9 @@ pub struct Settings {
     pub liquid_glass: bool,
     pub menu_bar: Placement,
     pub dock: Placement,
+    pub dock_autohide: bool,
+    pub dock_reveal_delay: i32,
+    pub dock_hide_delay: i32,
     pub bar_height: i32,
     pub controls_reveal: Reveal,
     pub controls_notch: bool,
@@ -331,6 +334,14 @@ pub struct Settings {
     /// Folders to look in for wallpapers. Empty means the usual
     /// places.
     pub wallpaper_folders: Vec<PathBuf>,
+    /// How a picture is fitted to a screen of another shape. One of
+    /// the names in [`WALLPAPER_FITS`]; held as text because that is
+    /// what goes in the file, and an unknown one must survive a round
+    /// trip rather than be silently rewritten to the default.
+    pub wallpaper_fit: String,
+    /// Whether to warn when a picture costs more to load than the
+    /// compositor's whole memory budget.
+    pub wallpaper_warn_large: bool,
     /// Change the wallpaper on a timer.
     pub wallpaper_rotate: bool,
     /// How often, in minutes.
@@ -423,11 +434,16 @@ impl Default for Settings {
             liquid_glass: false,
             menu_bar: Placement::Every,
             dock: Placement::Active,
+            dock_autohide: false,
+            dock_reveal_delay: 300,
+            dock_hide_delay: 400,
             bar_height: 28,
             wallpaper: None,
             wobbly: false,
             wobbly_strength: 55,
             wallpaper_folders: Vec::new(),
+            wallpaper_fit: "zoomed".to_owned(),
+            wallpaper_warn_large: true,
             wallpaper_rotate: false,
             wallpaper_interval: 60,
             wallpaper_shuffle: true,
@@ -469,6 +485,12 @@ impl Default for Settings {
 }
 
 /// How a setting is bounded, so the UI and the file agree on what is legal.
+/// How long the Dock waits, in milliseconds, either way.
+///
+/// The bottom is not zero: a Dock that comes out the instant the pointer
+/// touches the bottom of the screen is the thing hiding it was meant to
+/// avoid.
+pub const DOCK_DELAY: (i32, i32) = (50, 2000);
 pub const BAR_HEIGHT: (i32, i32) = (20, 48);
 /// How far a window may be pulled out of shape, as a percentage.
 pub const WOBBLY_STRENGTH: (i32, i32) = (0, 100);
@@ -478,6 +500,31 @@ pub const CURSOR_HEIGHT: (i32, i32) = (12, 48);
 /// counts it. 24 is the usual default and 48 is as large as most
 /// cursor themes actually draw.
 pub const CURSOR_SIZE: (i32, i32) = (16, 64);
+/// The ways a picture can be fitted to the screen, in the order the
+/// stepper walks through them, with the plain-words label shown
+/// beside each.
+///
+/// The name on the left is what goes in the configuration file and
+/// what the compositor parses; the one on the right is what a person
+/// reads. Keeping the pair together is what stops the two drifting.
+pub const WALLPAPER_FITS: [(&str, &str); 5] = [
+    ("zoomed", "Zoomed — fills the screen, trims the edges"),
+    ("fit", "Fit — shows all of it, with bars"),
+    ("stretched", "Stretched — fills the screen, distorts it"),
+    ("centred", "Centred — actual size, in the middle"),
+    ("tiled", "Tiled — repeated across the screen"),
+];
+
+/// Where `name` sits in [`WALLPAPER_FITS`], or zero for one this
+/// build does not know.
+pub fn wallpaper_fit_index(name: &str) -> usize {
+    let wanted = name.trim().to_ascii_lowercase();
+    WALLPAPER_FITS
+        .iter()
+        .position(|(key, _)| *key == wanted)
+        .unwrap_or(0)
+}
+
 /// How often the wallpaper changes, in minutes: five minutes to a
 /// day.
 pub const WALLPAPER_INTERVAL: (i32, i32) = (5, 1440);
@@ -541,6 +588,15 @@ impl Settings {
             }
             if let Some(value) = string("dock").as_deref().and_then(Placement::parse) {
                 settings.dock = value;
+            }
+            if let Some(value) = boolean("dock_autohide") {
+                settings.dock_autohide = value;
+            }
+            if let Some(value) = integer("dock_reveal_delay_ms") {
+                settings.dock_reveal_delay = clamp(value, DOCK_DELAY);
+            }
+            if let Some(value) = integer("dock_hide_delay_ms") {
+                settings.dock_hide_delay = clamp(value, DOCK_DELAY);
             }
             if let Some(value) = integer("bar_height") {
                 settings.bar_height = clamp(value, BAR_HEIGHT);
@@ -608,6 +664,15 @@ impl Settings {
                     .filter(|text| !text.is_empty())
                     .map(PathBuf::from)
                     .collect();
+            }
+            if let Some(text) = paper.get("fit").and_then(|v| v.as_str()) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    settings.wallpaper_fit = trimmed.to_ascii_lowercase();
+                }
+            }
+            if let Some(value) = paper.get("warn_large_wallpaper").and_then(|v| v.as_bool()) {
+                settings.wallpaper_warn_large = value;
             }
             if let Some(value) = paper.get("rotate").and_then(|v| v.as_bool()) {
                 settings.wallpaper_rotate = value;
@@ -824,6 +889,11 @@ impl Settings {
             appearance["liquid_glass"] = value(self.liquid_glass);
             appearance["menu_bar"] = value(self.menu_bar.key());
             appearance["dock"] = value(self.dock.key());
+            appearance["dock_autohide"] = value(self.dock_autohide);
+            appearance["dock_reveal_delay_ms"] =
+                value(clamp(self.dock_reveal_delay, DOCK_DELAY) as i64);
+            appearance["dock_hide_delay_ms"] =
+                value(clamp(self.dock_hide_delay, DOCK_DELAY) as i64);
             appearance["bar_height"] = value(clamp(self.bar_height, BAR_HEIGHT) as i64);
             // Written even when there is none, as an empty string: the
             // compositor reads that as the gradient, and leaving the
@@ -854,6 +924,8 @@ impl Settings {
                 folders.push(folder.display().to_string());
             }
             paper["folders"] = value(folders);
+            paper["fit"] = value(self.wallpaper_fit.trim());
+            paper["warn_large_wallpaper"] = value(self.wallpaper_warn_large);
             paper["rotate"] = value(self.wallpaper_rotate);
             paper["shuffle"] = value(self.wallpaper_shuffle);
             paper["interval_minutes"] =
@@ -1019,7 +1091,17 @@ mod tests {
             .expect("a [wallpaper] table");
         let mut written: Vec<&str> = table.iter().map(|(key, _)| key).collect();
         written.sort_unstable();
-        assert_eq!(written, ["folders", "interval_minutes", "rotate", "shuffle"]);
+        assert_eq!(
+            written,
+            [
+                "fit",
+                "folders",
+                "interval_minutes",
+                "rotate",
+                "shuffle",
+                "warn_large_wallpaper",
+            ]
+        );
     }
 
     /// Exactly the keys the compositor is prepared to read.
@@ -1096,10 +1178,21 @@ mod tests {
             controls_notch: false,
             window_corner_radius: 0,
             cursor_height: 24,
+            // Also not the defaults: the Dock's hiding was added to
+            // Settings without reaching this test, so it had stopped
+            // covering those three fields.
+            dock_autohide: true,
+            dock_reveal_delay: 150,
+            dock_hide_delay: 250,
             wallpaper: Some(PathBuf::from("/tmp/a picture.png")),
             wobbly: true,
             wobbly_strength: 30,
             wallpaper_folders: vec![PathBuf::from("/tmp/wallpapers")],
+            // Both deliberately not the default, so the round trip is
+            // actually tested rather than passing because nothing was
+            // written.
+            wallpaper_fit: "tiled".to_owned(),
+            wallpaper_warn_large: false,
             wallpaper_rotate: true,
             wallpaper_interval: 15,
             wallpaper_shuffle: false,

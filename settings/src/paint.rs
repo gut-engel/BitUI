@@ -93,13 +93,73 @@ impl Palette {
     }
 }
 
-/// Type sizes, in logical pixels.
+/// Type sizes, in logical pixels, at the default interface text size.
+///
+/// Everything here is read through [`scaled`], so the one setting on the
+/// Themes page moves all of it together. Settings is an application like
+/// any other and has no business being the one window on the desktop
+/// that ignores the desktop's own text size.
 const LABEL: f32 = 13.5;
 const DETAIL: f32 = 11.5;
 const SIDEBAR_TEXT: f32 = 13.0;
 const HEADING_TEXT: f32 = 15.0;
 const CONTROL_TEXT: f32 = 12.0;
 const SEGMENT_TEXT: f32 = 12.0;
+
+/// The interface text size, in thousandths, so it fits an atomic.
+static TEXT_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1000);
+
+/// The size everything is drawn relative to, in the same points GTK uses.
+pub const BASE_FONT_SIZE: i32 = 11;
+
+/// How much bigger or smaller than the default `font_size` is.
+///
+/// Exactly 1.0 at the default, so leaving the setting alone leaves the
+/// window looking precisely as it did. Clamped, because the page offers
+/// a range and a config file can say anything.
+pub fn text_multiplier(font_size: i32) -> f32 {
+    if font_size <= 0 {
+        return 1.0;
+    }
+    (font_size as f32 / BASE_FONT_SIZE as f32).clamp(0.6, 2.2)
+}
+
+/// Adopt the interface text size. Called once, before anything is drawn.
+pub fn set_text_size(font_size: i32) {
+    let thousandths = (text_multiplier(font_size) * 1000.0).round() as u32;
+    TEXT_SCALE.store(thousandths, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A base size at the interface text size.
+fn scaled(base: f32) -> f32 {
+    scaled_by(base, TEXT_SCALE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The arithmetic of [`scaled`], apart from the stored size so it can be
+/// checked without a test having to disturb a value the whole process
+/// shares.
+fn scaled_by(base: f32, thousandths: u32) -> f32 {
+    base * thousandths as f32 / 1000.0
+}
+
+fn label_size() -> f32 {
+    scaled(LABEL)
+}
+fn detail_size() -> f32 {
+    scaled(DETAIL)
+}
+fn sidebar_text_size() -> f32 {
+    scaled(SIDEBAR_TEXT)
+}
+fn heading_text_size() -> f32 {
+    scaled(HEADING_TEXT)
+}
+fn control_text_size() -> f32 {
+    scaled(CONTROL_TEXT)
+}
+fn segment_text_size() -> f32 {
+    scaled(SEGMENT_TEXT)
+}
 
 /// How many lines of the sentence under a label are shown.
 const DETAIL_LINES: usize = 2;
@@ -176,7 +236,7 @@ pub fn paint(
         rect(ui::SIDEBAR + 1, ui::HEADING - 1, width - ui::SIDEBAR - 1, 1),
         palette.divider,
     );
-    let baseline = ui::HEADING / 2 + (HEADING_TEXT * 0.36) as i32;
+    let baseline = ui::HEADING / 2 + (heading_text_size() * 0.36) as i32;
     // The page's own mark beside its name, in the accent colour: the
     // heading then says which page this is twice over, once in a word
     // and once in the shape that was clicked to get here.
@@ -192,7 +252,7 @@ pub fn paint(
         ui::SIDEBAR + ui::PAD + icons::SIZE + 9,
         baseline,
         pane.title(),
-        HEADING_TEXT,
+        heading_text_size(),
         palette.heading,
     );
 }
@@ -215,7 +275,7 @@ fn paint_sidebar(
             canvas.rounded_rect_with(*entry, 7, Corners::ALL, |_, _| palette.control);
         }
         let colour = if chosen { palette.accent_text } else { palette.text };
-        let baseline = entry.loc.y + entry.size.h / 2 + (SIDEBAR_TEXT * 0.35) as i32;
+        let baseline = entry.loc.y + entry.size.h / 2 + (sidebar_text_size() * 0.35) as i32;
 
         // The icon first, then the name beside it. A chosen row's icon
         // takes the same colour as its text, so the pair reads as one
@@ -235,7 +295,7 @@ fn paint_sidebar(
             entry.loc.x + 9 + icons::SIZE + 8,
             baseline,
             this.title(),
-            SIDEBAR_TEXT,
+            sidebar_text_size(),
             colour,
         );
     }
@@ -282,7 +342,7 @@ fn paint_rows(
         } else if stacked {
             bounds.loc.y + 22
         } else {
-            bounds.loc.y + bounds.size.h / 2 + (LABEL * 0.35) as i32
+            bounds.loc.y + bounds.size.h / 2 + (label_size() * 0.35) as i32
         };
         if marked {
             icons::row(
@@ -312,9 +372,9 @@ fn paint_rows(
         // Shortened rather than allowed to overrun. A label has no
         // second line to continue onto, so the only alternatives are
         // an ellipsis and a word sliding under a switch.
-        let label = fit(&mut fonts.regular, &row.label, LABEL, room);
+        let label = fit(&mut fonts.regular, &row.label, label_size(), room);
         fonts.regular
-            .draw(canvas, text_x, label_y, &label, LABEL, palette.text);
+            .draw(canvas, text_x, label_y, &label, label_size(), palette.text);
 
         if has_detail {
             // The description runs the full width of the row. The
@@ -323,7 +383,7 @@ fn paint_rows(
             // the column left of the control is what cut sentences
             // off after four words.
             let wide = (bounds.loc.x + bounds.size.w - text_x).max(1);
-            let lines = fonts.regular.wrap(&row.detail, DETAIL, wide);
+            let lines = fonts.regular.wrap(&row.detail, detail_size(), wide);
             // Two lines fit in a detailed row. Past that the last one
             // shown is shortened, so a long sentence ends in an
             // ellipsis instead of simply stopping mid-word with the
@@ -331,7 +391,7 @@ fn paint_rows(
             for (index, line) in lines.iter().take(DETAIL_LINES).enumerate() {
                 let last_shown = index + 1 == DETAIL_LINES && lines.len() > DETAIL_LINES;
                 let line = if last_shown {
-                    fit(&mut fonts.regular, &format!("{line}\u{2026}"), DETAIL, wide)
+                    fit(&mut fonts.regular, &format!("{line}\u{2026}"), detail_size(), wide)
                 } else {
                     line.clone()
                 };
@@ -340,7 +400,7 @@ fn paint_rows(
                     text_x,
                     label_y + 18 + index as i32 * 15,
                     &line,
-                    DETAIL,
+                    detail_size(),
                     palette.dim,
                 );
             }
@@ -474,15 +534,15 @@ fn paint_choice(
         } else {
             palette.text
         };
-        let text = fit(&mut fonts.regular, option, CONTROL_TEXT, bounds.size.w - 10);
-        let width = fonts.regular.measure(&text, CONTROL_TEXT);
-        let baseline = bounds.loc.y + bounds.size.h / 2 + (CONTROL_TEXT * 0.35) as i32;
+        let text = fit(&mut fonts.regular, option, control_text_size(), bounds.size.w - 10);
+        let width = fonts.regular.measure(&text, control_text_size());
+        let baseline = bounds.loc.y + bounds.size.h / 2 + (control_text_size() * 0.35) as i32;
         fonts.regular.draw(
             canvas,
             bounds.loc.x + (bounds.size.w - width) / 2,
             baseline,
             &text,
-            CONTROL_TEXT,
+            control_text_size(),
             colour,
         );
     }
@@ -502,7 +562,7 @@ fn paint_slider(
     // The readout first, so the groove can be shortened to make room for it
     // rather than drawn under it.
     let readout = format!("{value}{unit}");
-    let readout_width = fonts.regular.measure(&readout, CONTROL_TEXT).max(28) + 8;
+    let readout_width = fonts.regular.measure(&readout, control_text_size()).max(28) + 8;
     let groove_w = (bounds.size.w - readout_width).max(40);
     let middle = bounds.loc.y + bounds.size.h / 2;
 
@@ -524,13 +584,13 @@ fn paint_slider(
     let knob_x = bounds.loc.x as f32 + groove_w as f32 * fraction;
     canvas.fill_circle(knob_x, middle as f32, 7.0, palette.knob);
 
-    let baseline = middle + (CONTROL_TEXT * 0.35) as i32;
+    let baseline = middle + (control_text_size() * 0.35) as i32;
     fonts.regular.draw(
         canvas,
         bounds.loc.x + groove_w + 8,
         baseline,
         &readout,
-        CONTROL_TEXT,
+        control_text_size(),
         palette.dim,
     );
 }
@@ -579,13 +639,13 @@ fn paint_stepper(
 
     let baseline = bounds.loc.y + bounds.size.h / 2 + 4;
     for (slot, arrow) in laid.segments.iter().zip(["\u{2039}", "\u{203a}"]) {
-        let width = fonts.strong.measure(arrow, SEGMENT_TEXT + 3.0);
+        let width = fonts.strong.measure(arrow, segment_text_size() + 3.0);
         fonts.strong.draw(
             canvas,
             slot.loc.x + (slot.size.w - width) / 2,
             baseline,
             arrow,
-            SEGMENT_TEXT + 3.0,
+            segment_text_size() + 3.0,
             palette.text,
         );
     }
@@ -593,15 +653,15 @@ fn paint_stepper(
     // The name, between the arrows, shortened rather than allowed to run
     // under them.
     let room = ui::STEP_LABEL_WIDTH - 10;
-    let shown = fit(&mut fonts.regular, value, SEGMENT_TEXT, room);
-    let width = fonts.regular.measure(&shown, SEGMENT_TEXT);
+    let shown = fit(&mut fonts.regular, value, segment_text_size(), room);
+    let width = fonts.regular.measure(&shown, segment_text_size());
     let centre = bounds.loc.x + ui::STEP_WIDTH + ui::STEP_LABEL_WIDTH / 2;
     fonts.regular.draw(
         canvas,
         centre - width / 2,
         baseline,
         &shown,
-        SEGMENT_TEXT,
+        segment_text_size(),
         palette.text,
     );
     let _ = (index, count);
@@ -667,16 +727,16 @@ fn paint_gallery(
         // Its name under it, cut to the tile rather than running
         // into the one beside it.
         let name = match names.get(cell) {
-            Some(name) => fit(&mut fonts.regular, name, DETAIL, tile.size.w),
+            Some(name) => fit(&mut fonts.regular, name, detail_size(), tile.size.w),
             None => continue,
         };
-        let width = fonts.regular.measure(&name, DETAIL);
+        let width = fonts.regular.measure(&name, detail_size());
         fonts.regular.draw(
             canvas,
             tile.loc.x + (tile.size.w - width) / 2,
             picture.loc.y + picture.size.h + ui::TILE_LABEL - 3,
             &name,
-            DETAIL,
+            detail_size(),
             if is_chosen { palette.text } else { palette.dim },
         );
     }
@@ -700,7 +760,7 @@ fn paint_sample(
             bounds.loc.x,
             bounds.loc.y + ui::SAMPLE_SIDE / 2,
             text,
-            DETAIL,
+            detail_size(),
             palette.dim,
         );
         return;
@@ -744,13 +804,13 @@ fn paint_preview(
                 palette.preview_top.mix(palette.preview_bottom, down)
             });
             let text = "BitUI gradient";
-            let width = fonts.regular.measure(text, DETAIL);
+            let width = fonts.regular.measure(text, detail_size());
             fonts.regular.draw(
                 canvas,
                 bounds.loc.x + (bounds.size.w - width) / 2,
                 bounds.loc.y + bounds.size.h / 2,
                 text,
-                DETAIL,
+                detail_size(),
                 palette.preview_text,
             );
         }
@@ -774,15 +834,15 @@ fn paint_button(
         (false, _) => palette.control,
     });
     let colour = if hover { palette.accent_text } else { palette.text };
-    let text = fit(&mut fonts.regular, text, SEGMENT_TEXT, bounds.size.w - 10);
+    let text = fit(&mut fonts.regular, text, segment_text_size(), bounds.size.w - 10);
     let text = text.as_str();
-    let width = fonts.regular.measure(text, SEGMENT_TEXT);
+    let width = fonts.regular.measure(text, segment_text_size());
     fonts.regular.draw(
         canvas,
         bounds.loc.x + (bounds.size.w - width) / 2,
         bounds.loc.y + bounds.size.h / 2 + 4,
         text,
-        SEGMENT_TEXT,
+        segment_text_size(),
         colour,
     );
 }
@@ -809,7 +869,7 @@ fn paint_text(
     // being typed, so this keeps the tail in view rather than the head.
     let room = bounds.size.w - 14;
     let mut text = shown.to_owned();
-    while fonts.regular.measure(&text, SEGMENT_TEXT) > room && text.chars().count() > 1 {
+    while fonts.regular.measure(&text, segment_text_size()) > room && text.chars().count() > 1 {
         let mut chars = text.chars();
         chars.next();
         text = chars.as_str().to_owned();
@@ -818,13 +878,13 @@ fn paint_text(
     let baseline = bounds.loc.y + bounds.size.h / 2 + 4;
     fonts
         .regular
-        .draw(canvas, bounds.loc.x + 7, baseline, &text, SEGMENT_TEXT, colour);
+        .draw(canvas, bounds.loc.x + 7, baseline, &text, segment_text_size(), colour);
 
     if focused {
         let width = if empty {
             0
         } else {
-            fonts.regular.measure(&text, SEGMENT_TEXT)
+            fonts.regular.measure(&text, segment_text_size())
         };
         let caret = (bounds.loc.x + 8 + width).min(bounds.loc.x + bounds.size.w - 4);
         canvas.fill_rect(
@@ -836,6 +896,43 @@ fn paint_text(
 
 #[cfg(test)]
 mod tests {
+    use super::{text_multiplier, BASE_FONT_SIZE};
+
+    /// The Settings window must obey the desktop's text size too.
+    ///
+    /// It used to write the size into the GTK settings and ignore it
+    /// itself, so every other application changed and the page holding
+    /// the slider did not. The default has to come out at exactly 1.0,
+    /// or turning nothing on would still redraw the window.
+    #[test]
+    fn the_default_text_size_changes_nothing() {
+        assert_eq!(text_multiplier(BASE_FONT_SIZE), 1.0);
+        assert_eq!(text_multiplier(0), 1.0, "unset means the default");
+    }
+
+    #[test]
+    fn asking_for_bigger_or_smaller_text_gives_it() {
+        assert!(text_multiplier(16) > 1.0);
+        assert!(text_multiplier(8) < 1.0);
+    }
+
+    #[test]
+    fn an_absurd_size_in_the_config_is_refused() {
+        // A config file can say anything, and a 400 point interface
+        // would leave a window with no room for its own controls.
+        assert!(text_multiplier(400) <= 2.2);
+        assert!(text_multiplier(1) >= 0.6);
+    }
+
+    #[test]
+    fn the_sizes_actually_move_when_the_setting_does() {
+        let thousandths = |size| (text_multiplier(size) * 1000.0).round() as u32;
+        let normal = super::scaled_by(super::LABEL, thousandths(BASE_FONT_SIZE));
+        let big = super::scaled_by(super::LABEL, thousandths(20));
+        assert_eq!(normal, super::LABEL, "the default must not move anything");
+        assert!(big > normal, "the slider must reach the text: {big} vs {normal}");
+    }
+
     /// No themes installed, for the tests that do not care.
     static EMPTY_THEMES: std::sync::LazyLock<ui::ThemeState> =
         std::sync::LazyLock::new(ui::ThemeState::default);
@@ -1265,8 +1362,8 @@ mod tests {
     fn a_label_too_long_for_its_box_is_shortened_rather_than_overrun() {
         let Some(mut fonts) = fonts() else { return };
         let long = "An extremely long option name that cannot possibly fit";
-        let fitted = fit(&mut fonts.regular, long, CONTROL_TEXT, 60);
-        assert!(fonts.regular.measure(&fitted, CONTROL_TEXT) <= 60);
+        let fitted = fit(&mut fonts.regular, long, control_text_size(), 60);
+        assert!(fonts.regular.measure(&fitted, control_text_size()) <= 60);
         assert!(fitted.ends_with('…'), "{fitted:?}");
         assert!(fitted.chars().count() < long.chars().count());
     }
@@ -1274,7 +1371,7 @@ mod tests {
     #[test]
     fn a_label_that_fits_is_left_exactly_as_it_is() {
         let Some(mut fonts) = fonts() else { return };
-        assert_eq!(fit(&mut fonts.regular, "Dark", CONTROL_TEXT, 200), "Dark");
+        assert_eq!(fit(&mut fonts.regular, "Dark", control_text_size(), 200), "Dark");
     }
 
     /// Every page must paint without panicking, at a size where it scrolls

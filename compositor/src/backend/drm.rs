@@ -530,6 +530,10 @@ fn repaint_surfaces(state: &mut BitUiState) {
     state.refresh_wallpaper();
     state.refresh_shadow();
     state.refresh_controls();
+    // Before the panels are laid out, not after: the Dock's rectangle
+    // is built from how far out it is, so settling that afterwards lays
+    // it out with the previous frame's answer.
+    state.refresh_dock_hiding(std::time::Instant::now());
     state.refresh_panels(std::time::Instant::now());
     state.refresh_cursor();
     state.refresh_confirmation();

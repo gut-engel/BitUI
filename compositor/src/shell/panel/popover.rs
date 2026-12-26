@@ -1436,7 +1436,7 @@ mod tests {
         };
         let centre = centre();
         for bar_height in [20, 24, 28, 36, 48, 64] {
-            let shape = Shape::new(&Metrics::new(bar_height));
+            let shape = Shape::new(&Metrics::new(bar_height, 0));
             let layout = centre_layout(&shape, &centre);
             let size = shape.text as f32;
             for (tile, switch) in layout.tiles.iter().zip(Switch::ORDER.iter()) {
@@ -1505,7 +1505,7 @@ mod tests {
     #[test]
     fn menu_text_fills_its_highlight() {
         for bar_height in [20, 24, 28, 36, 48, 64] {
-            let shape = Shape::new(&Metrics::new(bar_height));
+            let shape = Shape::new(&Metrics::new(bar_height, 0));
             let ratio = shape.text as f32 / shape.row_height as f32;
             assert!(
                 (0.58..=0.78).contains(&ratio),
@@ -1688,7 +1688,7 @@ mod tests {
     }
 
     fn shape() -> Shape {
-        Shape::new(&Metrics::new(28))
+        Shape::new(&Metrics::new(28, 0))
     }
 
     fn centre() -> Centre {

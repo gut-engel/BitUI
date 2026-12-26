@@ -18,7 +18,7 @@
 //! why nothing here holds the decoded original a moment longer than it
 //! must.
 
-use crate::canvas::Canvas;
+use crate::canvas::{Canvas, Rgba};
 use smithay::utils::{Logical, Point, Rectangle, Size};
 #[cfg(feature = "images")]
 use std::path::Path;
@@ -170,6 +170,204 @@ pub fn cover_source(picture: Size<i32, Logical>, dest: Size<i32, Logical>) -> Re
     }
 }
 
+/// How a picture is made to fit a screen that is not its shape.
+///
+/// There is no right answer, only a right answer per picture. A
+/// landscape photograph wants `Cover`; a logo or a piece of pixel art
+/// wants `Centre`, because scaling it at all would be vandalism; a
+/// seamless texture wants `Tile`. `Stretch` is the one nobody should
+/// choose and everybody expects to find.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Fit {
+    /// Fill the screen, cropping whatever does not fit. Keeps the
+    /// proportions, loses the edges. The sane default for photographs.
+    #[default]
+    Cover,
+    /// Show all of it, with bars where the shapes disagree. Keeps the
+    /// proportions, loses no content.
+    Contain,
+    /// Fill the screen by distorting the picture. Keeps everything,
+    /// keeps nothing in proportion.
+    Stretch,
+    /// One picture pixel to one screen pixel, in the middle. Smaller
+    /// pictures sit in a field; larger ones are cropped.
+    Centre,
+    /// Repeat it from the top left until the screen is full.
+    Tile,
+}
+
+impl Fit {
+    /// Parse a name from the configuration file.
+    ///
+    /// The spellings people actually type, including the American ones
+    /// and the names other desktops use, because being told `centered`
+    /// is invalid when `centre` was wanted helps nobody.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "cover" | "zoom" | "zoomed" | "fill" => Some(Self::Cover),
+            "contain" | "fit" | "scaled" | "letterbox" => Some(Self::Contain),
+            "stretch" | "stretched" => Some(Self::Stretch),
+            "centre" | "center" | "centred" | "centered" | "none" => Some(Self::Centre),
+            "tile" | "tiled" | "repeat" => Some(Self::Tile),
+            _ => None,
+        }
+    }
+
+    /// Whether this mode can leave part of the screen uncovered, and so
+    /// needs something painted behind it.
+    pub fn may_leave_gaps(self) -> bool {
+        matches!(self, Self::Contain | Self::Centre)
+    }
+
+    /// Whether the wallpaper has to be composed into a screen-shaped
+    /// buffer rather than sampled out of the picture.
+    ///
+    /// Zoomed and stretched are just a rectangle taken out of the
+    /// picture, so one buffer at the picture's own size serves every
+    /// screen, each taking the piece that suits it. The other three
+    /// cannot be said that way — a letterbox bar, a picture smaller
+    /// than the screen, and a repeat are all things that exist outside
+    /// the picture's own bounds — so for those the picture is drawn
+    /// into a buffer the shape of the screen and that buffer is shown
+    /// whole.
+    pub fn composes(self) -> bool {
+        matches!(self, Self::Contain | Self::Centre | Self::Tile)
+    }
+}
+
+/// Where a picture goes on a screen, under one [`Fit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placement {
+    /// The part of the picture to read.
+    pub source: Rectangle<i32, Logical>,
+    /// Where on the screen it lands. For [`Fit::Tile`] this is the
+    /// first tile; the rest follow at multiples of its size.
+    pub dest: Rectangle<i32, Logical>,
+    /// Whether `dest` repeats to fill the screen.
+    pub tile: bool,
+}
+
+/// Work out where a picture of `picture` goes on a screen of `screen`.
+///
+/// Pure integer arithmetic on sizes, so it can be unit-tested without a
+/// renderer — which matters, because every one of these modes is a
+/// rounding error waiting to leave a one-pixel seam down the edge of
+/// somebody's desktop.
+pub fn place(picture: Size<i32, Logical>, screen: Size<i32, Logical>, fit: Fit) -> Placement {
+    let whole_screen = Rectangle::from_size(screen);
+    let whole_picture = Rectangle::from_size(picture);
+    if picture.w <= 0 || picture.h <= 0 || screen.w <= 0 || screen.h <= 0 {
+        return Placement { source: whole_picture, dest: whole_screen, tile: false };
+    }
+
+    match fit {
+        Fit::Cover => Placement {
+            source: cover_source(picture, screen),
+            dest: whole_screen,
+            tile: false,
+        },
+        Fit::Stretch => Placement {
+            source: whole_picture,
+            dest: whole_screen,
+            tile: false,
+        },
+        Fit::Contain => {
+            // The larger of the two scale factors is the one that would
+            // overflow, so take the smaller.
+            let by_width = picture.w as i64 * screen.h as i64 <= screen.w as i64 * picture.h as i64;
+            let (w, h) = if by_width {
+                // Height-limited: full height, narrower than the screen.
+                let w = (picture.w as i64 * screen.h as i64 / picture.h as i64).max(1) as i32;
+                (w.min(screen.w), screen.h)
+            } else {
+                let h = (picture.h as i64 * screen.w as i64 / picture.w as i64).max(1) as i32;
+                (screen.w, h.min(screen.h))
+            };
+            Placement {
+                source: whole_picture,
+                dest: Rectangle::new(
+                    Point::from((((screen.w - w) / 2).max(0), ((screen.h - h) / 2).max(0))),
+                    Size::from((w, h)),
+                ),
+                tile: false,
+            }
+        }
+        Fit::Centre => {
+            // One to one. Whichever is smaller on each axis decides
+            // whether the picture is cropped or sits in a field.
+            let w = picture.w.min(screen.w);
+            let h = picture.h.min(screen.h);
+            Placement {
+                source: Rectangle::new(
+                    Point::from(((picture.w - w) / 2, (picture.h - h) / 2)),
+                    Size::from((w, h)),
+                ),
+                dest: Rectangle::new(
+                    Point::from(((screen.w - w) / 2, (screen.h - h) / 2)),
+                    Size::from((w, h)),
+                ),
+                tile: false,
+            }
+        }
+        Fit::Tile => Placement {
+            source: whole_picture,
+            dest: Rectangle::from_size(picture),
+            tile: true,
+        },
+    }
+}
+
+/// Draw `picture` over `dest` under `fit`, filling any gap with
+/// `backdrop`.
+///
+/// The backdrop is painted first and unconditionally, not only when the
+/// mode might leave a gap: rounding can leave a single row uncovered
+/// even in a mode that should fill the screen exactly, and one row of
+/// whatever was in the buffer before is far more noticeable than the
+/// cost of clearing it.
+pub fn draw_fitted(
+    canvas: &mut Canvas<'_>,
+    picture: &Picture,
+    dest: Rectangle<i32, Logical>,
+    fit: Fit,
+    backdrop: Rgba,
+) {
+    canvas.fill_rect(dest, backdrop);
+
+    let placement = place(picture.size(), dest.size, fit);
+    if placement.tile {
+        let (tw, th) = (placement.dest.size.w.max(1), placement.dest.size.h.max(1));
+        let mut y = 0;
+        while y < dest.size.h {
+            let mut x = 0;
+            while x < dest.size.w {
+                draw(
+                    canvas,
+                    picture,
+                    placement.source,
+                    Rectangle::new(
+                        Point::from((dest.loc.x + x, dest.loc.y + y)),
+                        Size::from((tw, th)),
+                    ),
+                );
+                x += tw;
+            }
+            y += th;
+        }
+        return;
+    }
+
+    draw(
+        canvas,
+        picture,
+        placement.source,
+        Rectangle::new(
+            Point::from((dest.loc.x + placement.dest.loc.x, dest.loc.y + placement.dest.loc.y)),
+            placement.dest.size,
+        ),
+    );
+}
+
 /// Draw `source` of `picture` into `dest` of `canvas`, scaling to fit.
 ///
 /// Bilinear, in premultiplied space, which is the one place this is easy
@@ -204,6 +402,48 @@ pub fn draw(
 pub fn draw_cover(canvas: &mut Canvas<'_>, picture: &Picture, dest: Rectangle<i32, Logical>) {
     let source = cover_source(picture.size(), dest.size);
     draw(canvas, picture, source, dest);
+}
+
+/// Roughly what decoding a picture costs at its peak, per pixel of the
+/// *source* image.
+///
+/// Not a guess. Measured on this decoder, loading one picture into an
+/// otherwise empty process and reading `VmHWM`:
+///
+/// | source       | megapixels | peak    | bytes/pixel |
+/// |--------------|-----------:|--------:|------------:|
+/// | 1920×1080 PNG|       2.07 |   27 MB |        12.9 |
+/// | 3840×2160 PNG|       8.29 |  179 MB |        21.5 |
+/// | 7680×4320 PNG|      33.18 |  453 MB |        13.6 |
+/// | 7680×4320 JPG|      33.18 |  278 MB |         8.4 |
+///
+/// The peak is several times the four bytes a pixel the picture ends up
+/// as, because the decoded image, the scaled copy and the final RGBA
+/// buffer all exist at once, and the allocator holds what it has freed.
+/// Sixteen is the middle of that range. Checked back against the same
+/// four files, the estimate lands between 0.55x and 1.41x of the real
+/// peak — so it is the right order of magnitude and no better, which is
+/// all a warning needs and all it should claim. Say "about".
+///
+/// It is the *source* size that decides this. Scaling to the screen
+/// caps what is kept, not what it took to get there.
+pub const PEAK_BYTES_PER_SOURCE_PIXEL: u64 = 16;
+
+/// What loading `path` will cost at its peak, in bytes, or `None` if
+/// the file cannot be read as a picture at all.
+///
+/// Reads the header and stops: a few hundred bytes off the front of the
+/// file, not the image. Asking this question must never cost what it is
+/// asking about.
+#[cfg(feature = "images")]
+pub fn decode_cost(path: &Path) -> Option<u64> {
+    let (width, height) = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    Some(width as u64 * height as u64 * PEAK_BYTES_PER_SOURCE_PIXEL)
 }
 
 /// Decode the picture at `path`, scaled down so neither side exceeds
@@ -254,6 +494,206 @@ pub fn load(path: &Path, cap: Size<i32, Logical>) -> Result<Picture, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The estimate must be read off the header, not by decoding —
+    /// otherwise asking "is this too expensive?" costs exactly what it
+    /// is asking about.
+    #[test]
+    #[cfg(feature = "images")]
+    fn the_cost_of_a_picture_is_known_without_decoding_it() {
+        let dir = std::env::temp_dir().join("bitui-cost-test");
+        std::fs::create_dir_all(&dir).expect("a temporary directory");
+        let path = dir.join("big.png");
+        // 4000x3000 is twelve megapixels: a middling phone photograph.
+        let image = image::RgbaImage::from_pixel(4000, 3000, image::Rgba([10, 20, 30, 255]));
+        image.save(&path).expect("it must write");
+
+        let cost = decode_cost(&path).expect("a readable picture");
+        assert_eq!(cost, 4000 * 3000 * PEAK_BYTES_PER_SOURCE_PIXEL);
+        assert!(
+            cost > 25 * 1024 * 1024,
+            "twelve megapixels must count as expensive: {cost}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    #[cfg(feature = "images")]
+    fn an_ordinary_desktop_sized_picture_is_not_called_expensive() {
+        let dir = std::env::temp_dir().join("bitui-cost-test");
+        std::fs::create_dir_all(&dir).expect("a temporary directory");
+        let path = dir.join("small.png");
+        // 800x600 is well inside any budget; nothing should warn here.
+        image::RgbaImage::from_pixel(800, 600, image::Rgba([1, 2, 3, 255]))
+            .save(&path)
+            .expect("it must write");
+        let cost = decode_cost(&path).expect("a readable picture");
+        assert!(cost < 25 * 1024 * 1024, "800x600 must be cheap: {cost}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    #[cfg(feature = "images")]
+    fn something_that_is_not_a_picture_has_no_cost_rather_than_panicking() {
+        let dir = std::env::temp_dir().join("bitui-cost-test");
+        std::fs::create_dir_all(&dir).expect("a temporary directory");
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, b"this is not a picture").expect("it must write");
+        assert_eq!(decode_cost(&path), None);
+        assert_eq!(decode_cost(&dir.join("absent.png")), None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn sizes(w: i32, h: i32) -> Size<i32, Logical> {
+        Size::from((w, h))
+    }
+
+    #[test]
+    fn stretching_uses_all_of_the_picture_and_all_of_the_screen() {
+        let p = place(sizes(800, 600), sizes(3440, 1440), Fit::Stretch);
+        assert_eq!(p.source, Rectangle::from_size(sizes(800, 600)));
+        assert_eq!(p.dest, Rectangle::from_size(sizes(3440, 1440)));
+        assert!(!p.tile);
+    }
+
+    #[test]
+    fn covering_fills_the_screen_and_crops_the_long_axis() {
+        // A 16:9 picture on a 21:9 screen: full width, top and bottom go.
+        let p = place(sizes(7680, 4320), sizes(3440, 1440), Fit::Cover);
+        assert_eq!(p.dest, Rectangle::from_size(sizes(3440, 1440)));
+        assert_eq!(p.source.size.w, 7680, "the full width is used");
+        assert!(p.source.size.h < 4320, "height is cropped");
+        assert_eq!(
+            p.source.loc.y,
+            (4320 - p.source.size.h) / 2,
+            "the crop is centred"
+        );
+    }
+
+    #[test]
+    fn containing_shows_everything_and_centres_the_bars() {
+        // A 16:9 picture on a 21:9 screen. The screen is the wider
+        // shape, so it is the *height* that runs out first and the bars
+        // land down the sides, not along the top and bottom.
+        let p = place(sizes(7680, 4320), sizes(3440, 1440), Fit::Contain);
+        assert_eq!(p.source, Rectangle::from_size(sizes(7680, 4320)),
+                   "none of the picture is cropped");
+        assert_eq!(p.dest.size.h, 1440, "full height");
+        assert_eq!(p.dest.size.w, 2560, "16:9 at 1440 tall");
+        assert_eq!(p.dest.loc.x, (3440 - 2560) / 2, "bars are even");
+        assert_eq!(p.dest.loc.y, 0);
+    }
+
+    #[test]
+    fn containing_a_wide_picture_on_a_narrow_screen_bars_the_top_and_bottom() {
+        let p = place(sizes(3440, 1440), sizes(1920, 1440), Fit::Contain);
+        assert_eq!(p.dest.size.w, 1920, "full width this time");
+        assert!(p.dest.size.h < 1440);
+        assert_eq!(p.dest.loc.x, 0);
+        assert_eq!(p.dest.loc.y, (1440 - p.dest.size.h) / 2);
+    }
+
+    #[test]
+    fn containing_keeps_the_proportions_it_was_given() {
+        let p = place(sizes(1000, 500), sizes(900, 900), Fit::Contain);
+        // 2:1 into a square: 900x450.
+        assert_eq!(p.dest.size, sizes(900, 450));
+        assert_eq!(p.dest.loc.y, 225);
+    }
+
+    #[test]
+    fn centring_a_small_picture_does_not_scale_it() {
+        let p = place(sizes(640, 480), sizes(1920, 1080), Fit::Centre);
+        assert_eq!(p.source.size, sizes(640, 480));
+        assert_eq!(p.dest.size, sizes(640, 480), "one pixel to one pixel");
+        assert_eq!(p.dest.loc, Point::from((640, 300)));
+    }
+
+    #[test]
+    fn centring_a_large_picture_crops_it_rather_than_shrinking_it() {
+        let p = place(sizes(7680, 4320), sizes(1920, 1080), Fit::Centre);
+        assert_eq!(p.source.size, sizes(1920, 1080));
+        assert_eq!(p.source.loc, Point::from((2880, 1620)), "centred crop");
+        assert_eq!(p.dest, Rectangle::from_size(sizes(1920, 1080)));
+    }
+
+    #[test]
+    fn tiling_repeats_the_picture_at_its_own_size() {
+        let p = place(sizes(256, 256), sizes(1920, 1080), Fit::Tile);
+        assert!(p.tile);
+        assert_eq!(p.dest.size, sizes(256, 256));
+        assert_eq!(p.source, Rectangle::from_size(sizes(256, 256)));
+    }
+
+    #[test]
+    fn no_mode_ever_places_the_picture_outside_the_screen() {
+        // The thing that would show as a bar of stale pixels down one
+        // edge, over every combination likely to turn up in practice.
+        let screens = [(1920, 1080), (3440, 1440), (2560, 1600), (1024, 768)];
+        let pictures = [(7680, 4320), (640, 480), (1000, 1000), (3440, 1440)];
+        let fits = [Fit::Cover, Fit::Contain, Fit::Stretch, Fit::Centre, Fit::Tile];
+        for (sw, sh) in screens {
+            for (pw, ph) in pictures {
+                for fit in fits {
+                    let p = place(sizes(pw, ph), sizes(sw, sh), fit);
+                    assert!(p.dest.loc.x >= 0 && p.dest.loc.y >= 0,
+                            "{fit:?} {pw}x{ph} on {sw}x{sh}: negative origin");
+                    // Tile is exempt: its `dest` is one tile at the
+                    // picture's own size, which is allowed to be bigger
+                    // than the screen and is clipped when drawn.
+                    if fit != Fit::Tile {
+                        assert!(p.dest.loc.x + p.dest.size.w <= sw,
+                                "{fit:?} {pw}x{ph} on {sw}x{sh}: overflows width");
+                        assert!(p.dest.loc.y + p.dest.size.h <= sh,
+                                "{fit:?} {pw}x{ph} on {sw}x{sh}: overflows height");
+                    }
+                    assert!(p.source.loc.x >= 0 && p.source.loc.y >= 0,
+                            "{fit:?}: source starts outside the picture");
+                    assert!(p.source.loc.x + p.source.size.w <= pw,
+                            "{fit:?}: source runs past the picture's width");
+                    assert!(p.source.loc.y + p.source.size.h <= ph,
+                            "{fit:?}: source runs past the picture's height");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cover_and_stretch_fill_the_screen_exactly() {
+        // These two must leave no gap at all, or the mode needs a
+        // backdrop painted behind it and says it does not.
+        for fit in [Fit::Cover, Fit::Stretch] {
+            assert!(!fit.may_leave_gaps());
+            let p = place(sizes(7680, 4320), sizes(3440, 1440), fit);
+            assert_eq!(p.dest, Rectangle::from_size(sizes(3440, 1440)), "{fit:?}");
+        }
+        assert!(Fit::Contain.may_leave_gaps());
+        assert!(Fit::Centre.may_leave_gaps());
+    }
+
+    #[test]
+    fn the_names_people_actually_type_are_understood() {
+        assert_eq!(Fit::parse("zoomed"), Some(Fit::Cover));
+        assert_eq!(Fit::parse("Fill"), Some(Fit::Cover));
+        assert_eq!(Fit::parse("stretched"), Some(Fit::Stretch));
+        assert_eq!(Fit::parse("tiled"), Some(Fit::Tile));
+        assert_eq!(Fit::parse(" centered "), Some(Fit::Centre));
+        assert_eq!(Fit::parse("centre"), Some(Fit::Centre));
+        assert_eq!(Fit::parse("fit"), Some(Fit::Contain));
+        assert_eq!(Fit::parse("nonsense"), None);
+    }
+
+    #[test]
+    fn a_degenerate_size_does_not_panic_or_divide_by_zero() {
+        for fit in [Fit::Cover, Fit::Contain, Fit::Stretch, Fit::Centre, Fit::Tile] {
+            // Zero is reachable: an output can report no size while it
+            // is coming up. Negative is not — smithay's `Size` refuses
+            // to be built that way — so there is nothing to test there.
+            let _ = place(sizes(0, 0), sizes(100, 100), fit);
+            let _ = place(sizes(100, 100), sizes(0, 0), fit);
+            let _ = place(sizes(0, 500), sizes(100, 100), fit);
+        }
+    }
 
     fn solid(width: i32, height: i32, rgba: [u8; 4]) -> Picture {
         let pixels: Vec<u8> = std::iter::repeat_n(rgba, (width * height) as usize)
@@ -439,15 +879,56 @@ pub mod find {
     }
 
     /// The places to look when nobody has said where.
+    /// The picture BitUI puts up when the user has not chosen one.
+    ///
+    /// A desktop that ships with artwork should show some. The first
+    /// of these that exists wins, so a packaged install and one built
+    /// from source both find it, and a machine with neither falls back
+    /// to the painted gradient rather than to a black screen.
+    pub fn shipped_default() -> Option<PathBuf> {
+        const NAME: &str = "sunset-ridgelines.png";
+        [
+            "/usr/share/backgrounds/bitui",
+            "/usr/local/share/backgrounds/bitui",
+        ]
+        .into_iter()
+        .map(|dir| PathBuf::from(dir).join(NAME))
+        .find(|path| path.is_file())
+    }
+
+    /// Only the desktop's own folders. Nothing in the user's home is
+    /// scanned unless they ask for it in Settings.
+    ///
+    /// Scanning `~/Pictures` turned the picker into a gallery of
+    /// somebody's holiday photographs, their screenshots and whatever
+    /// a browser last saved, with the desktop's own artwork lost in
+    /// the middle of four hundred of them. Dropping the home folders
+    /// entirely is the version of that fix with no judgement call in
+    /// it: what the picker offers is what BitUI ships, and anything
+    /// else is there because the user put it there. Adding a folder
+    /// is one line in Settings and is remembered.
     pub fn default_folders() -> Vec<PathBuf> {
         let mut places = Vec::new();
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            places.push(home.join("Pictures/Wallpapers"));
-            places.push(home.join("Pictures"));
-            places.push(home.join("Wallpapers"));
+        // Wherever this copy of BitUI was installed, whatever prefix
+        // that was. `install.sh` takes --prefix and puts the binaries
+        // in $PREFIX/bin and the pictures in $PREFIX/share: so the
+        // running binary's own grandparent directory names the prefix,
+        // and asking the binary where it is beats guessing. This is
+        // what makes an install into, say, ~/.local show its own
+        // wallpapers instead of none.
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(prefix) = exe.parent().and_then(|bin| bin.parent()) {
+                places.push(prefix.join("share/backgrounds"));
+                places.push(prefix.join("share/wallpapers"));
+            }
         }
-        places.push(PathBuf::from("/usr/share/backgrounds"));
-        places.push(PathBuf::from("/usr/share/wallpapers"));
+        // And the two standard prefixes, for a packaged install and
+        // for the --prefix /usr/local default. Duplicates are harmless:
+        // `pictures` sorts and de-duplicates what it finds.
+        for prefix in ["/usr", "/usr/local"] {
+            places.push(PathBuf::from(prefix).join("share/backgrounds"));
+            places.push(PathBuf::from(prefix).join("share/wallpapers"));
+        }
         places
     }
 
@@ -568,6 +1049,48 @@ pub mod find {
             // One that is not in the list starts from the beginning.
             assert_eq!(next(&all, Some(Path::new("/z.png")), 0, false).unwrap(), Path::new("/a.png"));
             assert_eq!(next(&all, None, 0, false).unwrap(), Path::new("/a.png"));
+        }
+
+        /// The picker must open on BitUI's own artwork, and must not
+        /// turn into a tour of somebody's photo library.
+        #[test]
+        fn the_defaults_are_wallpaper_folders_and_not_the_whole_picture_library() {
+            let folders = default_folders();
+            assert!(
+                folders.contains(&PathBuf::from("/usr/share/backgrounds")),
+                "BitUI's own pictures live under here: {folders:?}"
+            );
+            // And wherever this binary actually is, so an install
+            // under any prefix can find what it installed.
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(prefix) = exe.parent().and_then(|bin| bin.parent()) {
+                    assert!(
+                        folders.contains(&prefix.join("share/backgrounds")),
+                        "the folder beside this binary must be searched: \
+                         {folders:?}"
+                    );
+                }
+            }
+            assert!(
+                folders.contains(&PathBuf::from("/usr/local/share/backgrounds")),
+                "and here after a --prefix install: {folders:?}"
+            );
+            // None of the places a person keeps their own pictures.
+            //
+            // Not "nothing under $HOME": BitUI installed with
+            // --prefix ~/.local keeps its own wallpapers under the
+            // home directory too, and those must still be found. The
+            // rule is about whose pictures they are, not where they
+            // sit, so it names the folders rather than the tree.
+            if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                for personal in ["Pictures", "Pictures/Wallpapers", "Wallpapers"] {
+                    assert!(
+                        !folders.contains(&home.join(personal)),
+                        "~/{personal} is the user's own, and must be asked \
+                         for rather than scanned by default: {folders:?}"
+                    );
+                }
+            }
         }
 
         #[test]

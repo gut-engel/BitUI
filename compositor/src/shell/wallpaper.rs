@@ -37,6 +37,53 @@ use std::path::{Path, PathBuf};
 /// square is sixteen kilobytes and shows no banding at 4K.
 pub const SIDE: i32 = 64;
 
+/// What shows through where a fitted or centred picture does not reach.
+///
+/// The graphite the gradient desktop is darkest at, so a letterbox bar
+/// reads as more desktop rather than as a hole cut in it. Not black:
+/// black is what a monitor shows when it has lost signal, and a bar of
+/// it down each side looks like a fault.
+const BACKDROP: Rgba = Rgba::hex(0x14161A);
+
+/// The compositor's whole resident memory budget (ARCHITECTURE.md §11).
+///
+/// A wallpaper is allowed to exceed this — the user may want their 8K
+/// photograph and that is their call — but not silently.
+pub const BUDGET_BYTES: u64 = 25 * 1024 * 1024;
+
+/// A picture that costs more to decode than the whole budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TooLarge {
+    /// The picture in question.
+    pub path: PathBuf,
+    /// About what it will take at its peak, in bytes. An estimate from
+    /// the file's header; see [`picture::PEAK_BYTES_PER_SOURCE_PIXEL`].
+    pub cost: u64,
+}
+
+impl TooLarge {
+    /// What to tell the user, in whole megabytes.
+    ///
+    /// Separate from anything that draws it, so the words can be
+    /// tested on their own — and so the same sentence reaches the log
+    /// and the screen rather than two that drift apart.
+    pub fn wording(&self) -> String {
+        let name = self
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.display().to_string());
+        format!(
+            "{name} needs about {} MB of memory to load, and BitUI's whole \
+             budget is {} MB. It will work, but on a machine with little \
+             memory to spare it may not. A smaller copy of the same picture \
+             would cost a fraction of this.",
+            self.cost / (1024 * 1024),
+            BUDGET_BYTES / (1024 * 1024),
+        )
+    }
+}
+
 /// Which desktop to paint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Key {
@@ -44,7 +91,17 @@ pub enum Key {
     Gradient { dark: bool },
     /// A photograph the user chose. The generation changes when the file
     /// on disk does, so editing a picture in place still repaints.
-    Photo { path: PathBuf, generation: u64 },
+    ///
+    /// `fit` and `composed` are part of the key because the buffer's
+    /// contents depend on them: changing the fit, or moving to a screen
+    /// of another shape under a fit that composes, has to repaint.
+    /// `composed` is `None` for the fits that are drawn one to one.
+    Photo {
+        path: PathBuf,
+        generation: u64,
+        fit: picture::Fit,
+        composed: Option<Size<i32, Logical>>,
+    },
 }
 
 /// The largest wallpaper BitUI will hold, whatever the screen.
@@ -248,9 +305,12 @@ impl crate::state::BitUiState {
         // are released once painted, and a key that depended on them
         // would flip back to the gradient the moment they went.
         if let Some((path, generation)) = self.wallpaper_chosen.as_ref() {
+            let fit = self.config.wallpaper.fit();
             return Some(Key::Photo {
                 path: path.clone(),
                 generation: *generation,
+                fit,
+                composed: fit.composes().then(|| self.compose_size()),
             });
         }
         Some(Key::Gradient {
@@ -311,10 +371,33 @@ impl crate::state::BitUiState {
     /// for each screen, so two monitors of different shapes each get a
     /// sensible piece of the same picture rather than two copies of it.
     pub fn wallpaper_source(&self, screen: Size<i32, Logical>) -> Rectangle<i32, Logical> {
-        match self.wallpaper_size {
-            Some(size) => picture::cover_source(size, screen),
-            None => Rectangle::from_size(Size::from((SIDE, SIDE))),
+        let Some(size) = self.wallpaper_size else {
+            return Rectangle::from_size(Size::from((SIDE, SIDE)));
+        };
+        let fit = self.config.wallpaper.fit();
+        if fit.composes() {
+            // The buffer is already this screen's shape, with the
+            // letterbox or the repeat painted into it. Show all of it.
+            return Rectangle::from_size(size);
         }
+        picture::place(size, screen, fit).source
+    }
+
+    /// The shape of the buffer a composing fit paints into.
+    ///
+    /// The largest screen, so that every screen has enough to show.
+    /// With one monitor — which is the case this is tuned for — it is
+    /// exactly the screen, and the fit is pixel-accurate. With two of
+    /// different shapes the smaller one takes a centred piece of the
+    /// larger one's composition, which is a compromise, but a far
+    /// smaller one than painting and holding a separate buffer per
+    /// screen against a twenty-five megabyte budget.
+    fn compose_size(&self) -> Size<i32, Logical> {
+        self.screen_rects()
+            .iter()
+            .map(|screen| screen.size)
+            .max_by_key(|size| size.w as i64 * size.h as i64)
+            .unwrap_or(Size::from((1920, 1080)))
     }
 
     /// Load the configured picture, or drop the one held if there is no
@@ -331,7 +414,12 @@ impl crate::state::BitUiState {
         let configured = self
             .wallpaper_rotation
             .showing()
-            .or_else(|| self.config.appearance.wallpaper.clone());
+            .or_else(|| self.config.appearance.wallpaper.clone())
+            // Nothing chosen: show the one BitUI ships rather than the
+            // gradient. The gradient is still what appears when the
+            // artwork is not installed, so a source build with no
+            // `install.sh` run is no worse off than before.
+            .or_else(picture::find::shipped_default);
         let Some(path) = configured else {
             self.wallpaper_photo = None;
             self.wallpaper_size = None;
@@ -360,6 +448,21 @@ impl crate::state::BitUiState {
             .max_by_key(|size| size.w as i64 * size.h as i64)
             .unwrap_or(Size::from((1920, 1080)));
         let cap = cap_for(largest);
+
+        // Ask what this will cost before paying it. Reading the
+        // header is a few hundred bytes off the front of the file;
+        // the decode it is warning about is hundreds of megabytes, so
+        // the question has to be asked first or there is no point
+        // asking it.
+        if self.config.wallpaper.warn_large_wallpaper {
+            if let Some(cost) = picture::decode_cost(&path) {
+                if cost > BUDGET_BYTES {
+                    let warning = TooLarge { path: path.clone(), cost };
+                    tracing::warn!("wallpaper: {}", warning.wording());
+                    self.wallpaper_warning = Some(warning);
+                }
+            }
+        }
 
         match picture::load(&path, cap) {
             Ok(picture) => {
@@ -408,7 +511,8 @@ impl crate::state::BitUiState {
                     paint(canvas, dark);
                 });
             }
-            Key::Photo { .. } => {
+            Key::Photo { fit, composed, .. } => {
+                let (fit, composed) = (*fit, *composed);
                 // Already painted, and the buffer on the GPU is the
                 // copy that matters. Nothing to do, and in particular
                 // nothing to hold the decoded pixels for.
@@ -436,17 +540,30 @@ impl crate::state::BitUiState {
                 let Some((_, _, picture)) = wallpaper_photo.as_ref() else {
                     return;
                 };
-                // Held at the picture's own size and blitted one to one.
-                // Each screen takes the piece of it that suits its shape
-                // (`wallpaper_source`), so one buffer serves them all.
-                let (width, height) = (picture.width, picture.height);
+                // Zoomed and stretched are a rectangle taken out of the
+                // picture, so the buffer is the picture at its own size
+                // and each screen takes the piece that suits its shape
+                // (`wallpaper_source`): one buffer serves them all.
+                //
+                // Fitted, centred and tiled cannot be said as a crop —
+                // a letterbox bar and a repeat are both outside the
+                // picture's own bounds — so those are composed into a
+                // screen-shaped buffer here and shown whole.
+                let (width, height) = match composed {
+                    Some(screen) => (screen.w.max(1), screen.h.max(1)),
+                    None => (picture.width, picture.height),
+                };
+                let whole = Rectangle::from_size(Size::from((width, height)));
                 wallpaper.ensure(width, height, &key, |canvas| {
-                    picture::draw(
-                        canvas,
-                        picture,
-                        Rectangle::from_size(Size::from((width, height))),
-                        Rectangle::from_size(Size::from((width, height))),
-                    );
+                    if composed.is_some() {
+                        // The bars, and anything rounding leaves over,
+                        // in the same graphite the gradient desktop is
+                        // darkest at: a letterbox should read as part
+                        // of the desktop, not as a hole in it.
+                        picture::draw_fitted(canvas, picture, whole, fit, BACKDROP);
+                    } else {
+                        picture::draw(canvas, picture, whole, whole);
+                    }
                 });
 
                 // And let the decoded pixels go. They exist twice at
@@ -458,6 +575,9 @@ impl crate::state::BitUiState {
                 // The size is kept, because cropping for each screen
                 // needs it; `wallpaper_size` is what `wallpaper_source`
                 // reads.
+                // The buffer's size, not the picture's: this is what
+                // `wallpaper_source` takes its rectangle out of, and
+                // for a composed fit the two are different.
                 self.wallpaper_size = Some(Size::from((width, height)));
                 self.wallpaper_photo = None;
                 release_free_memory();
@@ -469,6 +589,49 @@ impl crate::state::BitUiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The warning has to name the picture, what it costs and what the
+    /// budget is. A warning that says only "this is large" tells the
+    /// user nothing they can act on.
+    #[test]
+    fn the_warning_says_which_picture_and_how_much() {
+        let warning = TooLarge {
+            path: PathBuf::from("/usr/share/backgrounds/bitui/sunset-ridgelines.png"),
+            cost: 506 * 1024 * 1024,
+        };
+        let said = warning.wording();
+        assert!(said.contains("sunset-ridgelines.png"), "{said}");
+        assert!(said.contains("506 MB"), "the real cost: {said}");
+        assert!(said.contains("25 MB"), "and the budget: {said}");
+        assert!(
+            !said.contains("/usr/share"),
+            "the file's name, not a path across the screen: {said}"
+        );
+    }
+
+    /// The budget is the one in the architecture document. If that
+    /// number moves, this is the test that should fail.
+    #[test]
+    fn the_budget_is_twenty_five_megabytes() {
+        assert_eq!(BUDGET_BYTES, 25 * 1024 * 1024);
+    }
+
+    /// An 8K wallpaper is over the budget and must be reported; a
+    /// 1080p one is not and must not be. This is the line the warning
+    /// is drawn on.
+    #[test]
+    fn eight_k_is_over_the_budget_and_a_normal_picture_is_not() {
+        let eight_k = 7680u64 * 4320 * bitui_draw::picture::PEAK_BYTES_PER_SOURCE_PIXEL;
+        let ten_eighty = 1920u64 * 1080 * bitui_draw::picture::PEAK_BYTES_PER_SOURCE_PIXEL;
+        assert!(eight_k > BUDGET_BYTES, "8K must warn");
+        assert!(ten_eighty > BUDGET_BYTES, "even 1080p costs more than the budget");
+        // Which is the honest, uncomfortable part: decoding anything
+        // much above a megapixel costs more than the compositor is
+        // meant to occupy in total. The warning is therefore about
+        // scale, and the switch to turn it off is not optional.
+        let small = 800u64 * 600 * bitui_draw::picture::PEAK_BYTES_PER_SOURCE_PIXEL;
+        assert!(small < BUDGET_BYTES);
+    }
 
     fn painted(dark: bool) -> (Vec<u8>, i32) {
         let mut data = vec![0u8; (SIDE * SIDE * 4) as usize];

@@ -91,14 +91,29 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    pub fn new(bar_height: i32) -> Self {
+    /// `font_size` is the interface text size from the Themes page, in
+    /// the same points GTK uses, so BitUI's own text matches the
+    /// applications' rather than being the one thing on the desktop that
+    /// ignores the setting. 0 means "not set": keep the size the bar's
+    /// own height implies.
+    pub fn new(bar_height: i32, font_size: i32) -> Self {
         let bar_height = bar_height.clamp(20, 64);
         let scale = |reference: i32| (reference * bar_height + 14) / 28;
+        // 11 points is the default and must come out at the size the bar
+        // has always used, or turning nothing on would still change how
+        // the desktop looks.
+        let text = if font_size > 0 {
+            (font_size * scale(13) + 5) / 11
+        } else {
+            scale(13)
+        };
+        // Never taller than the strip it sits in.
+        let text = text.clamp(8, (bar_height - 6).max(8));
         Self {
             bar_height,
             padding: scale(8).max(3),
             edge: scale(6).max(2),
-            text: scale(13).max(8),
+            text,
             glyph: scale(15).max(8),
             radius: scale(5).max(2),
             // A Dock tile is about twice the height of the menu bar: big
@@ -341,7 +356,7 @@ mod magnification_tests {
 
     #[test]
     fn the_pointer_lands_on_the_tile_it_is_over() {
-        let metrics = Metrics::new(28);
+        let metrics = Metrics::new(28, 0);
         let dock = Rectangle::new(Point::from((100, 900)), Size::from((400, metrics.dock_height())));
         let first = Point::from((
             (dock.loc.x + metrics.dock_padding + metrics.tile / 2) as f64,
@@ -361,6 +376,41 @@ mod magnification_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::Metrics as TextMetrics;
+
+    /// The interface text size has to reach BitUI's own text.
+    ///
+    /// It used to be written to the GTK settings and nowhere else, so
+    /// every application on the desktop changed size and the desktop
+    /// itself did not — which reads as a setting that does nothing.
+    #[test]
+    fn the_interface_text_size_changes_the_bars_text() {
+        let unset = TextMetrics::new(28, 0).text;
+        let default = TextMetrics::new(28, 11).text;
+        assert_eq!(
+            default, unset,
+            "11 points is the default and must look exactly as it always \
+             did, or leaving the setting alone would still change the desktop"
+        );
+
+        let bigger = TextMetrics::new(28, 16).text;
+        let smaller = TextMetrics::new(28, 8).text;
+        assert!(bigger > default, "asking for bigger text must give bigger text");
+        assert!(smaller < default, "and asking for smaller must give smaller");
+    }
+
+    #[test]
+    fn text_never_grows_taller_than_the_bar_it_sits_in() {
+        let huge = TextMetrics::new(24, 40).text;
+        assert!(
+            huge <= 24 - 6,
+            "a 40 point request in a 24 pixel bar has to be refused, or the \
+             clock runs off the top and bottom of its own strip: got {huge}"
+        );
+        assert!(huge >= 8, "and never so small it cannot be read");
+    }
+
+
     use super::*;
 
     fn bar() -> Rectangle<i32, Logical> {
@@ -378,7 +428,7 @@ mod tests {
 
     #[test]
     fn the_left_hand_items_run_from_the_left_in_order() {
-        let metrics = Metrics::new(28);
+        let metrics = Metrics::new(28, 0);
         let placed = lay_out_bar(
             &metrics,
             bar(),
@@ -400,7 +450,7 @@ mod tests {
 
     #[test]
     fn a_docked_notch_pushes_the_bar_clear_of_it() {
-        let metrics = Metrics::new(28);
+        let metrics = Metrics::new(28, 0);
         let plain = lay_out_bar(&metrics, bar(), 0, &[Item::Mark], &[], fixed);
         let docked = lay_out_bar(&metrics, bar(), 105, &[Item::Mark], &[], fixed);
         assert_eq!(plain[0].rect.loc.x, metrics.edge);
@@ -412,7 +462,7 @@ mod tests {
 
     #[test]
     fn the_clock_sits_at_the_right_hand_edge_whatever_is_beside_it() {
-        let metrics = Metrics::new(28);
+        let metrics = Metrics::new(28, 0);
         let right = [
             Item::Status(Module::Battery),
             Item::Status(Module::Clock),
@@ -436,7 +486,7 @@ mod tests {
 
     #[test]
     fn nothing_in_the_bar_overlaps_anything_else() {
-        let metrics = Metrics::new(28);
+        let metrics = Metrics::new(28, 0);
         let placed = lay_out_bar(
             &metrics,
             bar(),
@@ -462,7 +512,7 @@ mod tests {
         // The bug this is here for: a right-hand group laid out from the
         // right edge backwards, and then dropped by the overlap check that
         // was supposed to protect it — a menu bar with no clock on it.
-        let metrics = Metrics::new(28);
+        let metrics = Metrics::new(28, 0);
         let right: Vec<Item> = Module::ORDER.into_iter().map(Item::Status).collect();
         let placed = lay_out_bar(&metrics, bar(), 0, &[Item::Mark, Item::App], &right, fixed);
         for module in Module::ORDER {
@@ -477,7 +527,7 @@ mod tests {
 
     #[test]
     fn a_bar_too_narrow_for_everything_keeps_the_readings() {
-        let metrics = Metrics::new(28);
+        let metrics = Metrics::new(28, 0);
         let narrow = Rectangle::new(Point::from((0, 0)), Size::from((240, 28)));
         let right: Vec<Item> = Module::ORDER.into_iter().map(Item::Status).collect();
         let placed = lay_out_bar(
@@ -501,7 +551,7 @@ mod tests {
 
     #[test]
     fn a_point_in_the_bar_hits_the_item_drawn_there() {
-        let metrics = Metrics::new(28);
+        let metrics = Metrics::new(28, 0);
         let placed = lay_out_bar(
             &metrics,
             bar(),
@@ -524,7 +574,7 @@ mod tests {
 
     #[test]
     fn the_dock_is_centred_and_grows_both_ways() {
-        let metrics = Metrics::new(28);
+        let metrics = Metrics::new(28, 0);
         let two = dock_rect(&metrics, screen(), 2).unwrap();
         let five = dock_rect(&metrics, screen(), 5).unwrap();
         // Within a pixel: a pill of odd width cannot sit exactly in the
@@ -549,12 +599,12 @@ mod tests {
     fn an_empty_dock_is_not_drawn_at_all() {
         // Nothing running, nothing to show: an empty pill floating at the
         // bottom of the screen is chrome for its own sake.
-        assert_eq!(dock_rect(&Metrics::new(28), screen(), 0), None);
+        assert_eq!(dock_rect(&Metrics::new(28, 0), screen(), 0), None);
     }
 
     #[test]
     fn dock_tiles_are_square_evenly_spaced_and_inside_their_pill() {
-        let metrics = Metrics::new(28);
+        let metrics = Metrics::new(28, 0);
         let dock = dock_rect(&metrics, screen(), 3).unwrap();
         let tiles = lay_out_dock(&metrics, dock, &[1u32, 2, 3]);
         assert_eq!(tiles.len(), 3);
