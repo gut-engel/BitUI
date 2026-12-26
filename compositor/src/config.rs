@@ -20,6 +20,8 @@ pub struct Config {
     pub window_controls: WindowControls,
     pub input: InputConfig,
     pub layout: Layout,
+    /// Where the wallpapers are and whether to cycle them.
+    pub wallpaper: Wallpaper,
     /// What the rest of the session's themes are.
     ///
     /// The compositor draws its own cursor and does not read a GTK
@@ -35,6 +37,48 @@ pub struct Config {
     pub outputs: Vec<OutputConfig>,
     /// Keybindings, as `"Super+Space" = "search"`.
     pub keybindings: BTreeMap<String, String>,
+}
+
+/// Where wallpapers come from, and whether to change them.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Wallpaper {
+    /// Folders to look in. Empty means the usual places —
+    /// `~/Pictures`, `~/Wallpapers`, `/usr/share/backgrounds` — so
+    /// somebody who keeps wallpapers on another drive can say so
+    /// instead of being told where their pictures live.
+    pub folders: Vec<std::path::PathBuf>,
+    /// Whether to change the wallpaper on a timer.
+    pub rotate: bool,
+    /// How often, in minutes.
+    pub interval_minutes: u32,
+    /// Whether to go round in order or jump about.
+    pub shuffle: bool,
+}
+
+impl Wallpaper {
+    /// How often to change, never faster than a minute.
+    ///
+    /// Zero in the file would otherwise mean "change every frame",
+    /// which would decode a photograph sixty times a second.
+    pub fn interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(60 * self.interval_minutes.max(1) as u64)
+    }
+
+    /// The folders to search, falling back to the usual places.
+    pub fn search(&self) -> Vec<std::path::PathBuf> {
+        let named: Vec<std::path::PathBuf> = self
+            .folders
+            .iter()
+            .filter(|folder| !folder.as_os_str().is_empty())
+            .cloned()
+            .collect();
+        if named.is_empty() {
+            bitui_draw::picture::find::default_folders()
+        } else {
+            named
+        }
+    }
 }
 
 /// Icons, cursors, styles and fonts for the rest of the session.
@@ -662,6 +706,37 @@ mod tests {
             c.window_controls.confirm_force_kill,
             "force-kill must confirm by default: it loses unsaved work"
         );
+    }
+
+    /// Every key Settings writes into `[wallpaper]`.
+    ///
+    /// Same contract as the themes table, and the same reason:
+    /// unknown fields are refused, so a key here that the
+    /// compositor has not declared would reset the person's whole
+    /// desktop to defaults.
+    #[test]
+    fn the_compositor_can_read_what_the_settings_app_writes_about_wallpapers() {
+        let written = r#"
+[wallpaper]
+folders = ["/srv/walls", "/home/someone/Pictures/Nature"]
+rotate = true
+shuffle = false
+interval_minutes = 15
+"#;
+        let config: Config = toml::from_str(written).expect("the compositor must read this");
+        assert_eq!(
+            config.wallpaper.folders,
+            vec![
+                std::path::PathBuf::from("/srv/walls"),
+                std::path::PathBuf::from("/home/someone/Pictures/Nature"),
+            ]
+        );
+        assert!(config.wallpaper.rotate);
+        assert!(!config.wallpaper.shuffle);
+        assert_eq!(config.wallpaper.interval_minutes, 15);
+        assert_eq!(config.wallpaper.interval(), std::time::Duration::from_secs(900));
+        // And the named folders are what is searched.
+        assert_eq!(config.wallpaper.search().len(), 2);
     }
 
     /// Every key Settings writes into `[themes]`.

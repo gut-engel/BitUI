@@ -344,6 +344,44 @@ fn magnifier(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
     );
 }
 
+/// A folder: a tab and a body.
+fn folder(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    let top = b.y + 4;
+    let bottom = b.y + b.side - 3;
+    // The tab, over the left third.
+    canvas.stroke_line(
+        b.x as f32 + 1.5,
+        top as f32,
+        b.x as f32 + b.side as f32 * 0.42,
+        top as f32,
+        1.3,
+        colour,
+    );
+    canvas.rounded_rect_stroke(
+        rect(b.x + 1, top + 2, b.side - 3, bottom - top - 2),
+        2,
+        Corners::ALL,
+        1.3,
+        colour,
+    );
+}
+
+/// Two arrows crossing: a jumbled order.
+fn shuffle(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    let left = b.x as f32 + 2.0;
+    let right = b.x as f32 + b.side as f32 - 2.0;
+    let top = b.y as f32 + b.side as f32 * 0.32;
+    let bottom = b.y as f32 + b.side as f32 * 0.68;
+    canvas.stroke_line(left, top, right, bottom, 1.3, colour);
+    canvas.stroke_line(left, bottom, right, top, 1.3, colour);
+    // A head on each, at the right.
+    let nib = b.side as f32 * 0.18;
+    canvas.stroke_line(right, bottom, right - nib, bottom, 1.3, colour);
+    canvas.stroke_line(right, bottom, right, bottom - nib, 1.3, colour);
+    canvas.stroke_line(right, top, right - nib, top, 1.3, colour);
+    canvas.stroke_line(right, top, right, top + nib, 1.3, colour);
+}
+
 /// Which mark goes beside a row.
 ///
 /// Grouped by what the setting *is about* rather than by what kind of
@@ -396,6 +434,12 @@ pub fn row(canvas: &mut Canvas<'_>, id: &Id, x: i32, y: i32, colour: Rgba) {
         Id::ThemeSearchText | Id::ThemeSearch | Id::ThemeResult => {
             magnifier(canvas, b, colour)
         }
+        Id::WallpaperGallery => frame(canvas, b, colour),
+        Id::WallpaperFolder(_) | Id::WallpaperFolderNew | Id::WallpaperFolderAdd => {
+            folder(canvas, b, colour)
+        }
+        Id::WallpaperRotate | Id::WallpaperInterval => repeat(canvas, b, colour),
+        Id::WallpaperShuffle => shuffle(canvas, b, colour),
         Id::Note => {}
     }
 }

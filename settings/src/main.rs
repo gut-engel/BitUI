@@ -126,12 +126,17 @@ fn main() -> anyhow::Result<()> {
         text_focus: None,
         modifiers: Modifiers::default(),
         themes: ui::ThemeState::default(),
+        thumbs: Vec::new(),
+        folder_draft: String::new(),
     };
 
     // What themes are installed, read once at startup for the same
     // reason the pictures are: walking several directories and
     // shelling out to fontconfig is not something to do per frame.
     app.rescan_themes();
+    // And the thumbnails for the gallery, from whatever folders
+    // the config names.
+    app.rescan_pictures();
 
     // Decoded before the first frame, so the Wallpaper page shows the
     // picture the moment it is opened rather than a beat later.
@@ -288,6 +293,14 @@ struct App {
     modifiers: Modifiers,
     /// What the Themes page is working with.
     themes: ui::ThemeState,
+    /// Thumbnails for the wallpaper gallery, one slot per picture.
+    ///
+    /// Decoded small and decoded once. A slot stays `None` if the
+    /// file could not be read, so a broken picture costs one empty
+    /// tile rather than a retry on every frame.
+    thumbs: Vec<Option<bitui_draw::picture::Picture>>,
+    /// The folder being typed on the Wallpaper page.
+    folder_draft: String,
 }
 
 impl App {
@@ -296,6 +309,12 @@ impl App {
     /// Returns whether the window needs repainting. Only a change the
     /// file should keep is written and sent to the compositor.
     fn handle(&mut self, hit: &ui::Hit) -> bool {
+        if let Some((dirty, save)) = self.wallpaper_hit(hit) {
+            if save {
+                self.save();
+            }
+            return dirty;
+        }
         if let Some((dirty, save)) = self.theme_hit(hit) {
             if save {
                 self.save();
@@ -309,6 +328,95 @@ impl App {
             return dirty;
         }
         self.apply(hit)
+    }
+
+    /// Decode the gallery's thumbnails.
+    ///
+    /// Tiny — a hundred-odd pixels wide — so a folder of fifty
+    /// photographs costs a few hundred kilobytes rather than a few
+    /// hundred megabytes. Done once when the list of pictures
+    /// changes, never per frame; a slot that fails stays `None` so
+    /// a picture that cannot be read is not retried sixty times a
+    /// second.
+    fn refresh_thumbs(&mut self) {
+        let cap = smithay::utils::Size::from((ui::TILE_W * 2, ui::TILE_H * 2));
+        self.thumbs = self
+            .pictures
+            .iter()
+            .map(|path| bitui_draw::picture::load(path, cap).ok())
+            .collect();
+    }
+
+    /// Look again for pictures, in whatever folders are configured.
+    fn rescan_pictures(&mut self) {
+        let folders = self.settings.wallpaper_folders.clone();
+        self.pictures = if folders.is_empty() {
+            bitui_draw::picture::find::pictures(&bitui_draw::picture::find::default_folders())
+        } else {
+            bitui_draw::picture::find::pictures(&folders)
+        };
+        self.refresh_thumbs();
+    }
+
+    /// Handle a hit that belongs to the Wallpaper page's own rows.
+    fn wallpaper_hit(&mut self, hit: &ui::Hit) -> Option<(bool, bool)> {
+        let (id, index) = match hit {
+            ui::Hit::Segment(id, index) => (id, *index),
+            _ => return None,
+        };
+        match id {
+            // A tile: cell zero is the gradient, the rest are the
+            // pictures in catalogue order.
+            ui::Id::WallpaperGallery => {
+                self.settings.wallpaper = if index == 0 {
+                    None
+                } else {
+                    self.pictures.get(index - 1).cloned()
+                };
+                self.refresh_preview();
+                Some((true, true))
+            }
+            ui::Id::WallpaperFolderNew => {
+                self.text_focus = Some(ui::Id::WallpaperFolderNew);
+                Some((true, false))
+            }
+            ui::Id::WallpaperFolderAdd => {
+                let added = self.add_wallpaper_folder();
+                Some((true, added))
+            }
+            ui::Id::WallpaperFolder(path) => {
+                let path = std::path::PathBuf::from(path);
+                self.settings.wallpaper_folders.retain(|held| *held != path);
+                self.rescan_pictures();
+                Some((true, true))
+            }
+            _ => None,
+        }
+    }
+
+    /// Add whatever folder has been typed in.
+    fn add_wallpaper_folder(&mut self) -> bool {
+        let typed = self.folder_draft.trim().to_owned();
+        if typed.is_empty() {
+            return false;
+        }
+        let expanded = match typed.strip_prefix("~/") {
+            Some(rest) => std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(rest))
+                .unwrap_or_else(|| PathBuf::from(&typed)),
+            None => PathBuf::from(&typed),
+        };
+        // Already there: adding it twice would show every picture
+        // in it twice.
+        if self.settings.wallpaper_folders.contains(&expanded) {
+            self.folder_draft.clear();
+            return false;
+        }
+        self.settings.wallpaper_folders.push(expanded);
+        self.folder_draft.clear();
+        self.text_focus = None;
+        self.rescan_pictures();
+        true
     }
 
     /// Handle a hit that belongs to the Themes page.
@@ -669,6 +777,7 @@ impl App {
             ui::Id::KeyboardVariant => (&mut self.settings.keyboard_variant, Accepts::Word, 32),
             ui::Id::ThemeInstallPath => (&mut self.themes.path, Accepts::Anything, 512),
             ui::Id::ThemeSearchText => (&mut self.themes.search, Accepts::Anything, 64),
+            ui::Id::WallpaperFolderNew => (&mut self.folder_draft, Accepts::Anything, 512),
             _ => return None,
         };
         let before = field.clone();
@@ -688,6 +797,11 @@ impl App {
                         self.search_themes();
                         self.dirty = true;
                         return Some(false);
+                    }
+                    ui::Id::WallpaperFolderNew => {
+                        let added = self.add_wallpaper_folder();
+                        self.dirty = true;
+                        return Some(added);
                     }
                     _ => {}
                 }
@@ -825,6 +939,8 @@ impl App {
             draft,
             text_focus,
             themes,
+            folder_draft,
+            width,
             ..
         } = self;
         let catalogue = ui::Catalogue {
@@ -834,6 +950,8 @@ impl App {
             draft: draft.as_ref(),
             text_focus: text_focus.clone(),
             themes,
+            gallery_width: gallery_width(*width),
+            folder_draft,
         };
         let changed = ui::apply(settings, hit, &catalogue);
         if changed {
@@ -851,6 +969,8 @@ impl App {
             draft: self.draft.as_ref(),
             text_focus: self.text_focus.clone(),
             themes: &self.themes,
+            gallery_width: gallery_width(self.width),
+            folder_draft: &self.folder_draft,
         }
     }
 
@@ -1004,6 +1124,8 @@ impl App {
             model::Theme::Dark | model::Theme::Auto
         ));
         let preview = self.preview.as_ref().map(|(_, picture)| picture);
+        let thumbs = &self.thumbs;
+        let names = gallery_names(&self.pictures);
         let pane = self.pane;
         let hovered = self.hovered.clone();
         let fonts = &mut self.fonts;
@@ -1041,6 +1163,8 @@ impl App {
                 &layout,
                 hovered.as_ref(),
                 preview,
+                thumbs,
+                &names,
             );
         }
 
@@ -1424,3 +1548,24 @@ impl ProvidesRegistryState for App {
 }
 
 smithay_client_toolkit::delegate_dispatch2!(App);
+
+/// How wide the wallpaper gallery may be in a window this wide.
+///
+/// The rows have to know before the layout runs — the number of
+/// lines of thumbnails decides the row's height — so it is worked
+/// out from the window rather than read back out of the layout.
+fn gallery_width(window: i32) -> i32 {
+    (window - ui::SIDEBAR - 2 * ui::PAD).max(ui::TILE_W)
+}
+
+/// What to write under each tile of the gallery, cell zero first.
+///
+/// Cell zero is the gradient. The rest are the pictures, named the
+/// way the stepper names them — the file's own name without its
+/// extension, which is what people recognise.
+fn gallery_names(pictures: &[PathBuf]) -> Vec<String> {
+    let mut names = Vec::with_capacity(pictures.len() + 1);
+    names.push("Gradient".to_owned());
+    names.extend(pictures.iter().map(|path| pictures::label(path)));
+    names
+}

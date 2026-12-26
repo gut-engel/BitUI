@@ -181,6 +181,16 @@ pub enum Id {
     WallpaperPreview,
     Wobbly,
     WobblyStrength,
+    // Wallpaper
+    /// The grid of pictures.
+    WallpaperGallery,
+    /// A folder to look in, by its path; and the row that adds one.
+    WallpaperFolder(String),
+    WallpaperFolderNew,
+    WallpaperFolderAdd,
+    WallpaperRotate,
+    WallpaperInterval,
+    WallpaperShuffle,
     // Themes & Fonts
     /// Whether this page manages the rest of the desktop's themes at
     /// all. Off, nothing below it is shown and nothing is written.
@@ -257,6 +267,20 @@ pub enum Control {
     /// A picture of what is currently chosen. Tall, and the painter
     /// fills it; nothing to click.
     Preview,
+    /// A grid of pictures to choose from.
+    ///
+    /// A stepper through two hundred wallpapers means clicking an
+    /// arrow two hundred times and reading filenames, which is no
+    /// way to choose a picture: you choose one by looking at it.
+    Gallery {
+        /// How many there are to show.
+        count: usize,
+        /// Which is chosen, if any. The first cell is always the
+        /// gradient, so a picture's cell is its index plus one.
+        chosen: Option<usize>,
+        /// How many rows of them to draw.
+        rows: usize,
+    },
     /// A button. `danger` colours it as something that takes away.
     Button { label: String, danger: bool },
     /// A line of text being typed.
@@ -379,6 +403,11 @@ pub struct Catalogue<'a> {
     /// What the Themes page is working with. Not settings: a list of
     /// what is installed and whatever a search last returned.
     pub themes: &'a ThemeState,
+    /// How wide the gallery may be, so the rows know how many lines
+    /// of thumbnails they need before the layout runs.
+    pub gallery_width: i32,
+    /// The folder being typed into the Wallpaper page.
+    pub folder_draft: &'a str,
 }
 
 /// What the Themes page knows at this moment.
@@ -771,12 +800,9 @@ pub fn rows(settings: &Settings, pane: Pane, catalogue: &Catalogue<'_>) -> Vec<R
         Pane::Wallpaper => {
             let count = catalogue.pictures.len();
             let chosen = catalogue.picture_index(settings.wallpaper.as_deref());
-            let name = match (&settings.wallpaper, chosen) {
-                (None, _) => "BitUI gradient".to_owned(),
-                (Some(path), Some(_)) => crate::pictures::label(path),
-                // Set, but not among the pictures that were found: say
-                // where it is rather than pretend it is not there.
-                (Some(path), None) => crate::pictures::label(path),
+            let name = match &settings.wallpaper {
+                None => "BitUI gradient".to_owned(),
+                Some(path) => crate::pictures::label(path),
             };
             let mut rows = vec![
                 Row {
@@ -789,9 +815,9 @@ pub fn rows(settings: &Settings, pane: Pane, catalogue: &Catalogue<'_>) -> Vec<R
                     id: Id::Wallpaper,
                     label: "Picture".to_owned(),
                     detail: if count == 0 {
-                        "No pictures found in Pictures or /usr/share/backgrounds.".to_owned()
+                        "No pictures found. Add a folder below.".to_owned()
                     } else {
-                        format!("{count} found in your pictures and the system's.")
+                        format!("{count} found in the folders below.")
                     },
                     control: Control::Stepper {
                         value: name,
@@ -803,6 +829,94 @@ pub fn rows(settings: &Settings, pane: Pane, catalogue: &Catalogue<'_>) -> Vec<R
                     },
                 },
             ];
+
+            // The grid. This is how a picture is actually chosen —
+            // by looking at it — and the stepper above stays because
+            // it is what a keyboard can drive.
+            if count > 0 {
+                rows.push(Row {
+                    id: Id::WallpaperGallery,
+                    label: String::new(),
+                    detail: String::new(),
+                    control: Control::Gallery {
+                        count,
+                        chosen: Some(chosen.map_or(0, |index| index + 1)),
+                        rows: tile_rows(count, catalogue.gallery_width),
+                    },
+                });
+            }
+
+            // Where to look. Empty means the usual places, and
+            // saying so is better than an empty list that looks
+            // broken.
+            rows.push(Row {
+                id: Id::Note,
+                label: "Where to look".to_owned(),
+                detail: if settings.wallpaper_folders.is_empty() {
+                    "Your Pictures and Wallpapers folders, and the system's. Add \
+                     your own below to look somewhere else instead."
+                        .to_owned()
+                } else {
+                    String::new()
+                },
+                control: Control::None,
+            });
+            for folder in &settings.wallpaper_folders {
+                rows.push(Row {
+                    id: Id::WallpaperFolder(folder.display().to_string()),
+                    label: folder.display().to_string(),
+                    detail: String::new(),
+                    control: Control::Button {
+                        label: "Remove".to_owned(),
+                        danger: true,
+                    },
+                });
+            }
+            rows.push(Row {
+                id: Id::WallpaperFolderNew,
+                label: "Add a folder".to_owned(),
+                detail: String::new(),
+                control: Control::Text {
+                    value: catalogue.folder_draft.to_owned(),
+                    placeholder: "~/Drive/Wallpapers".to_owned(),
+                    focused: catalogue.text_focus == Some(Id::WallpaperFolderNew),
+                },
+            });
+            rows.push(Row {
+                id: Id::WallpaperFolderAdd,
+                label: "Look in that folder too".to_owned(),
+                detail: String::new(),
+                control: Control::Button {
+                    label: "Add".to_owned(),
+                    danger: false,
+                },
+            });
+
+            // Changing it on a timer.
+            rows.push(Row::toggle(
+                Id::WallpaperRotate,
+                "Change the picture by itself",
+                "Picks another one from these folders every so often.",
+                settings.wallpaper_rotate,
+            ));
+            if settings.wallpaper_rotate {
+                rows.push(Row::slider(
+                    Id::WallpaperInterval,
+                    "How often",
+                    "",
+                    settings.wallpaper_interval,
+                    model::WALLPAPER_INTERVAL,
+                    " min",
+                ));
+                rows.push(Row::toggle(
+                    Id::WallpaperShuffle,
+                    "In a jumbled order",
+                    "Off, it goes through them in order. Either way the same picture \
+                     never comes round twice running.",
+                    settings.wallpaper_shuffle,
+                ));
+            }
+
             if settings.wallpaper.is_some() {
                 rows.push(Row {
                     id: Id::Wallpaper,
@@ -1227,15 +1341,41 @@ pub const SEGMENT_HEIGHT: i32 = 26;
 /// swatch, and 16:9 at the width the content area usually has.
 pub const PREVIEW_HEIGHT: i32 = 200;
 /// Each arrow of a stepper.
+/// A thumbnail in the gallery, and the gap between them.
+pub const TILE_W: i32 = 104;
+pub const TILE_H: i32 = 68;
+pub const TILE_GAP: i32 = 8;
+/// Room under a tile for its name.
+pub const TILE_LABEL: i32 = 15;
+
 pub const STEP_WIDTH: i32 = 30;
 /// The readout between them.
 pub const STEP_LABEL_WIDTH: i32 = 150;
 pub const REMOVE_WIDTH: i32 = 76;
 pub const TEXT_WIDTH: i32 = 260;
 
+/// How many thumbnails fit across a row this wide.
+///
+/// At least one, however narrow the window: a gallery of zero
+/// columns would divide by zero working out which cell a click
+/// landed in.
+pub fn tiles_across(width: i32) -> usize {
+    (((width + TILE_GAP) / (TILE_W + TILE_GAP)).max(1)) as usize
+}
+
+/// How many lines of thumbnails `count` pictures need.
+pub fn tile_rows(count: usize, width: i32) -> usize {
+    let across = tiles_across(width);
+    // One more than there are pictures: the gradient has a cell.
+    (count + 1).div_ceil(across).max(1)
+}
+
 fn row_height(row: &Row, inner_width: i32) -> i32 {
     if matches!(row.control, Control::Preview) {
         return PREVIEW_HEIGHT;
+    }
+    if let Control::Gallery { rows, .. } = row.control {
+        return 12 + rows as i32 * (TILE_H + TILE_LABEL + TILE_GAP);
     }
     let detailed = !row.detail.is_empty();
     if stacks(&row.control, inner_width) {
@@ -1336,7 +1476,7 @@ fn control_width(control: &Control) -> i32 {
         Control::Stepper { .. } => STEP_WIDTH * 2 + STEP_LABEL_WIDTH,
         Control::Text { .. } => TEXT_WIDTH,
         Control::Button { .. } => REMOVE_WIDTH,
-        Control::Preview | Control::None => 0,
+        Control::Preview | Control::Gallery { .. } | Control::None => 0,
     }
 }
 
@@ -1349,7 +1489,7 @@ fn control_width(control: &Control) -> i32 {
 /// underneath them: "Show the Dock" with "All Displays" written
 /// across it. Below a floor the two stop sharing a line.
 fn stacks(control: &Control, inner_width: i32) -> bool {
-    if matches!(control, Control::Preview | Control::None) {
+    if matches!(control, Control::Preview | Control::Gallery { .. } | Control::None) {
         return false;
     }
     control_width(control) + LABEL_GAP + MIN_LABEL_ROOM > inner_width
@@ -1509,6 +1649,26 @@ fn control_layout(
                 Vec::new(),
             )
         }
+        Control::Gallery { count, rows, .. } => {
+            let box_rect = rect(row.loc.x, row.loc.y + 6, row.size.w, (row.size.h - 12).max(1));
+            let across = tiles_across(row.size.w);
+            // One rect per cell, in reading order. The first is the
+            // gradient, so there is one more than there are
+            // pictures.
+            let cells = (count + 1).min(across * rows);
+            let mut parts = Vec::with_capacity(cells);
+            for cell in 0..cells {
+                let column = (cell % across) as i32;
+                let line = (cell / across) as i32;
+                parts.push(rect(
+                    box_rect.loc.x + column * (TILE_W + TILE_GAP),
+                    box_rect.loc.y + line * (TILE_H + TILE_LABEL + TILE_GAP),
+                    TILE_W,
+                    TILE_H + TILE_LABEL,
+                ));
+            }
+            (box_rect, parts)
+        }
         Control::Button { .. } => {
             let box_rect = rect(
                 right - REMOVE_WIDTH,
@@ -1577,6 +1737,14 @@ pub fn hit(layout: &Layout, rows: &[Row], point: Point) -> Option<Hit> {
                 }
             }
             Control::Preview => {}
+            // A tile is a choice: cell zero is the gradient and the
+            // rest are the pictures, in the order the catalogue
+            // holds them.
+            Control::Gallery { .. } => {
+                if let Some(index) = laid.segments.iter().position(|rect| contains(*rect, point)) {
+                    return Some(Hit::Segment(row.id.clone(), index));
+                }
+            }
             Control::Choice { .. } => {
                 if let Some(index) = laid.segments.iter().position(|rect| contains(*rect, point)) {
                     return Some(Hit::Segment(row.id.clone(), index));
@@ -1637,6 +1805,8 @@ pub fn apply(settings: &mut Settings, hit: &Hit, catalogue: &Catalogue<'_>) -> b
             Id::Wobbly => settings.wobbly = !settings.wobbly,
             Id::ThemeManaging => settings.theme_managing = !settings.theme_managing,
             Id::ThemeBrowse => settings.browse_online = !settings.browse_online,
+            Id::WallpaperRotate => settings.wallpaper_rotate = !settings.wallpaper_rotate,
+            Id::WallpaperShuffle => settings.wallpaper_shuffle = !settings.wallpaper_shuffle,
             Id::MouseNaturalScroll => {
                 settings.mouse_natural_scroll = !settings.mouse_natural_scroll
             }
@@ -1755,6 +1925,9 @@ pub fn apply(settings: &mut Settings, hit: &Hit, catalogue: &Catalogue<'_>) -> b
                 Id::RepeatRate => (model::REPEAT_RATE, |s, v| s.repeat_rate = v),
                 Id::ThemeCursorSize => (model::CURSOR_SIZE, |s, v| s.cursor_size = v),
                 Id::ThemeFontSize => (model::FONT_SIZE, |s, v| s.font_size = v),
+                Id::WallpaperInterval => {
+                    (model::WALLPAPER_INTERVAL, |s, v| s.wallpaper_interval = v)
+                }
                 _ => return false,
             };
             field(settings, value_at(bounds.0, bounds.1, *fraction));
@@ -1777,6 +1950,8 @@ mod tests {
             draft: None,
             text_focus: None,
             themes: &EMPTY_THEMES,
+            gallery_width: 460,
+            folder_draft: "",
         }
     }
 
@@ -1892,6 +2067,8 @@ mod tests {
             draft: None,
             text_focus: None,
             themes: state,
+            gallery_width: 460,
+            folder_draft: "",
         }
     }
 
@@ -2045,6 +2222,8 @@ mod tests {
             draft: None,
             text_focus: None,
             themes: &EMPTY_THEMES,
+            gallery_width: 460,
+            folder_draft: "",
         }
     }
 
@@ -2056,6 +2235,8 @@ mod tests {
             draft: None,
             text_focus: None,
             themes: &EMPTY_THEMES,
+            gallery_width: 460,
+            folder_draft: "",
         }
     }
 

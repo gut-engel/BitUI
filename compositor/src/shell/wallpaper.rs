@@ -56,6 +56,65 @@ pub enum Key {
 /// picture nobody can tell from the original.
 pub const MAX_PIXELS: i64 = 2560 * 1440;
 
+/// Where a running wallpaper rotation has got to.
+///
+/// Deliberately not written back to the config: the file holds the
+/// picture somebody chose, and this is what happens to be on screen.
+/// Writing each change would mean the compositor rewriting the
+/// user's config once an hour for ever, and fighting Settings for
+/// it.
+#[derive(Debug, Default)]
+pub struct Rotation {
+    /// What is up now, if the rotation has chosen anything yet.
+    showing: Option<PathBuf>,
+    /// When it last changed. `None` means it has never run, and the
+    /// first change is due immediately.
+    changed: Option<std::time::Instant>,
+    /// How many times it has moved on, which is what makes a
+    /// shuffled order differ from one run to the next.
+    pub step: u64,
+}
+
+impl Rotation {
+    pub fn showing(&self) -> Option<PathBuf> {
+        self.showing.clone()
+    }
+
+    /// Whether a change is due.
+    pub fn due(&self, now: std::time::Instant, every: std::time::Duration) -> bool {
+        match self.changed {
+            // Never run: change at once, so turning rotation on
+            // does something visible rather than nothing for an
+            // hour.
+            None => true,
+            Some(last) => now.duration_since(last) >= every,
+        }
+    }
+
+    /// Note that the clock has been looked at, without changing the
+    /// picture.
+    pub fn mark(&mut self, now: std::time::Instant) {
+        self.changed = Some(now);
+    }
+
+    /// Show `next`. Returns whether anything actually changed.
+    pub fn show(&mut self, next: PathBuf, now: std::time::Instant) -> bool {
+        self.changed = Some(now);
+        self.step = self.step.wrapping_add(1);
+        if self.showing.as_ref() == Some(&next) {
+            return false;
+        }
+        self.showing = Some(next);
+        true
+    }
+
+    /// Stop rotating. Returns whether there was anything to stop.
+    pub fn stop(&mut self) -> bool {
+        self.changed = None;
+        self.showing.take().is_some()
+    }
+}
+
 /// A stop in the vertical ramp.
 struct Ramp {
     top: Rgba,
@@ -199,6 +258,51 @@ impl crate::state::BitUiState {
         })
     }
 
+    /// Move the rotation on if it is time.
+    ///
+    /// Called once a frame, and almost always does nothing: it
+    /// compares two instants. The scan of the folders happens only
+    /// when a change is actually due, which with the default of an
+    /// hour is not often enough to be worth doing any other way.
+    pub fn rotate_wallpaper(&mut self) {
+        let settings = &self.config.wallpaper;
+        if !settings.rotate {
+            // Turned off: put the chosen picture back.
+            if self.wallpaper_rotation.stop() {
+                self.reload_wallpaper_photo();
+                self.wallpaper.invalidate();
+            }
+            return;
+        }
+        let now = std::time::Instant::now();
+        if !self.wallpaper_rotation.due(now, settings.interval()) {
+            return;
+        }
+        let folders = settings.search();
+        let all = bitui_draw::picture::find::pictures(&folders);
+        let current = self
+            .wallpaper_rotation
+            .showing()
+            .or_else(|| self.config.appearance.wallpaper.clone());
+        let step = self.wallpaper_rotation.step;
+        let Some(next) =
+            bitui_draw::picture::find::next(&all, current.as_deref(), step, settings.shuffle)
+        else {
+            // Nothing to rotate through. Try again next interval
+            // rather than every frame.
+            self.wallpaper_rotation.mark(now);
+            return;
+        };
+        if self.wallpaper_rotation.show(next, now) {
+            tracing::debug!(
+                "wallpaper rotated to {:?}",
+                self.wallpaper_rotation.showing()
+            );
+            self.reload_wallpaper_photo();
+            self.wallpaper.invalidate();
+        }
+    }
+
     /// The size of the buffer the wallpaper is painted into, and the
     /// source rectangle to take out of it for a screen of `screen`.
     ///
@@ -219,7 +323,15 @@ impl crate::state::BitUiState {
     /// Called when the configuration changes, not every frame: decoding
     /// is measured in tens of milliseconds.
     pub fn reload_wallpaper_photo(&mut self) {
-        let configured = self.config.appearance.wallpaper.clone();
+        // Whatever the rotation is showing wins over the one in the
+        // file: the file holds the picture that was chosen, and the
+        // rotation is what is on screen now. The config is never
+        // written back, so turning rotation off puts the chosen one
+        // up again.
+        let configured = self
+            .wallpaper_rotation
+            .showing()
+            .or_else(|| self.config.appearance.wallpaper.clone());
         let Some(path) = configured else {
             self.wallpaper_photo = None;
             self.wallpaper_size = None;
@@ -285,6 +397,7 @@ impl crate::state::BitUiState {
     /// Repaints only when the theme changes, which is at most once in a
     /// while and never in a steady frame.
     pub fn refresh_wallpaper(&mut self) {
+        self.rotate_wallpaper();
         let Some(key) = self.wallpaper_key() else {
             return;
         };
@@ -455,5 +568,92 @@ mod tests {
         };
         assert!(mean(true) < 0.25, "the dark desktop is too bright");
         assert!(mean(false) > 0.6, "the light desktop is too dark");
+    }
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_rotation_that_has_never_run_changes_at_once() {
+        let rotation = Rotation::default();
+        // Turning it on should do something now, not in an hour.
+        assert!(rotation.due(Instant::now(), Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn it_waits_the_whole_interval_before_changing_again() {
+        let mut rotation = Rotation::default();
+        let start = Instant::now();
+        assert!(rotation.show(PathBuf::from("/a.png"), start));
+        let every = Duration::from_secs(600);
+        assert!(!rotation.due(start, every));
+        assert!(!rotation.due(start + Duration::from_secs(599), every));
+        assert!(rotation.due(start + every, every));
+    }
+
+    #[test]
+    fn showing_the_same_picture_again_is_not_a_change() {
+        let mut rotation = Rotation::default();
+        let now = Instant::now();
+        assert!(rotation.show(PathBuf::from("/a.png"), now));
+        // The same one: the clock moves on, the screen does not, and
+        // nothing is invalidated or decoded again.
+        assert!(!rotation.show(PathBuf::from("/a.png"), now));
+        assert!(rotation.show(PathBuf::from("/b.png"), now));
+    }
+
+    #[test]
+    fn stopping_puts_the_chosen_picture_back() {
+        let mut rotation = Rotation::default();
+        assert!(!rotation.stop(), "nothing to stop before it has run");
+        rotation.show(PathBuf::from("/a.png"), Instant::now());
+        assert_eq!(rotation.showing(), Some(PathBuf::from("/a.png")));
+        assert!(rotation.stop());
+        // Nothing showing, so the config's own choice is used again.
+        assert_eq!(rotation.showing(), None);
+        assert!(!rotation.stop());
+    }
+
+    #[test]
+    fn the_step_moves_on_so_a_shuffle_does_not_repeat_itself() {
+        let mut rotation = Rotation::default();
+        let now = Instant::now();
+        let before = rotation.step;
+        rotation.show(PathBuf::from("/a.png"), now);
+        rotation.show(PathBuf::from("/b.png"), now);
+        assert_eq!(rotation.step, before + 2);
+    }
+
+    #[test]
+    fn an_interval_is_never_faster_than_a_minute() {
+        // Zero in the file would otherwise mean decoding a
+        // photograph on every frame.
+        let settings = crate::config::Wallpaper {
+            interval_minutes: 0,
+            ..Default::default()
+        };
+        assert_eq!(settings.interval(), Duration::from_secs(60));
+        let settings = crate::config::Wallpaper {
+            interval_minutes: 60,
+            ..Default::default()
+        };
+        assert_eq!(settings.interval(), Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn no_folders_means_the_usual_places_rather_than_nowhere() {
+        let settings = crate::config::Wallpaper::default();
+        assert!(!settings.search().is_empty());
+        // And an entry that is nothing but whitespace is not a
+        // folder, so a stray comma in the config does not silence
+        // the defaults.
+        let named = crate::config::Wallpaper {
+            folders: vec![PathBuf::from(""), PathBuf::from("/srv/walls")],
+            ..Default::default()
+        };
+        assert_eq!(named.search(), vec![PathBuf::from("/srv/walls")]);
     }
 }

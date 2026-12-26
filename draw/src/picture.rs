@@ -402,3 +402,234 @@ mod tests {
         assert!(Picture::from_rgba(10, 10, &[0, 0, 0, 0]).is_none());
     }
 }
+
+/// Finding pictures on the disk.
+///
+/// Here rather than in each program that needs it because the list
+/// of extensions has to match what this module can actually decode.
+/// Settings used to keep its own copy with a comment asking whoever
+/// changed one to remember the other, which is the kind of thing
+/// nobody remembers.
+pub mod find {
+    use std::path::{Path, PathBuf};
+
+    /// What the decoder can open. In step with the `image` features
+    /// in this crate's manifest.
+    pub const EXTENSIONS: &[&str] =
+        &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif"];
+
+    /// How deep to look. Pictures sit one or two levels down
+    /// (`Wallpapers/Nature/x.jpg`); walking a whole home directory
+    /// would be slow and is not what anyone means.
+    pub const MAX_DEPTH: usize = 2;
+
+    /// At most this many, so a folder of ten thousand photographs
+    /// does not turn the picker into a marathon or startup into a
+    /// pause.
+    pub const MAX_PICTURES: usize = 400;
+
+    /// Whether this is a file the decoder could open.
+    pub fn is_picture(path: &Path) -> bool {
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                let lower = extension.to_ascii_lowercase();
+                EXTENSIONS.contains(&lower.as_str())
+            })
+    }
+
+    /// The places to look when nobody has said where.
+    pub fn default_folders() -> Vec<PathBuf> {
+        let mut places = Vec::new();
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            places.push(home.join("Pictures/Wallpapers"));
+            places.push(home.join("Pictures"));
+            places.push(home.join("Wallpapers"));
+        }
+        places.push(PathBuf::from("/usr/share/backgrounds"));
+        places.push(PathBuf::from("/usr/share/wallpapers"));
+        places
+    }
+
+    /// Every picture in `folders`, sorted, without repeats.
+    ///
+    /// A folder that is not there is skipped rather than reported:
+    /// the default list names places that often do not exist, and a
+    /// configured one may be on a drive that is not plugged in.
+    pub fn pictures(folders: &[PathBuf]) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for folder in folders {
+            collect(folder, 0, &mut found);
+            if found.len() >= MAX_PICTURES {
+                break;
+            }
+        }
+        found.sort();
+        found.dedup();
+        found.truncate(MAX_PICTURES);
+        found
+    }
+
+    fn collect(directory: &Path, depth: usize, found: &mut Vec<PathBuf>) {
+        if depth > MAX_DEPTH || found.len() >= MAX_PICTURES {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return;
+        };
+        let mut nested = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else { continue };
+            // Not following links: a link back to a parent would
+            // walk for ever, and the depth limit alone does not
+            // stop it being slow.
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                nested.push(path);
+            } else if is_picture(&path) {
+                found.push(path);
+            }
+        }
+        nested.sort();
+        for directory in nested {
+            collect(&directory, depth + 1, found);
+            if found.len() >= MAX_PICTURES {
+                return;
+            }
+        }
+    }
+
+    /// Which picture comes after `current` in `all`.
+    ///
+    /// Pure, so the rotation can be tested without waiting an hour.
+    /// Shuffling is deterministic from `step`: a real random source
+    /// would make the sequence untestable, and what matters is that
+    /// consecutive pictures differ, not that the order is
+    /// unguessable.
+    pub fn next(all: &[PathBuf], current: Option<&Path>, step: u64, shuffle: bool) -> Option<PathBuf> {
+        if all.is_empty() {
+            return None;
+        }
+        if all.len() == 1 {
+            return Some(all[0].clone());
+        }
+        let at = current.and_then(|current| all.iter().position(|path| path == current));
+        if !shuffle {
+            let next = at.map(|at| (at + 1) % all.len()).unwrap_or(0);
+            return Some(all[next].clone());
+        }
+        // A stride coprime with the length visits every picture
+        // before repeating any, which a random pick does not: with
+        // twenty wallpapers, random gives you the same one twice in
+        // a row about once every twenty changes.
+        let mut stride = 1 + (step.wrapping_mul(2_654_435_761) % (all.len() as u64 - 1));
+        while gcd(stride, all.len() as u64) != 1 {
+            stride += 1;
+        }
+        let from = at.unwrap_or(0) as u64;
+        let next = ((from + stride) % all.len() as u64) as usize;
+        Some(all[next].clone())
+    }
+
+    fn gcd(a: u64, b: u64) -> u64 {
+        if b == 0 {
+            a
+        } else {
+            gcd(b, a % b)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn paths(names: &[&str]) -> Vec<PathBuf> {
+            names.iter().map(PathBuf::from).collect()
+        }
+
+        #[test]
+        fn only_what_the_decoder_can_open_counts_as_a_picture() {
+            for name in ["a.png", "a.JPG", "a.jpeg", "a.webp", "a.gif", "a.TIFF"] {
+                assert!(is_picture(Path::new(name)), "{name}");
+            }
+            for name in ["a.svg", "a.mp4", "a.txt", "a", "a.png.txt"] {
+                assert!(!is_picture(Path::new(name)), "{name}");
+            }
+        }
+
+        #[test]
+        fn going_in_order_wraps_round_the_end() {
+            let all = paths(&["/a.png", "/b.png", "/c.png"]);
+            assert_eq!(next(&all, Some(Path::new("/a.png")), 0, false).unwrap(), Path::new("/b.png"));
+            assert_eq!(next(&all, Some(Path::new("/c.png")), 0, false).unwrap(), Path::new("/a.png"));
+            // One that is not in the list starts from the beginning.
+            assert_eq!(next(&all, Some(Path::new("/z.png")), 0, false).unwrap(), Path::new("/a.png"));
+            assert_eq!(next(&all, None, 0, false).unwrap(), Path::new("/a.png"));
+        }
+
+        #[test]
+        fn shuffling_never_gives_the_same_picture_twice_running() {
+            let all = paths(&["/a.png", "/b.png", "/c.png", "/d.png", "/e.png"]);
+            let mut current = all[0].clone();
+            for step in 0..200 {
+                let next = next(&all, Some(&current), step, true).expect("a picture");
+                assert_ne!(next, current, "the same picture came round twice at step {step}");
+                current = next;
+            }
+        }
+
+        #[test]
+        fn shuffling_reaches_every_picture_before_repeating_one() {
+            let all = paths(&["/a.png", "/b.png", "/c.png", "/d.png", "/e.png", "/f.png"]);
+            let mut current = all[0].clone();
+            let mut seen = vec![current.clone()];
+            for _ in 1..all.len() {
+                current = next(&all, Some(&current), 7, true).expect("a picture");
+                assert!(!seen.contains(&current), "{current:?} came round early: {seen:?}");
+                seen.push(current.clone());
+            }
+            assert_eq!(seen.len(), all.len());
+        }
+
+        #[test]
+        fn a_single_picture_or_none_at_all_is_not_a_crash() {
+            assert_eq!(next(&[], None, 0, true), None);
+            let one = paths(&["/a.png"]);
+            assert_eq!(next(&one, Some(Path::new("/a.png")), 3, true).unwrap(), Path::new("/a.png"));
+        }
+
+        #[test]
+        fn pictures_are_found_in_order_without_repeats() {
+            let root = std::env::temp_dir().join(format!("bitui-find-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("one/nested")).unwrap();
+            std::fs::create_dir_all(root.join("two")).unwrap();
+            for (at, name) in [
+                ("one", "b.png"),
+                ("one", "a.jpg"),
+                ("one", "notes.txt"),
+                ("one/nested", "c.png"),
+                ("two", "d.webp"),
+            ] {
+                std::fs::write(root.join(at).join(name), b"x").unwrap();
+            }
+            // The same folder twice: the result must not repeat.
+            let folders = vec![root.join("one"), root.join("two"), root.join("one")];
+            let found = pictures(&folders);
+            let names: Vec<String> = found
+                .iter()
+                .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(names, ["a.jpg", "b.png", "c.png", "d.webp"]);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn a_folder_that_is_not_there_is_skipped_rather_than_fatal() {
+            assert!(pictures(&paths(&["/no/such/place"])).is_empty());
+        }
+    }
+}

@@ -139,6 +139,13 @@ pub fn paint(
     hovered: Option<&ui::Hit>,
     // The chosen picture, already decoded, for the Wallpaper page.
     preview: Option<&Picture>,
+    // Thumbnails for the gallery, one slot per picture in the
+    // catalogue. A slot is `None` while it is still being decoded
+    // or if the file could not be read, and the tile shows a
+    // placeholder rather than a hole.
+    thumbs: &[Option<Picture>],
+    // What to write under each tile, cell zero first.
+    gallery_names: &[String],
 ) {
     let width = canvas.width();
     let height = canvas.height();
@@ -155,7 +162,9 @@ pub fn paint(
     // The heading sits over the content and the content scrolls under it,
     // so it is drawn after the rows would be clipped — which is why the
     // rows are drawn first and the heading's band is repainted over them.
-    paint_rows(canvas, fonts, palette, rows, layout, hovered, preview);
+    paint_rows(
+        canvas, fonts, palette, rows, layout, hovered, preview, thumbs, gallery_names,
+    );
 
     canvas.fill_rect(
         rect(ui::SIDEBAR + 1, 0, width - ui::SIDEBAR - 1, ui::HEADING),
@@ -239,6 +248,8 @@ fn paint_rows(
     layout: &Layout,
     hovered: Option<&ui::Hit>,
     preview: Option<&Picture>,
+    thumbs: &[Option<Picture>],
+    gallery_names: &[String],
 ) {
     for (row, laid) in rows.iter().zip(&layout.rows) {
         let bounds = laid.row;
@@ -364,6 +375,17 @@ fn paint_rows(
                 matches!(hovered, Some(ui::Hit::Segment(id, _)) if *id == row.id),
             ),
             Control::Preview => paint_preview(canvas, fonts, palette, laid.control, preview),
+            Control::Gallery { chosen, .. } => paint_gallery(
+                canvas,
+                fonts,
+                palette,
+                laid,
+                *chosen,
+                thumbs,
+                gallery_names,
+                hovered,
+                &row.id,
+            ),
             Control::Button { label, danger } => paint_button(
                 canvas,
                 fonts,
@@ -582,6 +604,80 @@ fn paint_stepper(
 }
 
 /// The chosen picture, or a word saying there is none.
+/// The grid of wallpapers.
+///
+/// Cell zero is always BitUI's own gradient: "no picture" is a
+/// choice somebody makes on purpose, and it deserves a tile like
+/// the rest rather than being the absence of one.
+#[allow(clippy::too_many_arguments)]
+fn paint_gallery(
+    canvas: &mut Canvas<'_>,
+    fonts: &mut Fonts,
+    palette: &Palette,
+    laid: &ui::RowLayout,
+    chosen: Option<usize>,
+    thumbs: &[Option<Picture>],
+    names: &[String],
+    hovered: Option<&ui::Hit>,
+    id: &ui::Id,
+) {
+    let hovered_cell = match hovered {
+        Some(ui::Hit::Segment(other, index)) if other == id => Some(*index),
+        _ => None,
+    };
+    for (cell, tile) in laid.segments.iter().enumerate() {
+        let picture = rect(tile.loc.x, tile.loc.y, tile.size.w, ui::TILE_H);
+        let is_chosen = chosen == Some(cell);
+
+        if cell == 0 {
+            canvas.rounded_rect_with(picture, 7, Corners::ALL, |_, y| {
+                let down = y as f32 / picture.size.h.max(1) as f32;
+                palette.preview_top.mix(palette.preview_bottom, down)
+            });
+        } else {
+            match thumbs.get(cell - 1).and_then(|slot| slot.as_ref()) {
+                Some(thumb) => {
+                    let source = picture::cover_source(
+                        Size::from((thumb.width, thumb.height)),
+                        picture.size,
+                    );
+                    picture::draw(canvas, thumb, source, picture);
+                }
+                // Not decoded yet, or not readable. A filled tile
+                // keeps the grid's shape while the rest arrive.
+                None => canvas.rounded_rect_with(picture, 7, Corners::ALL, |_, _| palette.groove),
+            }
+        }
+
+        // The chosen one gets a ring, and whatever is under the
+        // pointer gets a fainter one, so a click is aimed rather
+        // than guessed.
+        if is_chosen {
+            canvas.rounded_rect_stroke(picture, 7, Corners::ALL, 2.5, palette.accent);
+        } else if hovered_cell == Some(cell) {
+            canvas.rounded_rect_stroke(picture, 7, Corners::ALL, 1.5, palette.dim);
+        } else {
+            canvas.rounded_rect_stroke(picture, 7, Corners::ALL, 1.0, palette.divider);
+        }
+
+        // Its name under it, cut to the tile rather than running
+        // into the one beside it.
+        let name = match names.get(cell) {
+            Some(name) => fit(&mut fonts.regular, name, DETAIL, tile.size.w),
+            None => continue,
+        };
+        let width = fonts.regular.measure(&name, DETAIL);
+        fonts.regular.draw(
+            canvas,
+            tile.loc.x + (tile.size.w - width) / 2,
+            picture.loc.y + picture.size.h + ui::TILE_LABEL - 3,
+            &name,
+            DETAIL,
+            if is_chosen { palette.text } else { palette.dim },
+        );
+    }
+}
+
 fn paint_preview(
     canvas: &mut Canvas<'_>,
     fonts: &mut Fonts,
@@ -757,6 +853,8 @@ mod tests {
             draft: None,
             text_focus: None,
             themes: &EMPTY_THEMES,
+            gallery_width: 460,
+            folder_draft: "",
         }
     }
 
@@ -768,6 +866,8 @@ mod tests {
             draft: None,
             text_focus: None,
             themes: &EMPTY_THEMES,
+            gallery_width: 460,
+            folder_draft: "",
         }
     }
 
@@ -815,6 +915,8 @@ mod tests {
                     draft: None,
             text_focus: None,
             themes: &EMPTY_THEMES,
+            gallery_width: 460,
+            folder_draft: "",
         };
                 let rows = rows(&settings, pane, &catalogue);
                 let layout = layout(ui_size(w, h), &rows, 0);
@@ -829,6 +931,8 @@ mod tests {
                     &layout,
                     None,
                     None,
+                    &[],
+                    &[],
                 );
                 let shade = if dark { "dark" } else { "light" };
                 bitui_draw::canvas::dump_reference_image(
@@ -855,6 +959,8 @@ mod tests {
                 draft: None,
                 text_focus: None,
                 themes: &crowded,
+                gallery_width: 460,
+                folder_draft: "",
             };
             let rows = rows(&browsing, Pane::Themes, &catalogue);
             let tall = 900;
@@ -870,6 +976,8 @@ mod tests {
                 &layout,
                 None,
                 None,
+            &[],
+            &[],
             );
             let shade = if dark { "dark" } else { "light" };
             bitui_draw::canvas::dump_reference_image(
@@ -927,6 +1035,8 @@ mod tests {
             draft: None,
             text_focus: None,
             themes: &EMPTY_THEMES,
+            gallery_width: 460,
+            folder_draft: "",
         };
         for pane in Pane::ALL {
             cases.push((pane, ui::rows(&settings, pane, &catalogue)));
@@ -953,6 +1063,8 @@ mod tests {
                 draft: None,
                 text_focus: None,
                 themes: &state,
+                gallery_width: 460,
+                folder_draft: "",
             };
             cases.push((
                 Pane::Themes,
@@ -974,6 +1086,8 @@ mod tests {
             &layout,
             None,
             None,
+        &[],
+        &[],
         );
 
         for laid in &layout.rows {
@@ -1066,6 +1180,8 @@ mod tests {
             &layout,
             None,
             None,
+        &[],
+        &[],
         );
         for y in (0..h).step_by(13) {
             for x in (0..w).step_by(17) {
@@ -1142,6 +1258,8 @@ mod tests {
                     &layout,
                                         None,
                                         None,
+                    &[],
+                    &[],
                 );
             }
         }

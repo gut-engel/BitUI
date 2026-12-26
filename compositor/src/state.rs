@@ -269,6 +269,8 @@ pub struct BitUiState {
     /// Which picture is in the buffer: the path and a number that
     /// changes when the file does.
     pub wallpaper_chosen: Option<(std::path::PathBuf, u64)>,
+    /// Where the rotation has got to, when one is running.
+    pub wallpaper_rotation: crate::shell::wallpaper::Rotation,
     /// What the client under the pointer last asked for: a named shape, its
     /// own surface of pixels, or nothing at all. See `SeatHandler::cursor_image`.
     pub cursor_status: CursorImageStatus,
@@ -441,6 +443,7 @@ impl BitUiState {
             wallpaper_photo: None,
             wallpaper_size: None,
             wallpaper_chosen: None,
+            wallpaper_rotation: Default::default(),
             cursor_status: CursorImageStatus::default_named(),
             frame_cursor: None,
             edge_sampler: crate::backend::edge::EdgeSampler::new(),

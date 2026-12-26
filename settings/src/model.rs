@@ -327,6 +327,17 @@ pub struct Settings {
     /// so it is a number rather than a taste.
     pub wobbly_strength: i32,
 
+    // --- wallpapers, from `[wallpaper]` ---
+    /// Folders to look in for wallpapers. Empty means the usual
+    /// places.
+    pub wallpaper_folders: Vec<PathBuf>,
+    /// Change the wallpaper on a timer.
+    pub wallpaper_rotate: bool,
+    /// How often, in minutes.
+    pub wallpaper_interval: i32,
+    /// Jump about rather than going round in order.
+    pub wallpaper_shuffle: bool,
+
     // --- the rest of the desktop's themes, from `[themes]` ---
     /// Whether BitUI manages icons, cursors, styles and fonts at all.
     ///
@@ -416,6 +427,10 @@ impl Default for Settings {
             wallpaper: None,
             wobbly: false,
             wobbly_strength: 55,
+            wallpaper_folders: Vec::new(),
+            wallpaper_rotate: false,
+            wallpaper_interval: 60,
+            wallpaper_shuffle: true,
             theme_managing: true,
             icon_theme: String::new(),
             cursor_theme: String::new(),
@@ -463,6 +478,9 @@ pub const CURSOR_HEIGHT: (i32, i32) = (12, 48);
 /// counts it. 24 is the usual default and 48 is as large as most
 /// cursor themes actually draw.
 pub const CURSOR_SIZE: (i32, i32) = (16, 64);
+/// How often the wallpaper changes, in minutes: five minutes to a
+/// day.
+pub const WALLPAPER_INTERVAL: (i32, i32) = (5, 1440);
 /// The interface font size, in points.
 pub const FONT_SIZE: (i32, i32) = (7, 20);
 /// Scales BitUI offers. Fractional ones are legal in the file; these are the
@@ -578,6 +596,28 @@ impl Settings {
             .and_then(BtBackend::parse)
         {
             settings.bluetooth_backend = backend;
+        }
+
+        // Wallpapers, from `[wallpaper]`.
+        if let Some(paper) = document.get("wallpaper").and_then(|item| item.as_table_like()) {
+            if let Some(folders) = paper.get("folders").and_then(|v| v.as_array()) {
+                settings.wallpaper_folders = folders
+                    .iter()
+                    .filter_map(|entry| entry.as_str())
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(PathBuf::from)
+                    .collect();
+            }
+            if let Some(value) = paper.get("rotate").and_then(|v| v.as_bool()) {
+                settings.wallpaper_rotate = value;
+            }
+            if let Some(value) = paper.get("shuffle").and_then(|v| v.as_bool()) {
+                settings.wallpaper_shuffle = value;
+            }
+            if let Some(value) = paper.get("interval_minutes").and_then(|v| v.as_integer()) {
+                settings.wallpaper_interval = clamp(value as i32, WALLPAPER_INTERVAL);
+            }
         }
 
         // The rest of the desktop's themes, from `[themes]`.
@@ -808,6 +848,19 @@ impl Settings {
         }
 
         {
+            let paper = table(document, "wallpaper");
+            let mut folders = toml_edit::Array::new();
+            for folder in &self.wallpaper_folders {
+                folders.push(folder.display().to_string());
+            }
+            paper["folders"] = value(folders);
+            paper["rotate"] = value(self.wallpaper_rotate);
+            paper["shuffle"] = value(self.wallpaper_shuffle);
+            paper["interval_minutes"] =
+                value(clamp(self.wallpaper_interval, WALLPAPER_INTERVAL) as i64);
+        }
+
+        {
             let themes = table(document, "themes");
             themes["manage"] = value(self.theme_managing);
             themes["browse_online"] = value(self.browse_online);
@@ -953,6 +1006,22 @@ impl fmt::Display for Theme {
 #[cfg(test)]
 mod tests {
 
+    /// Exactly the keys the compositor is prepared to read in
+    /// `[wallpaper]`. Its twin is
+    /// `the_compositor_can_read_what_the_settings_app_writes_about_wallpapers`.
+    #[test]
+    fn the_wallpaper_table_holds_only_what_the_compositor_declares() {
+        let mut document = toml_edit::DocumentMut::new();
+        Settings::default().write_into(&mut document);
+        let table = document
+            .get("wallpaper")
+            .and_then(|item| item.as_table_like())
+            .expect("a [wallpaper] table");
+        let mut written: Vec<&str> = table.iter().map(|(key, _)| key).collect();
+        written.sort_unstable();
+        assert_eq!(written, ["folders", "interval_minutes", "rotate", "shuffle"]);
+    }
+
     /// Exactly the keys the compositor is prepared to read.
     ///
     /// The compositor's `Config` denies unknown fields: a key
@@ -1030,6 +1099,10 @@ mod tests {
             wallpaper: Some(PathBuf::from("/tmp/a picture.png")),
             wobbly: true,
             wobbly_strength: 30,
+            wallpaper_folders: vec![PathBuf::from("/tmp/wallpapers")],
+            wallpaper_rotate: true,
+            wallpaper_interval: 15,
+            wallpaper_shuffle: false,
             // Every one set to something other than its default, so
             // the round trip actually proves it survives the file.
             theme_managing: false,
