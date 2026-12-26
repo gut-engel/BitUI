@@ -18,6 +18,14 @@ ASSUME_YES=0
 SKIP_TESTS=0
 NO_BUILD=0
 START_GREETER=0
+NO_WALLPAPERS=0
+
+# Where the 8K wallpapers are fetched from. They are not in the
+# repository: losslessly compressed they still come to 597 MB, which in
+# git history would be 597 MB on every clone, for ever. They are release
+# assets instead, and the installer brings them down.
+WALLPAPER_BASE_URL="${BITUI_WALLPAPER_BASE_URL:-https://github.com/gut-engel/BitUI/releases/download/wallpapers-v1}"
+WALLPAPER_DIR=/usr/share/backgrounds/bitui
 
 BINARIES=(bitui-compositor bitui-settings bitui-terminal bitui-files bitui-greeter)
 
@@ -43,6 +51,9 @@ Usage: scripts/install.sh [options]
                  of building. For packagers, and for testing an install
                  on a machine with no Rust toolchain. Implies
                  --skip-tests, since there is nothing fresh to test.
+  --no-wallpapers
+                 skip the 8K wallpapers. The desktop falls back to its
+                 own gradient, which costs nothing and always works.
   --start        with --greeter, start the login manager now. This ends
                  your current graphical session.
   --yes          do not ask for confirmation.
@@ -50,6 +61,9 @@ Usage: scripts/install.sh [options]
 
 Environment:
   PREFIX         same as --prefix.
+  BITUI_WALLPAPER_BASE_URL
+                 where to fetch the wallpapers from, for a mirror or a
+                 local directory (a file:// URL works).
 USAGE
 }
 
@@ -60,6 +74,7 @@ while [[ $# -gt 0 ]]; do
     --prefix) PREFIX="$2"; shift ;;
     --skip-tests) SKIP_TESTS=1 ;;
     --no-build) NO_BUILD=1; SKIP_TESTS=1 ;;
+    --no-wallpapers) NO_WALLPAPERS=1 ;;
     --start) START_GREETER=1 ;;
     --yes|-y) ASSUME_YES=1 ;;
     --help|-h) usage; exit 0 ;;
@@ -294,6 +309,16 @@ if [[ -z $(find "${font_dirs[@]}" \
   warn "no font is installed; BitUI draws its own text and needs one"
 fi
 
+# Needed only to unpack the wallpapers, which are optional, so this is
+# a warning and never a refusal: say it here rather than after a long
+# build, when it is too late to be useful.
+if (( ! NO_WALLPAPERS )) && [[ ! -d assets/wallpapers ]] \
+   && ! command -v djxl >/dev/null 2>&1; then
+  missing_pkgs+=(libjxl)
+  warn "djxl is not installed; without it the wallpapers cannot be unpacked"
+  warn "(the desktop works without them, or pass --no-wallpapers)"
+fi
+
 if (( ! NO_BUILD )) && ! command -v cargo >/dev/null; then
   missing_pkgs+=(rust)
   warn "cargo is not installed; BitUI is written in Rust"
@@ -407,7 +432,47 @@ fi
 # is not there: a source checkout that has not rendered them should
 # still install a working desktop, and the compositor falls back to its
 # painted gradient when it finds no picture.
-if [[ -d assets/wallpapers ]]; then
+# Fetch one wallpaper: resume a part-finished download, retry a few
+# times, and check what arrived against the manifest before trusting
+# it. A wallpaper is decoration, so every failure here is a warning and
+# never the end of the install.
+fetch_wallpaper() {
+  local asset=$1 want=$2 bytes=$3 dest=$4 attempt
+  local tmp="$WALLCACHE/$asset"
+
+  # Already here and intact, from a previous run or a part-done install.
+  if [[ -f $tmp ]] && [[ $(sha256sum "$tmp" | cut -d' ' -f1) == "$want" ]]; then
+    return 0
+  fi
+
+  for attempt in 1 2 3; do
+    # -C - resumes rather than starting the 100 MB again.
+    if curl -fL --retry 3 --retry-delay 2 --retry-connrefused \
+            -C - -o "$tmp" "$WALLPAPER_BASE_URL/$asset" 2>/dev/null; then
+      :
+    elif curl -fL --retry 3 --retry-delay 2 --retry-connrefused \
+              -o "$tmp" "$WALLPAPER_BASE_URL/$asset" 2>/dev/null; then
+      # A server that will not resume: take it from the top once.
+      :
+    else
+      sleep $(( attempt * 2 ))
+      continue
+    fi
+    if [[ $(sha256sum "$tmp" | cut -d' ' -f1) == "$want" ]]; then
+      return 0
+    fi
+    # Corrupt or truncated: a resume would only extend the damage.
+    warn "$asset did not match its checksum; fetching it again"
+    rm -f "$tmp"
+  done
+  return 1
+}
+
+if (( NO_WALLPAPERS )); then
+  note "skipping the wallpapers; the desktop will use its gradient"
+elif [[ -d assets/wallpapers ]]; then
+  # A source checkout that has rendered them: install what is here and
+  # download nothing.
   run_root install -d "$WALLDIR"
   shopt -s nullglob
   walls=(assets/wallpapers/*.png assets/wallpapers/*.jpg)
@@ -426,8 +491,48 @@ if [[ -d assets/wallpapers ]]; then
   fi
   total=$(du -sh assets/wallpapers 2>/dev/null | cut -f1)
   note "wallpapers installed ($total)"
+elif [[ -f data/wallpapers.manifest ]] && command -v curl >/dev/null 2>&1; then
+  if ! command -v djxl >/dev/null 2>&1; then
+    warn "djxl is missing, so the wallpapers cannot be unpacked."
+    warn "install the libjxl package and re-run, or pass --no-wallpapers."
+  else
+    # Cached outside the install tree so a re-run after a dropped
+    # connection picks up where it left off.
+    WALLCACHE="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/bitui/wallpapers"
+    mkdir -p "$WALLCACHE" 2>/dev/null || WALLCACHE=$(mktemp -d)
+    run_root install -d "$WALLDIR"
+    got=0
+    missed=0
+    while read -r asset want bytes rel; do
+      [[ -z ${asset:-} || $asset == \#* ]] && continue
+      human=$(( bytes / 1048576 ))
+      note "fetching $rel (${human} MB)"
+      if ! fetch_wallpaper "$asset" "$want" "$bytes" "$rel"; then
+        warn "could not fetch $rel; skipping it"
+        missed=$(( missed + 1 ))
+        continue
+      fi
+      # Lossless: the pixels that come out are the pixels that went in.
+      if ! djxl "$WALLCACHE/$asset" "$WALLCACHE/${asset%.jxl}.png" >/dev/null 2>&1; then
+        warn "could not unpack $rel; skipping it"
+        missed=$(( missed + 1 ))
+        continue
+      fi
+      run_root install -d "$WALLDIR/$(dirname "$rel")"
+      run_root install -m 0644 "$WALLCACHE/${asset%.jxl}.png" "$WALLDIR/$rel"
+      rm -f "$WALLCACHE/${asset%.jxl}.png"
+      got=$(( got + 1 ))
+    done < data/wallpapers.manifest
+    if (( got )); then
+      note "$got wallpapers installed"
+    fi
+    if (( missed )); then
+      warn "$missed could not be installed. The desktop works without them;"
+      warn "re-run the installer to try again, or pass --no-wallpapers."
+    fi
+  fi
 else
-  note "no assets/wallpapers to install; the desktop will use its gradient"
+  note "no wallpapers to install; the desktop will use its gradient"
 fi
 
 say "Installed"

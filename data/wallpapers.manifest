@@ -1,0 +1,13 @@
+# BitUI wallpapers, losslessly compressed. One line per picture:
+#   <release asset> <sha256 of the asset> <bytes> <path under the wallpaper directory>
+# Regenerate with tools/wallpapers/pack.sh. Do not edit by hand.
+homage__sunrise-forest.jxl f3a4fe81c06bcf7e596c5b3974990ec09c327afe6972163328803a22c1cca150 11505011 homage/sunrise-forest.png
+homage__sunrise-grove.jxl cd0922ebf150ff0c6906a02bf09586e0302f55ad0a0689b83c439ecea960b6e1 106611773 homage/sunrise-grove.png
+landscape-moor.jxl 9d0639d38ac6ffdcaf6796d87d46e9fcf43ec6e2cdffa38f9e463d131cdcbbd3 55940158 landscape-moor.png
+landscape-pinefog.jxl 60e41e79c2d81674ab0c1e09caa808e58a220a3d8f509573d76b153698585fdb 67571569 landscape-pinefog.png
+landscape-valleymist.jxl f8a311a14e50af5529b68daad03394658d05797f937f0f0c10a49e560d595e05 62319082 landscape-valleymist.png
+paper-strata.jxl f4180d47149e9cfe4df5255070fefbc31071272dab748169499e3670a43be95b 59231389 paper-strata.png
+still-aperture.jxl bb0a2c93e059b648ec9415a428010940d489f085a171f6e61ba70a416dc20f2a 56414323 still-aperture.png
+sunset-hazefield.jxl ceacb5f82731a90bf74a9066deeadfcc94785acbe21c198a15e8ff1f7eddf90b 64386666 sunset-hazefield.png
+sunset-ridgelines.jxl 15915c8f35e45915428e51943fc1e9624dc6106a366b03b3860d03a0d9466b5c 64864215 sunset-ridgelines.png
+sunset-tideline.jxl 99d4af401cc3412367eca01833ecbb2b452f95d99167b2f8d00226c965d49cbf 76122355 sunset-tideline.png

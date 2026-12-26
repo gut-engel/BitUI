@@ -27,3 +27,12 @@ packaging/arch/*.pkg.tar.*
 # Python bytecode from the wallpaper generator
 __pycache__/
 *.pyc
+
+# Build output: the losslessly compressed wallpapers for a release.
+dist/
+
+# The 8K wallpapers themselves. 1.2 GB as PNG and 597 MB compressed,
+# which in git history would land on every clone for ever. They are
+# release assets instead; data/wallpapers.manifest says where, and
+# tools/wallpapers/pack.sh rebuilds them.
+/assets/
