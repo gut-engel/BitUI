@@ -271,7 +271,13 @@ done
 # script runs under `set -o pipefail` and grep leaving early makes
 # find a failure, which reported "no font" on a machine with
 # plenty.
-if [[ -z $(find /usr/share/fonts /usr/local/share/fonts "$HOME/.local/share/fonts" \
+# ${HOME:-} because HOME is genuinely not always set: under `set -u`
+# this aborted the whole dependency check when run from cloud-init,
+# and the greeter user's HOME is unset too. An empty path is dropped
+# rather than passed to find as "".
+font_dirs=(/usr/share/fonts /usr/local/share/fonts)
+[[ -n ${HOME:-} ]] && font_dirs+=("$HOME/.local/share/fonts")
+if [[ -z $(find "${font_dirs[@]}" \
   \( -name '*.ttf' -o -name '*.otf' -o -name '*.ttc' \) -print -quit 2>/dev/null) ]]; then
   missing_pkgs+=(ttf-dejavu)
   warn "no font is installed; BitUI draws its own text and needs one"

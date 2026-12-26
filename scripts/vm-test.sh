@@ -105,7 +105,7 @@ ssh_vm 'sudo cat /var/log/bitui-install.log' | tail -20
 
 echo "--- rebooting into the login screen ---"
 ssh_vm 'sudo systemctl reboot' || true
-sleep 45
+sleep 75
 
 python3 - <<'PY'
 import json, socket

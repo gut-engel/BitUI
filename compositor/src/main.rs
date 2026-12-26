@@ -33,6 +33,10 @@ use smithay::wayland::socket::ListeningSocketSource;
 use crate::state::{BitUiState, ClientState};
 
 fn main() -> Result<()> {
+    // Known before the logger exists, because it decides how loud the
+    // logger is.
+    let greeter = std::env::args().any(|arg| arg == "--greeter");
+
     // Smithay logs the full GL and EGL extension lists at info, which is
     // hundreds of lines of noise on every start, so those modules are turned
     // down by default. `BITUI_LOG` overrides the whole filter.
@@ -41,10 +45,23 @@ smithay::backend::renderer::gles=warn,\
 smithay::backend::egl=warn,\
 smithay::backend::allocator=warn";
 
+    // The login screen has nowhere to log but the screen it is drawing
+    // on. greetd hands the session the TTY, so every info line lands on
+    // top of the login screen as it comes up, which looks like a machine
+    // that has failed rather than one that is starting. Warnings and
+    // errors still go through — the point is to be quiet when all is
+    // well, not to hide a problem — and BITUI_LOG overrides either way.
+    const GREETER_LOG: &str = "warn";
+
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("BITUI_LOG")
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(DEFAULT_LOG)),
+            tracing_subscriber::EnvFilter::try_from_env("BITUI_LOG").unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new(if greeter {
+                    GREETER_LOG
+                } else {
+                    DEFAULT_LOG
+                })
+            }),
         )
         .init();
 
@@ -54,8 +71,6 @@ smithay::backend::allocator=warn";
     // compositor, with nothing but the greeter on it. That is what gives
     // the login screen the desktop's own look rather than a separate
     // toolkit's idea of it.
-    let greeter = std::env::args().any(|arg| arg == "--greeter");
-
     // `--check` answers "would this start?" and exits. The installer
     // runs it before enabling greetd, because enabling a login
     // manager that cannot start is how a machine ends up with no way

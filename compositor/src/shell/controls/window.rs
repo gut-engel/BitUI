@@ -51,6 +51,30 @@ impl BitUiState {
     }
 
     /// Whether this window has been given the whole output.
+    /// Is this window fullscreen, or on its way to being?
+    ///
+    /// `is_fullscreen` reads the state the client has acknowledged, which
+    /// is the right question when deciding what to draw and the wrong one
+    /// when deciding where to put a window that has only just appeared:
+    /// the ack cannot arrive until after the configure, and the window is
+    /// placed before that. Asking only the acknowledged state put the
+    /// login screen in a cascade slot and then nudged it down for a notch
+    /// it does not have.
+    pub fn wants_fullscreen(&self, window: &Window) -> bool {
+        window
+            .toplevel()
+            .map(|toplevel| {
+                toplevel.current_state().states.contains(
+                    smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State::Fullscreen,
+                ) || toplevel.with_pending_state(|state| {
+                    state.states.contains(
+                        smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State::Fullscreen,
+                    )
+                })
+            })
+            .unwrap_or(false)
+    }
+
     pub fn is_fullscreen(&self, window: &Window) -> bool {
         window
             .toplevel()
@@ -537,6 +561,16 @@ impl BitUiState {
         window: &Window,
         location: Point<i32, Logical>,
     ) -> Point<i32, Logical> {
+        // A fullscreen window owns the whole output. It has no notch and
+        // no controls, so there is no chrome to keep on screen, and the
+        // rule below — leave room above the window for the notch — moved
+        // it down to make room for something that is not drawn. That is
+        // what sat the login screen a notch's height below the top of
+        // the display, with the desktop showing above it.
+        if self.wants_fullscreen(window) {
+            return location;
+        }
+
         // The window's own screen, not the pointer's: on a second monitor
         // those differ, and anything that reflows the layout would otherwise
         // drag every window on it into the first screen's work area.
@@ -625,6 +659,40 @@ mod tests {
             location.x.clamp(min_x.min(max_x), max_x.max(min_x)),
             location.y.clamp(min_y.min(max_y), max_y.max(min_y)),
         ))
+    }
+
+    /// The whole decision `clamp_window_location` makes, bypass included.
+    fn place(
+        fullscreen: bool,
+        zone: Rectangle<i32, Logical>,
+        inset: i32,
+        size: Size<i32, Logical>,
+        location: Point<i32, Logical>,
+    ) -> Point<i32, Logical> {
+        if fullscreen {
+            return location;
+        }
+        clamp(zone, inset, size, location)
+    }
+
+    #[test]
+    fn nothing_pushes_a_fullscreen_window_down_to_make_room_for_a_notch() {
+        let output = Size::from((1920, 1080));
+        let top_left = Point::from((0, 0));
+
+        assert_eq!(
+            place(true, zone(), 28, output, top_left),
+            top_left,
+            "a fullscreen window has no notch and no controls, so there is \
+             no chrome to keep on screen and nothing may move it"
+        );
+
+        // The rule it is exempt from still applies to everything else.
+        assert_eq!(
+            place(false, zone(), 28, output, top_left).y,
+            56,
+            "an ordinary window is still held a titlebar below the work area"
+        );
     }
 
     fn zone() -> Rectangle<i32, Logical> {

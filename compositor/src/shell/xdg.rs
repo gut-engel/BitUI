@@ -189,10 +189,6 @@ impl XdgShellHandler for BitUiState {
         surface: ToplevelSurface,
         _output: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
     ) {
-        let Some(window) = self.window_for_surface(surface.wl_surface()) else {
-            surface.send_configure();
-            return;
-        };
         let Some(output) = self.active_output() else {
             surface.send_configure();
             return;
@@ -200,6 +196,26 @@ impl XdgShellHandler for BitUiState {
         // Fullscreen covers the whole output, including the menu bar — unlike
         // zoom, which respects it.
         let Some(geometry) = self.space.output_geometry(&output) else {
+            surface.send_configure();
+            return;
+        };
+
+        // The state and the size go out whether or not there is a window
+        // yet. A client may ask for fullscreen before its first commit,
+        // and the login screen does: it asks in the same breath as
+        // creating its surface. That arrived before the window existed,
+        // so the whole request used to be dropped on the floor and the
+        // greeter was laid out like an ordinary window — which is to say
+        // inset, with the desktop visible around it.
+        surface.with_pending_state(|state| {
+            state.states.set(ToplevelState::Fullscreen);
+            state.size = Some(geometry.size);
+        });
+
+        let Some(window) = self.window_for_surface(surface.wl_surface()) else {
+            // No window to remember or to move yet. The configure above
+            // still goes out, and the commit that maps it will put it on
+            // the output rather than cascade it.
             surface.send_configure();
             return;
         };
@@ -213,10 +229,6 @@ impl XdgShellHandler for BitUiState {
         }
         drop(data);
 
-        surface.with_pending_state(|state| {
-            state.states.set(ToplevelState::Fullscreen);
-            state.size = Some(geometry.size);
-        });
         surface.send_pending_configure();
         self.space.map_element(window, geometry.loc, true);
     }
@@ -468,11 +480,22 @@ pub fn handle_commit(state: &mut BitUiState, surface: &WlSurface) {
     if !already_placed && window.geometry().size.w > 0 {
         window_data(&window).borrow_mut().placed = true;
         if let Some(output) = state.active_output() {
-            let zone = state.client_zone(&output, &window);
-            let index = state.placement_counter;
-            state.placement_counter = state.placement_counter.wrapping_add(1);
-            let location =
-                placement::cascade(zone, window.geometry().size, index, &state.config.layout);
+            // A window that asked to be fullscreen before it had a size
+            // is not cascaded into the work area like an ordinary one:
+            // it owns the output, origin included.
+            let whole_output = state
+                .wants_fullscreen(&window)
+                .then(|| state.space.output_geometry(&output))
+                .flatten();
+            let location = match whole_output {
+                Some(geometry) => geometry.loc,
+                None => {
+                    let zone = state.client_zone(&output, &window);
+                    let index = state.placement_counter;
+                    state.placement_counter = state.placement_counter.wrapping_add(1);
+                    placement::cascade(zone, window.geometry().size, index, &state.config.layout)
+                }
+            };
             state.space.map_element(window.clone(), location, true);
         }
         state.announce_toplevel(&window);
