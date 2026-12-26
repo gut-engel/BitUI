@@ -108,6 +108,30 @@ struct Driven {
     /// one wait for the other's vblank is what pins a 144 Hz monitor to the
     /// refresh rate of the 60 Hz one beside it.
     awaiting_flip: bool,
+    /// How many windows were on this screen the last time it was drawn.
+    ///
+    /// Damage tracking only repaints what changed, which is the whole
+    /// point of it, and it is right about every frame but the ones where
+    /// what is *behind* a window changes — a window appearing or going
+    /// away. There the tracker is reasoning about buffers it has history
+    /// for, and the history belongs to a screen that had different things
+    /// on it.
+    ///
+    /// Starts at `usize::MAX` so the first frame on a new screen is always
+    /// a full one: before BitUI draws anything the framebuffer holds
+    /// whatever the kernel console left there, and the tracker has no
+    /// reason to know that.
+    windows_shown: usize,
+    /// Frames still to be drawn in full, whatever the damage says.
+    ///
+    /// A screen does not start empty. Whatever the kernel console last
+    /// printed is in the framebuffer, and on the first frame the damage
+    /// tracker has no history to tell it so. One full frame ought to be
+    /// enough, and is not always: the swapchain holds several buffers and
+    /// a frame only fills the one it is given, so content can sit in a
+    /// buffer that has not come round yet. Filling every buffer once
+    /// costs a handful of frames at start-up and nothing afterwards.
+    full_repaints_left: u8,
 }
 
 /// What the frame timer, the vblank handler and the hotplug handler all need.
@@ -365,6 +389,8 @@ fn bring_up(gpu: &mut Gpu, state: &mut BitUiState, choice: &Choice) -> Result<Dr
         connector: choice.connector,
         crtc: choice.crtc,
         awaiting_flip: false,
+        windows_shown: usize::MAX,
+        full_repaints_left: 4,
     })
 }
 
@@ -525,8 +551,23 @@ fn render_screen(state: &mut BitUiState, renderer: &mut GlesRenderer, screen: &m
         output,
         awaiting_flip,
         name,
+        windows_shown,
+        full_repaints_left,
         ..
     } = screen;
+
+    // When a window appears or disappears, throw away the damage history
+    // and draw the whole screen once. Without this the login screen came
+    // up with a band of the desktop still across the top of it, which no
+    // later frame repainted: as far as the tracker was concerned nothing
+    // in that band had changed since it last drew it, and it was right —
+    // what changed was that a window now covers it.
+    let windows_now = state.space.elements().count();
+    if *windows_shown != windows_now || *full_repaints_left > 0 {
+        compositor.reset_buffer_ages();
+        *windows_shown = windows_now;
+        *full_repaints_left = full_repaints_left.saturating_sub(1);
+    }
 
     let elements = output_elements(state, renderer, output);
     let clear = clear_colour(state);

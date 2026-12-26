@@ -44,7 +44,7 @@ impl BitUiState {
     /// corner there shows the desktop through a hole rather than reading as a
     /// rounded window.
     pub fn corner_radius(&self, window: &Window) -> f32 {
-        if self.is_fullscreen(window) {
+        if self.wants_fullscreen(window) {
             return 0.0;
         }
         self.config.appearance.window_corner_radius.max(0) as f32
@@ -53,13 +53,14 @@ impl BitUiState {
     /// Whether this window has been given the whole output.
     /// Is this window fullscreen, or on its way to being?
     ///
-    /// `is_fullscreen` reads the state the client has acknowledged, which
-    /// is the right question when deciding what to draw and the wrong one
-    /// when deciding where to put a window that has only just appeared:
-    /// the ack cannot arrive until after the configure, and the window is
-    /// placed before that. Asking only the acknowledged state put the
-    /// login screen in a cascade slot and then nudged it down for a notch
-    /// it does not have.
+    /// Both the acknowledged state and the pending one. Asking only what
+    /// the client has acknowledged is the right question when deciding
+    /// what to draw *this* frame and the wrong one everywhere else: the
+    /// ack cannot arrive until a round trip after the configure, and a
+    /// window is placed, measured and given its chrome before that. For
+    /// those few frames the login screen was treated as an ordinary
+    /// window — cascaded, nudged down to clear a notch, and given
+    /// controls that were painted and then abandoned.
     pub fn wants_fullscreen(&self, window: &Window) -> bool {
         window
             .toplevel()
@@ -75,16 +76,6 @@ impl BitUiState {
             .unwrap_or(false)
     }
 
-    pub fn is_fullscreen(&self, window: &Window) -> bool {
-        window
-            .toplevel()
-            .map(|toplevel| {
-                toplevel.current_state().states.contains(
-                    smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State::Fullscreen,
-                )
-            })
-            .unwrap_or(false)
-    }
 
     /// Where this window's controls are drawn, in global coordinates.
     pub fn controls_rect(&self, window: &Window) -> Option<Rectangle<i32, Logical>> {
@@ -98,7 +89,16 @@ impl BitUiState {
         // Drawing it anyway hung the notch over the corner of the
         // screen, above a window that reaches the edge, which is
         // where it looked wrong.
-        if self.is_fullscreen(window) {
+        //
+        // `wants_fullscreen`, because the acknowledged state lags the
+        // request by a round trip: for those few frames the controls
+        // were painted at the window's top-left, and when the ack
+        // arrived and they stopped being drawn, nothing damaged the
+        // pixels they had left behind. That was the smudge in the
+        // corner of the login screen, which survived every repaint
+        // because as far as the damage tracker was concerned nothing
+        // there had changed.
+        if self.wants_fullscreen(window) {
             return None;
         }
         let geometry = self.space.element_geometry(window)?;
