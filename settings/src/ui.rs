@@ -48,6 +48,7 @@ pub const SIDEBAR: i32 = 194;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
     Appearance,
+    Themes,
     Wallpaper,
     Desktop,
     Shortcuts,
@@ -60,8 +61,9 @@ pub enum Pane {
 }
 
 impl Pane {
-    pub const ALL: [Pane; 10] = [
+    pub const ALL: [Pane; 11] = [
         Pane::Appearance,
+        Pane::Themes,
         Pane::Wallpaper,
         Pane::Desktop,
         Pane::Shortcuts,
@@ -77,6 +79,7 @@ impl Pane {
     pub fn title(self) -> &'static str {
         match self {
             Pane::Appearance => "Appearance",
+            Pane::Themes => "Themes & Fonts",
             Pane::Wallpaper => "Wallpaper",
             Pane::Desktop => "Desktop & Dock",
             Pane::Shortcuts => "Shortcuts",
@@ -94,6 +97,7 @@ impl Pane {
     pub fn key(self) -> &'static str {
         match self {
             Pane::Appearance => "appearance",
+            Pane::Themes => "themes",
             Pane::Wallpaper => "wallpaper",
             Pane::Desktop => "desktop",
             Pane::Shortcuts => "shortcuts",
@@ -118,6 +122,7 @@ impl Pane {
         match name.as_str() {
             "dock" | "menu bar" | "menubar" | "desktop & dock" => Pane::Desktop,
             "background" | "picture" | "wallpapers" => Pane::Wallpaper,
+            "theme" | "icons" | "fonts" | "cursors" | "style" | "themes & fonts" => Pane::Themes,
             "keys" | "keyboard" | "keybindings" | "shortcut" => Pane::Shortcuts,
             "wifi" | "wi-fi" | "wlan" | "bluetooth" | "bt" => Pane::Network,
             "display" | "screens" | "screen" => Pane::Displays,
@@ -176,6 +181,28 @@ pub enum Id {
     WallpaperPreview,
     Wobbly,
     WobblyStrength,
+    // Themes & Fonts
+    /// Whether this page manages the rest of the desktop's themes at
+    /// all. Off, nothing below it is shown and nothing is written.
+    ThemeManaging,
+    /// Which of icons, cursors, styles and fonts the page is showing.
+    ThemeKind,
+    /// The theme chosen for the kind on show.
+    ThemeChosen,
+    /// Remove the chosen theme, if it was installed here.
+    ThemeRemove,
+    ThemeCursorSize,
+    ThemeFontSize,
+    /// The path to install from, and the button that does it.
+    ThemeInstallPath,
+    ThemeInstall,
+    /// Whether themes may be fetched from the internet.
+    ThemeBrowse,
+    ThemeSearchText,
+    ThemeSearch,
+    /// Which search result is shown, and the button that installs it.
+    ThemeResult,
+    ThemeDownload,
     /// A custom shortcut, by the key that triggers it.
     Shortcut(String),
     /// One of the desktop's own, which is shown but not editable.
@@ -349,6 +376,49 @@ pub struct Catalogue<'a> {
     /// Which plain text row has the cursor, so it can be drawn with
     /// one. A row cannot know this from the settings alone.
     pub text_focus: Option<Id>,
+    /// What the Themes page is working with. Not settings: a list of
+    /// what is installed and whatever a search last returned.
+    pub themes: &'a ThemeState,
+}
+
+/// What the Themes page knows at this moment.
+///
+/// Rebuilt from the disk when the page is opened, because a theme
+/// installed a second ago should appear without restarting
+/// Settings.
+#[derive(Debug, Default, Clone)]
+pub struct ThemeState {
+    /// Which kind of thing the page is showing.
+    pub kind: usize,
+    /// What is installed of each kind, in [`crate::themes::Kind::ALL`]
+    /// order.
+    pub installed: [Vec<String>; 4],
+    /// The path typed into the install row.
+    pub path: String,
+    /// What is being searched for online.
+    pub search: String,
+    /// What the last search returned.
+    pub results: Vec<crate::store::Listing>,
+    /// Which result is shown.
+    pub result: usize,
+    /// Whether a search or a download is happening right now.
+    pub busy: bool,
+    /// The last thing that happened, shown under the page.
+    pub notice: String,
+}
+
+impl ThemeState {
+    pub fn kind(&self) -> crate::themes::Kind {
+        crate::themes::Kind::ALL[self.kind.min(crate::themes::Kind::ALL.len() - 1)]
+    }
+
+    pub fn installed_now(&self) -> &[String] {
+        &self.installed[self.kind.min(3)]
+    }
+
+    pub fn chosen(&self) -> Option<&crate::store::Listing> {
+        self.results.get(self.result)
+    }
 }
 
 impl Catalogue<'_> {
@@ -476,6 +546,228 @@ pub fn rows(settings: &Settings, pane: Pane, catalogue: &Catalogue<'_>) -> Vec<R
                 settings.liquid_glass,
             ),
         ],
+        Pane::Themes => {
+            let state = catalogue.themes;
+            let kind = state.kind();
+            let kind_labels: Vec<&'static str> =
+                crate::themes::Kind::ALL.iter().map(|k| k.label()).collect();
+
+            let mut rows = vec![Row::toggle(
+                Id::ThemeManaging,
+                "Manage themes and fonts",
+                "Off, BitUI writes none of these and leaves your icons, cursors, \
+                 style and fonts to whatever else sets them.",
+                settings.theme_managing,
+            )];
+            if !settings.theme_managing {
+                rows.push(Row {
+                    id: Id::ThemeKind,
+                    label: "Turned off".to_owned(),
+                    detail: "Nothing on this page is written while that switch is off."
+                        .to_owned(),
+                    control: Control::None,
+                });
+                return rows;
+            }
+
+            rows.push(Row {
+                id: Id::ThemeKind,
+                label: "Showing".to_owned(),
+                detail: String::new(),
+                control: Control::Choice {
+                    options: kind_labels.iter().map(|l| (*l).to_owned()).collect(),
+                    selected: state.kind.min(kind_labels.len() - 1),
+                },
+            });
+
+            // What is chosen, out of what is installed.
+            let installed = state.installed_now();
+            let current = match kind {
+                crate::themes::Kind::Icons => settings.icon_theme.as_str(),
+                crate::themes::Kind::Cursors => settings.cursor_theme.as_str(),
+                crate::themes::Kind::Style => settings.style_theme.as_str(),
+                crate::themes::Kind::Fonts => settings.interface_font.as_str(),
+            };
+            let index = installed.iter().position(|name| name == current);
+            rows.push(Row {
+                id: Id::ThemeChosen,
+                label: kind.one().to_owned(),
+                detail: if installed.is_empty() {
+                    format!("No {} are installed yet.", kind.label().to_lowercase())
+                } else if current.is_empty() {
+                    "Not set, so the system chooses.".to_owned()
+                } else if index.is_none() {
+                    // Set to something that is not installed. Say so,
+                    // rather than quietly showing the first in the
+                    // list as though it were in use.
+                    format!("{current} is set but is not installed.")
+                } else {
+                    String::new()
+                },
+                control: Control::Stepper {
+                    value: if current.is_empty() {
+                        "System default".to_owned()
+                    } else {
+                        current.to_owned()
+                    },
+                    index: index.unwrap_or(0),
+                    count: installed.len(),
+                },
+            });
+
+            match kind {
+                crate::themes::Kind::Cursors => rows.push(Row::slider(
+                    Id::ThemeCursorSize,
+                    "Pointer size",
+                    "What the rest of the desktop draws its pointer at.",
+                    settings.cursor_size,
+                    crate::model::CURSOR_SIZE,
+                    "px",
+                )),
+                crate::themes::Kind::Fonts => rows.push(Row::slider(
+                    Id::ThemeFontSize,
+                    "Text size",
+                    "",
+                    settings.font_size,
+                    crate::model::FONT_SIZE,
+                    "pt",
+                )),
+                _ => {}
+            }
+
+            if !current.is_empty() && index.is_some() && kind != crate::themes::Kind::Fonts {
+                rows.push(Row {
+                    id: Id::ThemeRemove,
+                    label: format!("Remove {current}"),
+                    detail: "Only removes it if you installed it here. One that came \
+                             with the system is left alone."
+                        .to_owned(),
+                    control: Control::Button {
+                        label: "Remove".to_owned(),
+                        danger: true,
+                    },
+                });
+            }
+
+            // Installing from something already on the disk. Always
+            // offered: it needs no network and no permission.
+            rows.push(Row {
+                id: Id::ThemeInstallPath,
+                label: "Install from".to_owned(),
+                detail: "A folder, or a .tar.gz, .tar.xz or .zip you have downloaded."
+                    .to_owned(),
+                control: Control::Text {
+                    value: state.path.clone(),
+                    placeholder: "~/Downloads/theme.tar.xz".to_owned(),
+                    focused: catalogue.text_focus == Some(Id::ThemeInstallPath),
+                },
+            });
+            rows.push(Row {
+                id: Id::ThemeInstall,
+                label: format!("Install as {}", kind.label().to_lowercase()),
+                detail: "Unpacks it, finds the themes inside and puts them where \
+                         the desktop looks."
+                    .to_owned(),
+                control: Control::Button {
+                    label: "Install".to_owned(),
+                    danger: false,
+                },
+            });
+
+            // And the part that goes out to the internet, which is
+            // off until it is asked for.
+            rows.push(Row::toggle(
+                Id::ThemeBrowse,
+                "Find themes online",
+                "Off, Settings makes no network request at all. On, it searches \
+                 gnome-look.org, sending nothing but what you type.",
+                settings.browse_online,
+            ));
+
+            if settings.browse_online {
+                rows.push(Row {
+                    id: Id::ThemeSearchText,
+                    label: "Search".to_owned(),
+                    detail: String::new(),
+                    control: Control::Text {
+                        value: state.search.clone(),
+                        placeholder: "Leave empty for the most downloaded".to_owned(),
+                        focused: catalogue.text_focus == Some(Id::ThemeSearchText),
+                    },
+                });
+                rows.push(Row {
+                    id: Id::ThemeSearch,
+                    label: format!("Search for {}", kind.label().to_lowercase()),
+                    detail: format!("On {}.", crate::store::OPENDESKTOP.name),
+                    control: Control::Button {
+                        label: if state.busy {
+                            "Searching…".to_owned()
+                        } else {
+                            "Search".to_owned()
+                        },
+                        danger: false,
+                    },
+                });
+                if let Some(listing) = state.chosen() {
+                    rows.push(Row {
+                        id: Id::ThemeResult,
+                        label: "Result".to_owned(),
+                        detail: format!(
+                            "by {} · {}",
+                            if listing.author.is_empty() {
+                                "someone"
+                            } else {
+                                listing.author.as_str()
+                            },
+                            crate::store::downloads_label(listing.downloads),
+                        ),
+                        control: Control::Stepper {
+                            value: listing.name.clone(),
+                            index: state.result,
+                            count: state.results.len(),
+                        },
+                    });
+                    let file = listing.best_file();
+                    rows.push(Row {
+                        id: Id::ThemeDownload,
+                        label: "Download and install".to_owned(),
+                        detail: match file {
+                            Some(file) if file.kilobytes > 0 => {
+                                format!("{} · {} MB", file.name, file.kilobytes / 1024)
+                            }
+                            Some(file) => file.name.clone(),
+                            None => "Nothing here that BitUI can unpack.".to_owned(),
+                        },
+                        control: Control::Button {
+                            label: if state.busy {
+                                "Working…".to_owned()
+                            } else {
+                                "Install".to_owned()
+                            },
+                            danger: false,
+                        },
+                    });
+                } else if !state.results.is_empty() {
+                    // Searched, and nothing came back.
+                    rows.push(Row {
+                        id: Id::ThemeResult,
+                        label: "Result".to_owned(),
+                        detail: "Nothing matched.".to_owned(),
+                        control: Control::None,
+                    });
+                }
+            }
+
+            if !state.notice.is_empty() {
+                rows.push(Row {
+                    id: Id::Note,
+                    label: "Last action".to_owned(),
+                    detail: state.notice.clone(),
+                    control: Control::None,
+                });
+            }
+            rows
+        }
         Pane::Wallpaper => {
             let count = catalogue.pictures.len();
             let chosen = catalogue.picture_index(settings.wallpaper.as_deref());
@@ -1343,6 +1635,8 @@ pub fn apply(settings: &mut Settings, hit: &Hit, catalogue: &Catalogue<'_>) -> b
             Id::ControlsNotch => settings.controls_notch = !settings.controls_notch,
             Id::InvertCursor => settings.invert_cursor = !settings.invert_cursor,
             Id::Wobbly => settings.wobbly = !settings.wobbly,
+            Id::ThemeManaging => settings.theme_managing = !settings.theme_managing,
+            Id::ThemeBrowse => settings.browse_online = !settings.browse_online,
             Id::MouseNaturalScroll => {
                 settings.mouse_natural_scroll = !settings.mouse_natural_scroll
             }
@@ -1459,6 +1753,8 @@ pub fn apply(settings: &mut Settings, hit: &Hit, catalogue: &Catalogue<'_>) -> b
                 Id::TouchpadSpeed => (model::POINTER_SPEED, |s, v| s.touchpad_speed = v),
                 Id::RepeatDelay => (model::REPEAT_DELAY, |s, v| s.repeat_delay_ms = v),
                 Id::RepeatRate => (model::REPEAT_RATE, |s, v| s.repeat_rate = v),
+                Id::ThemeCursorSize => (model::CURSOR_SIZE, |s, v| s.cursor_size = v),
+                Id::ThemeFontSize => (model::FONT_SIZE, |s, v| s.font_size = v),
                 _ => return false,
             };
             field(settings, value_at(bounds.0, bounds.1, *fraction));
@@ -1469,6 +1765,10 @@ pub fn apply(settings: &mut Settings, hit: &Hit, catalogue: &Catalogue<'_>) -> b
 
 #[cfg(test)]
 mod tests {
+    /// No themes installed, for the tests that do not care.
+    static EMPTY_THEMES: std::sync::LazyLock<ThemeState> =
+        std::sync::LazyLock::new(ThemeState::default);
+
     fn with_pictures(pictures: &[std::path::PathBuf]) -> Catalogue<'_> {
         Catalogue {
             screens: &[],
@@ -1476,6 +1776,7 @@ mod tests {
             apps: &[],
             draft: None,
             text_focus: None,
+            themes: &EMPTY_THEMES,
         }
     }
 
@@ -1581,6 +1882,159 @@ mod tests {
         assert_eq!(settings.wobbly_strength, model::WOBBLY_STRENGTH.1);
     }
 
+
+    /// The Themes page with something on it.
+    fn themed(state: &ThemeState) -> Catalogue<'_> {
+        Catalogue {
+            screens: &[],
+            pictures: &[],
+            apps: &[],
+            draft: None,
+            text_focus: None,
+            themes: state,
+        }
+    }
+
+    fn ids(rows: &[Row]) -> Vec<Id> {
+        rows.iter().map(|row| row.id.clone()).collect()
+    }
+
+    #[test]
+    fn turning_theme_management_off_leaves_nothing_to_change() {
+        let mut settings = Settings::default();
+        // On by default, and the page is a page.
+        assert!(settings.theme_managing);
+        let state = ThemeState::default();
+        let on = rows(&settings, Pane::Themes, &themed(&state));
+        assert!(on.len() > 3, "{:?}", ids(&on));
+        assert!(ids(&on).contains(&Id::ThemeInstall));
+
+        settings.theme_managing = false;
+        let off = rows(&settings, Pane::Themes, &themed(&state));
+        // The switch to turn it back on, and a line saying why
+        // there is nothing else. Nothing that could write a theme.
+        assert!(ids(&off).contains(&Id::ThemeManaging));
+        for id in [
+            Id::ThemeChosen,
+            Id::ThemeInstall,
+            Id::ThemeInstallPath,
+            Id::ThemeBrowse,
+            Id::ThemeSearch,
+            Id::ThemeDownload,
+        ] {
+            assert!(
+                !ids(&off).contains(&id),
+                "{id:?} is still offered with management turned off"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_reaches_the_internet_until_it_is_asked_for() {
+        let mut settings = Settings::default();
+        // Off by default: Settings does not search the web because
+        // somebody opened a page.
+        assert!(!settings.browse_online);
+        let state = ThemeState {
+            results: vec![crate::store::Listing {
+                id: "1".to_owned(),
+                name: "Thing".to_owned(),
+                author: "someone".to_owned(),
+                downloads: 1,
+                score: 1,
+                files: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let closed = rows(&settings, Pane::Themes, &themed(&state));
+        for id in [Id::ThemeSearch, Id::ThemeSearchText, Id::ThemeDownload, Id::ThemeResult] {
+            assert!(!ids(&closed).contains(&id), "{id:?} is offered with browsing off");
+        }
+        // Installing from a file is still there: that needs no
+        // network and no permission.
+        assert!(ids(&closed).contains(&Id::ThemeInstall));
+
+        settings.browse_online = true;
+        let open = rows(&settings, Pane::Themes, &themed(&state));
+        for id in [Id::ThemeSearch, Id::ThemeSearchText, Id::ThemeResult, Id::ThemeDownload] {
+            assert!(ids(&open).contains(&id), "{id:?} is missing with browsing on");
+        }
+    }
+
+    #[test]
+    fn both_switches_on_the_themes_page_flip() {
+        let mut settings = Settings::default();
+        assert!(apply(&mut settings, &Hit::Toggle(Id::ThemeManaging), &empty()));
+        assert!(!settings.theme_managing);
+        assert!(apply(&mut settings, &Hit::Toggle(Id::ThemeBrowse), &empty()));
+        assert!(settings.browse_online);
+        // And the two sliders.
+        assert!(apply(&mut settings, &Hit::Slider(Id::ThemeCursorSize, 1.0), &empty()));
+        assert_eq!(settings.cursor_size, model::CURSOR_SIZE.1);
+        assert!(apply(&mut settings, &Hit::Slider(Id::ThemeFontSize, 0.0), &empty()));
+        assert_eq!(settings.font_size, model::FONT_SIZE.0);
+    }
+
+    #[test]
+    fn a_theme_that_is_set_but_not_installed_is_said_so_rather_than_hidden() {
+        let settings = Settings {
+            icon_theme: "SomethingUninstalled".to_owned(),
+            ..Settings::default()
+        };
+        let state = ThemeState {
+            installed: [
+                vec!["Adwaita".to_owned()],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ],
+            ..Default::default()
+        };
+        let rows = rows(&settings, Pane::Themes, &themed(&state));
+        let row = rows
+            .iter()
+            .find(|row| row.id == Id::ThemeChosen)
+            .expect("the chosen row");
+        assert!(
+            row.detail.contains("not installed"),
+            "it should say so: {:?}",
+            row.detail
+        );
+        // And it shows what is actually set, not the first of the
+        // list as though that were in use.
+        let Control::Stepper { value, .. } = &row.control else {
+            panic!("expected a stepper");
+        };
+        assert_eq!(value, "SomethingUninstalled");
+    }
+
+    #[test]
+    fn each_kind_shows_the_size_that_belongs_to_it() {
+        let settings = Settings::default();
+        for (kind, wanted, unwanted) in [
+            (1_usize, Id::ThemeCursorSize, Id::ThemeFontSize),
+            (3, Id::ThemeFontSize, Id::ThemeCursorSize),
+        ] {
+            let state = ThemeState {
+                kind,
+                ..Default::default()
+            };
+            let rows = ids(&rows(&settings, Pane::Themes, &themed(&state)));
+            assert!(rows.contains(&wanted), "{kind}: {rows:?}");
+            assert!(!rows.contains(&unwanted), "{kind}: {rows:?}");
+        }
+        // Icons and styles have neither.
+        for kind in [0_usize, 2] {
+            let state = ThemeState {
+                kind,
+                ..Default::default()
+            };
+            let rows = ids(&rows(&settings, Pane::Themes, &themed(&state)));
+            assert!(!rows.contains(&Id::ThemeCursorSize));
+            assert!(!rows.contains(&Id::ThemeFontSize));
+        }
+    }
+
     /// A catalogue with nothing in it, for the tests that do not care
     /// what is installed.
     fn empty() -> Catalogue<'static> {
@@ -1590,6 +2044,7 @@ mod tests {
             apps: &[],
             draft: None,
             text_focus: None,
+            themes: &EMPTY_THEMES,
         }
     }
 
@@ -1600,6 +2055,7 @@ mod tests {
             apps: &[],
             draft: None,
             text_focus: None,
+            themes: &EMPTY_THEMES,
         }
     }
 

@@ -20,12 +20,63 @@ pub struct Config {
     pub window_controls: WindowControls,
     pub input: InputConfig,
     pub layout: Layout,
+    /// What the rest of the session's themes are.
+    ///
+    /// The compositor draws its own cursor and does not read a GTK
+    /// theme, so most of this is not for it. It is here because
+    /// Settings writes it into the same file, and this struct denies
+    /// unknown fields: without it, one visit to the Themes page
+    /// would make the whole config unreadable and silently reset
+    /// every setting in it to the built-in defaults.
+    pub themes: Themes,
     /// Per-screen settings, one `[[outputs]]` block each. A screen with no
     /// block gets the defaults, which is what makes a single-screen machine
     /// need no configuration at all.
     pub outputs: Vec<OutputConfig>,
     /// Keybindings, as `"Super+Space" = "search"`.
     pub keybindings: BTreeMap<String, String>,
+}
+
+/// Icons, cursors, styles and fonts for the rest of the session.
+///
+/// Written by Settings and read by the toolkits, not by the
+/// compositor — with one exception: the cursor theme and its size
+/// say what the pointer should look like, and the pointer is the
+/// compositor's to draw.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Themes {
+    /// Whether BitUI manages these at all. Off, Settings writes
+    /// nothing and leaves them to whatever else sets them.
+    pub manage: bool,
+    /// Whether Settings may fetch themes from the internet.
+    pub browse_online: bool,
+    pub icons: String,
+    pub cursors: String,
+    pub style: String,
+    pub font: String,
+    /// The pointer size the rest of the desktop uses. Zero means
+    /// nothing was chosen, and `appearance.cursor_height` decides.
+    pub cursor_size: i32,
+    pub font_size: i32,
+}
+
+impl Themes {
+    /// How tall to draw the pointer.
+    ///
+    /// The Themes page sets a size for the whole session, and a
+    /// pointer that is 32 pixels in every application and 19 in the
+    /// compositor is worse than either size on its own. So that one
+    /// wins when it is set, and `appearance.cursor_height` is the
+    /// fallback for a config that has never been near the Themes
+    /// page.
+    pub fn cursor_height(&self, fallback: i32) -> i32 {
+        if self.manage && self.cursor_size > 0 {
+            self.cursor_size
+        } else {
+            fallback
+        }
+    }
 }
 
 /// What the user says about one screen, named by its connector.
@@ -611,6 +662,85 @@ mod tests {
             c.window_controls.confirm_force_kill,
             "force-kill must confirm by default: it loses unsaved work"
         );
+    }
+
+    /// Every key Settings writes into `[themes]`.
+    ///
+    /// This list is the contract between the two programs, and it
+    /// is spelled out rather than derived because that is the point:
+    /// if Settings grows a key and this does not, the test fails
+    /// here instead of the whole config becoming unreadable on
+    /// somebody's desktop.
+    #[test]
+    fn the_compositor_can_read_what_the_settings_app_writes_about_themes() {
+        let written = r#"
+[themes]
+manage = true
+browse_online = false
+icons = "WhiteSur-dark"
+cursors = "WhiteSur-cursors"
+style = "WhiteSur-Dark"
+font = "Inter"
+cursor_size = 32
+font_size = 11
+"#;
+        let config: Config = toml::from_str(written).expect("the compositor must read this");
+        assert!(config.themes.manage);
+        assert!(!config.themes.browse_online);
+        assert_eq!(config.themes.icons, "WhiteSur-dark");
+        assert_eq!(config.themes.cursors, "WhiteSur-cursors");
+        assert_eq!(config.themes.style, "WhiteSur-Dark");
+        assert_eq!(config.themes.font, "Inter");
+        assert_eq!(config.themes.cursor_size, 32);
+        assert_eq!(config.themes.font_size, 11);
+    }
+
+    /// The bug this exists to prevent.
+    ///
+    /// `Config` denies unknown fields, so a table the compositor has
+    /// never heard of does not mean "ignore that bit" — it means the
+    /// entire file fails to parse and every setting in it reverts to
+    /// a built-in default. One visit to the Themes page would have
+    /// reset the person's whole desktop.
+    #[test]
+    fn a_table_the_compositor_does_not_know_destroys_the_whole_config() {
+        let with_unknown = "[appearance]\nliquid_glass = true\n\n[invented]\nx = 1\n";
+        assert!(
+            toml::from_str::<Config>(with_unknown).is_err(),
+            "unknown tables are refused, which is why [themes] has to be declared"
+        );
+        // And the same file without the invented table is fine, so
+        // it really is the table that does it.
+        assert!(toml::from_str::<Config>("[appearance]\nliquid_glass = true\n").is_ok());
+    }
+
+    #[test]
+    fn the_pointer_size_from_the_themes_page_wins_when_it_is_set() {
+        let mut themes = Themes {
+            manage: true,
+            cursor_size: 32,
+            ..Themes::default()
+        };
+        assert_eq!(themes.cursor_height(19), 32);
+        // Not set: the appearance setting decides.
+        themes.cursor_size = 0;
+        assert_eq!(themes.cursor_height(19), 19);
+        // Management turned off: BitUI is not to touch it, so the
+        // compositor goes back to its own setting too.
+        themes.cursor_size = 32;
+        themes.manage = false;
+        assert_eq!(themes.cursor_height(19), 19);
+    }
+
+    #[test]
+    fn a_config_written_before_the_themes_page_existed_still_loads() {
+        let old = "[appearance]\nliquid_glass = true\ncursor_height = 24\n";
+        let config: Config = toml::from_str(old).expect("an older config must still load");
+        assert_eq!(config.appearance.cursor_height, 24);
+        // And with nothing said about themes, nothing is claimed.
+        assert_eq!(config.themes, Themes::default());
+        assert!(!config.themes.manage);
+        assert_eq!(config.themes.cursor_height(24), 24);
     }
 
     #[test]

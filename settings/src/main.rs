@@ -18,6 +18,9 @@ mod icons;
 mod model;
 mod pictures;
 mod shortcuts;
+mod install;
+mod store;
+mod themes;
 mod paint;
 mod ui;
 
@@ -122,7 +125,13 @@ fn main() -> anyhow::Result<()> {
         draft: None,
         text_focus: None,
         modifiers: Modifiers::default(),
+        themes: ui::ThemeState::default(),
     };
+
+    // What themes are installed, read once at startup for the same
+    // reason the pictures are: walking several directories and
+    // shelling out to fontconfig is not something to do per frame.
+    app.rescan_themes();
 
     // Decoded before the first frame, so the Wallpaper page shows the
     // picture the moment it is opened rather than a beat later.
@@ -277,6 +286,8 @@ struct App {
     text_focus: Option<ui::Id>,
     /// What is held down, for naming a captured combination.
     modifiers: Modifiers,
+    /// What the Themes page is working with.
+    themes: ui::ThemeState,
 }
 
 impl App {
@@ -285,6 +296,12 @@ impl App {
     /// Returns whether the window needs repainting. Only a change the
     /// file should keep is written and sent to the compositor.
     fn handle(&mut self, hit: &ui::Hit) -> bool {
+        if let Some((dirty, save)) = self.theme_hit(hit) {
+            if save {
+                self.save();
+            }
+            return dirty;
+        }
         if let Some((dirty, save)) = self.shortcut_hit(hit) {
             if save {
                 self.save();
@@ -292,6 +309,254 @@ impl App {
             return dirty;
         }
         self.apply(hit)
+    }
+
+    /// Handle a hit that belongs to the Themes page.
+    ///
+    /// Separate from [`ui::apply`] because most of this is not a
+    /// setting at all: it reads the disk, runs `tar` and talks to a
+    /// website, none of which belongs in a pure function over
+    /// `Settings`. Returns `(repaint, save)`, or `None` if the hit
+    /// was not one of these.
+    fn theme_hit(&mut self, hit: &ui::Hit) -> Option<(bool, bool)> {
+        use crate::themes::Kind;
+        let id = match hit {
+            ui::Hit::Toggle(id) | ui::Hit::Segment(id, _) | ui::Hit::Slider(id, _) => id,
+            ui::Hit::Pane(_) => return None,
+        };
+        // Everything else on this page is left to `ui::apply`.
+        if !matches!(
+            id,
+            ui::Id::ThemeKind
+                | ui::Id::ThemeChosen
+                | ui::Id::ThemeRemove
+                | ui::Id::ThemeInstallPath
+                | ui::Id::ThemeInstall
+                | ui::Id::ThemeSearchText
+                | ui::Id::ThemeSearch
+                | ui::Id::ThemeResult
+                | ui::Id::ThemeDownload
+        ) {
+            return None;
+        }
+        let index = match hit {
+            ui::Hit::Segment(_, index) => *index,
+            _ => 0,
+        };
+
+        match id {
+            ui::Id::ThemeKind => {
+                if index != self.themes.kind {
+                    self.themes.kind = index.min(Kind::ALL.len() - 1);
+                    // A search for icons says nothing about fonts.
+                    self.themes.results.clear();
+                    self.themes.result = 0;
+                    self.themes.notice.clear();
+                }
+                Some((true, false))
+            }
+            // Stepping through what is installed, and choosing it.
+            ui::Id::ThemeChosen => {
+                let installed = self.themes.installed_now().to_vec();
+                if installed.is_empty() {
+                    return Some((false, false));
+                }
+                let chosen = installed[index.min(installed.len() - 1)].clone();
+                self.set_theme(self.themes.kind(), chosen);
+                self.apply_themes();
+                Some((true, true))
+            }
+            ui::Id::ThemeRemove => {
+                let kind = self.themes.kind();
+                let current = self.current_theme(kind).to_owned();
+                let Some(data) = crate::themes::data_home() else {
+                    return Some((false, false));
+                };
+                match crate::install::remove(&current, kind, &data) {
+                    Ok(()) => {
+                        self.themes.notice = format!("Removed {current}.");
+                        self.set_theme(kind, String::new());
+                        self.rescan_themes();
+                        self.apply_themes();
+                        Some((true, true))
+                    }
+                    Err(trouble) => {
+                        self.themes.notice = trouble.message();
+                        Some((true, false))
+                    }
+                }
+            }
+            ui::Id::ThemeInstallPath => {
+                self.text_focus = Some(ui::Id::ThemeInstallPath);
+                Some((true, false))
+            }
+            ui::Id::ThemeSearchText => {
+                self.text_focus = Some(ui::Id::ThemeSearchText);
+                Some((true, false))
+            }
+            ui::Id::ThemeInstall => {
+                self.install_typed_path();
+                Some((true, true))
+            }
+            ui::Id::ThemeResult => {
+                if !self.themes.results.is_empty() {
+                    self.themes.result = index.min(self.themes.results.len() - 1);
+                }
+                Some((true, false))
+            }
+            ui::Id::ThemeSearch => {
+                self.search_themes();
+                Some((true, false))
+            }
+            ui::Id::ThemeDownload => {
+                self.download_theme();
+                Some((true, true))
+            }
+            _ => None,
+        }
+    }
+
+    /// What is set for this kind right now.
+    fn current_theme(&self, kind: crate::themes::Kind) -> &str {
+        use crate::themes::Kind;
+        match kind {
+            Kind::Icons => &self.settings.icon_theme,
+            Kind::Cursors => &self.settings.cursor_theme,
+            Kind::Style => &self.settings.style_theme,
+            Kind::Fonts => &self.settings.interface_font,
+        }
+    }
+
+    fn set_theme(&mut self, kind: crate::themes::Kind, name: String) {
+        use crate::themes::Kind;
+        match kind {
+            Kind::Icons => self.settings.icon_theme = name,
+            Kind::Cursors => self.settings.cursor_theme = name,
+            Kind::Style => self.settings.style_theme = name,
+            Kind::Fonts => self.settings.interface_font = name,
+        }
+    }
+
+    /// Read what is installed, for every kind.
+    ///
+    /// Done when the page is opened and after anything is installed
+    /// or removed, never per frame: this walks several directories
+    /// and shells out to fontconfig, and a settings window that did
+    /// that sixty times a second would be a settings window that
+    /// hammered the disk.
+    fn rescan_themes(&mut self) {
+        for (slot, kind) in crate::themes::Kind::ALL.into_iter().enumerate() {
+            let search = crate::themes::search_paths(kind);
+            self.themes.installed[slot] = crate::themes::installed(kind, &search);
+        }
+    }
+
+    /// Install whatever path has been typed in.
+    fn install_typed_path(&mut self) {
+        let typed = self.themes.path.trim().to_owned();
+        if typed.is_empty() {
+            self.themes.notice = "Type a path first.".to_owned();
+            return;
+        }
+        // `~` is the shell's, not the kernel's, and nobody types the
+        // long form.
+        let expanded = match typed.strip_prefix("~/") {
+            Some(rest) => std::env::var_os("HOME")
+                .map(|home| std::path::PathBuf::from(home).join(rest))
+                .unwrap_or_else(|| std::path::PathBuf::from(&typed)),
+            None => std::path::PathBuf::from(&typed),
+        };
+        let kind = self.themes.kind();
+        let Some(data) = crate::themes::data_home() else {
+            self.themes.notice = "There is no home directory to install into.".to_owned();
+            return;
+        };
+        match crate::install::from_path(&expanded, kind, &data) {
+            Ok(names) => {
+                self.themes.notice = match names.as_slice() {
+                    [one] => format!("Installed {one}."),
+                    many => format!("Installed {} {}.", many.len(), kind.label().to_lowercase()),
+                };
+                self.themes.path.clear();
+                self.rescan_themes();
+                // Choosing it is almost always what was wanted, and
+                // a theme installed but not used looks like nothing
+                // happened.
+                if let Some(first) = names.first() {
+                    self.set_theme(kind, first.clone());
+                    self.apply_themes();
+                }
+            }
+            Err(trouble) => self.themes.notice = trouble.message(),
+        }
+    }
+
+    /// Search a source. Only reached with `browse_online` on.
+    fn search_themes(&mut self) {
+        if !self.settings.browse_online {
+            return;
+        }
+        let kind = self.themes.kind();
+        let text = self.themes.search.clone();
+        self.themes.notice = "Searching…".to_owned();
+        match crate::store::search(crate::store::OPENDESKTOP, kind, &text, 0) {
+            Ok(results) => {
+                self.themes.notice = if results.is_empty() {
+                    "Nothing matched.".to_owned()
+                } else {
+                    format!("{} found.", results.len())
+                };
+                self.themes.results = results;
+                self.themes.result = 0;
+            }
+            Err(failed) => {
+                self.themes.notice = failed.message();
+                self.themes.results.clear();
+                self.themes.result = 0;
+            }
+        }
+    }
+
+    /// Fetch and install whichever result is showing.
+    fn download_theme(&mut self) {
+        if !self.settings.browse_online {
+            return;
+        }
+        let Some(listing) = self.themes.chosen().cloned() else {
+            return;
+        };
+        let kind = self.themes.kind();
+        let Some(data) = crate::themes::data_home() else {
+            self.themes.notice = "There is no home directory to install into.".to_owned();
+            return;
+        };
+        self.themes.notice = format!("Fetching {}…", listing.name);
+        match crate::install::from_listing(&listing, kind, &data) {
+            Ok(names) => {
+                self.themes.notice = match names.as_slice() {
+                    [one] => format!("Installed {one}."),
+                    many => format!("Installed {} {}.", many.len(), kind.label().to_lowercase()),
+                };
+                self.rescan_themes();
+                if let Some(first) = names.first() {
+                    self.set_theme(kind, first.clone());
+                    self.apply_themes();
+                }
+            }
+            Err(trouble) => self.themes.notice = trouble.message(),
+        }
+    }
+
+    /// Tell the rest of the session what the themes are now.
+    ///
+    /// Written through the XSettings-style files and `gsettings` where
+    /// it is there, because that is what GTK and Qt applications
+    /// actually read. Never while `manage` is off.
+    fn apply_themes(&mut self) {
+        if !self.settings.theme_managing {
+            return;
+        }
+        crate::install::publish(&self.settings);
     }
 
     /// Handle a hit that belongs to the shortcut form, if it is one.
@@ -391,14 +656,43 @@ impl App {
     fn text_key(&mut self, event: &KeyEvent) -> Option<bool> {
         let held = self.modifiers;
         let id = self.text_focus.clone()?;
-        let field: &mut String = match id {
-            ui::Id::KeyboardLayout => &mut self.settings.keyboard_layout,
-            ui::Id::KeyboardVariant => &mut self.settings.keyboard_variant,
+        // What a field will accept. A layout name is a short word; a
+        // path is a path, and refusing a space or a dot would make it
+        // impossible to type one.
+        #[derive(PartialEq)]
+        enum Accepts {
+            Word,
+            Anything,
+        }
+        let (field, accepts, limit): (&mut String, Accepts, usize) = match id {
+            ui::Id::KeyboardLayout => (&mut self.settings.keyboard_layout, Accepts::Word, 32),
+            ui::Id::KeyboardVariant => (&mut self.settings.keyboard_variant, Accepts::Word, 32),
+            ui::Id::ThemeInstallPath => (&mut self.themes.path, Accepts::Anything, 512),
+            ui::Id::ThemeSearchText => (&mut self.themes.search, Accepts::Anything, 64),
             _ => return None,
         };
         let before = field.clone();
         match event.keysym {
-            Keysym::Escape | Keysym::Return | Keysym::KP_Enter | Keysym::Tab => {
+            Keysym::Return | Keysym::KP_Enter => {
+                self.text_focus = None;
+                // Return in these means "do it": typing a path and
+                // then having to find the button is a page that
+                // fights you.
+                match id {
+                    ui::Id::ThemeInstallPath => {
+                        self.install_typed_path();
+                        self.dirty = true;
+                        return Some(true);
+                    }
+                    ui::Id::ThemeSearchText => {
+                        self.search_themes();
+                        self.dirty = true;
+                        return Some(false);
+                    }
+                    _ => {}
+                }
+            }
+            Keysym::Escape | Keysym::Tab => {
                 self.text_focus = None;
             }
             Keysym::BackSpace => {
@@ -413,13 +707,24 @@ impl App {
                     return Some(false);
                 }
                 for ch in text.chars() {
-                    // A layout name is a short word: letters, digits
-                    // and the odd dash. Anything else is a typo at
-                    // best and is silently dropped rather than
-                    // written into the config.
-                    let allowed = ch.is_ascii_alphanumeric() || ch == '-' || ch == '_';
-                    if allowed && field.chars().count() < 32 {
-                        field.push(ch.to_ascii_lowercase());
+                    let allowed = match accepts {
+                        // A layout name is a short word: letters,
+                        // digits and the odd dash. Anything else is a
+                        // typo at best and is silently dropped rather
+                        // than written into the config.
+                        Accepts::Word => ch.is_ascii_alphanumeric() || ch == '-' || ch == '_',
+                        // A path or a search can hold anything
+                        // printable, including spaces — but never a
+                        // control character or a newline, which do
+                        // not belong in either.
+                        Accepts::Anything => !ch.is_control(),
+                    };
+                    if allowed && field.chars().count() < limit {
+                        if accepts == Accepts::Word {
+                            field.push(ch.to_ascii_lowercase());
+                        } else {
+                            field.push(ch);
+                        }
                     }
                 }
             }
@@ -427,7 +732,11 @@ impl App {
         self.dirty = true;
         let changed = match id {
             ui::Id::KeyboardLayout => self.settings.keyboard_layout != before,
-            _ => self.settings.keyboard_variant != before,
+            ui::Id::KeyboardVariant => self.settings.keyboard_variant != before,
+            // The path and the search box are not settings: they are
+            // what is being typed into the page, and the file has no
+            // business holding either.
+            _ => false,
         };
         Some(changed)
     }
@@ -515,6 +824,7 @@ impl App {
             apps,
             draft,
             text_focus,
+            themes,
             ..
         } = self;
         let catalogue = ui::Catalogue {
@@ -523,6 +833,7 @@ impl App {
             apps,
             draft: draft.as_ref(),
             text_focus: text_focus.clone(),
+            themes,
         };
         let changed = ui::apply(settings, hit, &catalogue);
         if changed {
@@ -539,6 +850,7 @@ impl App {
             apps: &self.apps,
             draft: self.draft.as_ref(),
             text_focus: self.text_focus.clone(),
+            themes: &self.themes,
         }
     }
 
@@ -606,6 +918,14 @@ impl App {
                     // means a short page opens showing nothing at all.
                     self.scroll = 0;
                     self.dirty = true;
+                    // A theme installed since Settings opened — by
+                    // the file manager, a package manager, or a
+                    // script — should be in the list when the page is
+                    // opened, not after a restart.
+                    if *pane == Pane::Themes {
+                        self.rescan_themes();
+                        self.text_focus = None;
+                    }
                 }
             }
             Hit::Slider(id, _) => {

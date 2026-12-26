@@ -326,6 +326,33 @@ pub struct Settings {
     /// How much, 0 to 100. Nobody agrees on the right amount of this,
     /// so it is a number rather than a taste.
     pub wobbly_strength: i32,
+
+    // --- the rest of the desktop's themes, from `[themes]` ---
+    /// Whether BitUI manages icons, cursors, styles and fonts at all.
+    ///
+    /// On by default, and the whole page turns off with it. Someone
+    /// who sets their themes with `lxappearance`, a dotfile manager
+    /// or their distribution's own tool does not want a second
+    /// program writing the same settings, and turning this off means
+    /// BitUI writes none of them and touches none of their files.
+    pub theme_managing: bool,
+    /// The icon theme, empty meaning whatever the system picks.
+    pub icon_theme: String,
+    pub cursor_theme: String,
+    pub cursor_size: i32,
+    /// The application style — a GTK theme, in practice.
+    pub style_theme: String,
+    /// The interface font family, and its size in points.
+    pub interface_font: String,
+    pub font_size: i32,
+    /// Whether themes may be fetched from the internet.
+    ///
+    /// **Off by default.** With it off, Settings makes no network
+    /// request of any kind: the rows that would search are not even
+    /// drawn. Installing from a file you already have never needs
+    /// it.
+    pub browse_online: bool,
+
     pub shortcuts: Vec<Shortcut>,
     pub screens: Vec<Screen>,
 
@@ -389,6 +416,14 @@ impl Default for Settings {
             wallpaper: None,
             wobbly: false,
             wobbly_strength: 55,
+            theme_managing: true,
+            icon_theme: String::new(),
+            cursor_theme: String::new(),
+            cursor_size: 24,
+            style_theme: String::new(),
+            interface_font: String::new(),
+            font_size: 11,
+            browse_online: false,
             mouse_natural_scroll: false,
             natural_scroll: true,
             mouse_speed: 0,
@@ -424,6 +459,12 @@ pub const BAR_HEIGHT: (i32, i32) = (20, 48);
 pub const WOBBLY_STRENGTH: (i32, i32) = (0, 100);
 pub const CORNER_RADIUS: (i32, i32) = (0, 24);
 pub const CURSOR_HEIGHT: (i32, i32) = (12, 48);
+/// The mouse cursor's size in pixels, as the rest of the desktop
+/// counts it. 24 is the usual default and 48 is as large as most
+/// cursor themes actually draw.
+pub const CURSOR_SIZE: (i32, i32) = (16, 64);
+/// The interface font size, in points.
+pub const FONT_SIZE: (i32, i32) = (7, 20);
 /// Scales BitUI offers. Fractional ones are legal in the file; these are the
 /// ones worth a button.
 pub const SCALES: [f64; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
@@ -537,6 +578,44 @@ impl Settings {
             .and_then(BtBackend::parse)
         {
             settings.bluetooth_backend = backend;
+        }
+
+        // The rest of the desktop's themes, from `[themes]`.
+        if let Some(themes) = document.get("themes").and_then(|item| item.as_table_like()) {
+            let boolean = |key: &str| themes.get(key).and_then(|v| v.as_bool());
+            let text = |key: &str| {
+                themes
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .map(|v| v.trim().to_owned())
+            };
+            let integer = |key: &str| {
+                themes.get(key).and_then(|v| v.as_integer()).map(|v| v as i32)
+            };
+            if let Some(value) = boolean("manage") {
+                settings.theme_managing = value;
+            }
+            if let Some(value) = boolean("browse_online") {
+                settings.browse_online = value;
+            }
+            if let Some(value) = text("icons") {
+                settings.icon_theme = value;
+            }
+            if let Some(value) = text("cursors") {
+                settings.cursor_theme = value;
+            }
+            if let Some(value) = text("style") {
+                settings.style_theme = value;
+            }
+            if let Some(value) = text("font") {
+                settings.interface_font = value;
+            }
+            if let Some(value) = integer("cursor_size") {
+                settings.cursor_size = clamp(value, CURSOR_SIZE);
+            }
+            if let Some(value) = integer("font_size") {
+                settings.font_size = clamp(value, FONT_SIZE);
+            }
         }
 
         if let Some(outputs) = document.get("outputs").and_then(|item| item.as_array_of_tables()) {
@@ -729,6 +808,18 @@ impl Settings {
         }
 
         {
+            let themes = table(document, "themes");
+            themes["manage"] = value(self.theme_managing);
+            themes["browse_online"] = value(self.browse_online);
+            themes["icons"] = value(self.icon_theme.trim());
+            themes["cursors"] = value(self.cursor_theme.trim());
+            themes["style"] = value(self.style_theme.trim());
+            themes["font"] = value(self.interface_font.trim());
+            themes["cursor_size"] = value(clamp(self.cursor_size, CURSOR_SIZE) as i64);
+            themes["font_size"] = value(clamp(self.font_size, FONT_SIZE) as i64);
+        }
+
+        {
             let input = table(document, "input");
             input["mouse_natural_scroll"] = value(self.mouse_natural_scroll);
             input["natural_scroll"] = value(self.natural_scroll);
@@ -861,6 +952,40 @@ impl fmt::Display for Theme {
 
 #[cfg(test)]
 mod tests {
+
+    /// Exactly the keys the compositor is prepared to read.
+    ///
+    /// The compositor's `Config` denies unknown fields: a key
+    /// written here that it has not declared makes the entire config
+    /// unparseable, and every setting in it reverts to a built-in
+    /// default. So the set is pinned on both sides. Its twin is
+    /// `the_compositor_can_read_what_the_settings_app_writes_about_themes`
+    /// in `compositor/src/config.rs`; change one and change the
+    /// other.
+    #[test]
+    fn the_themes_table_holds_only_what_the_compositor_declares() {
+        let mut document = toml_edit::DocumentMut::new();
+        Settings::default().write_into(&mut document);
+        let table = document
+            .get("themes")
+            .and_then(|item| item.as_table_like())
+            .expect("a [themes] table");
+        let mut written: Vec<&str> = table.iter().map(|(key, _)| key).collect();
+        written.sort_unstable();
+        assert_eq!(
+            written,
+            [
+                "browse_online",
+                "cursor_size",
+                "cursors",
+                "font",
+                "font_size",
+                "icons",
+                "manage",
+                "style",
+            ]
+        );
+    }
     use super::*;
 
     fn round_trip(settings: &Settings) -> Settings {
@@ -905,6 +1030,16 @@ mod tests {
             wallpaper: Some(PathBuf::from("/tmp/a picture.png")),
             wobbly: true,
             wobbly_strength: 30,
+            // Every one set to something other than its default, so
+            // the round trip actually proves it survives the file.
+            theme_managing: false,
+            icon_theme: "WhiteSur-dark".to_owned(),
+            cursor_theme: "WhiteSur-cursors".to_owned(),
+            cursor_size: 32,
+            style_theme: "WhiteSur-Dark".to_owned(),
+            interface_font: "Inter".to_owned(),
+            font_size: 13,
+            browse_online: true,
             shortcuts: vec![
                 Shortcut::parse("Super+f", "launch:firefox.desktop"),
                 Shortcut::parse("Super+Shift+s", "spawn:grim -g \"$(slurp)\""),

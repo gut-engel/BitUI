@@ -29,6 +29,7 @@ fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
 pub fn draw(canvas: &mut Canvas<'_>, pane: Pane, x: i32, y: i32, colour: Rgba) {
     match pane {
         Pane::Appearance => appearance(canvas, x, y, colour),
+        Pane::Themes => themes(canvas, x, y, colour),
         Pane::Wallpaper => wallpaper(canvas, x, y, colour),
         Pane::Desktop => desktop(canvas, x, y, colour),
         Pane::Shortcuts => shortcuts(canvas, x, y, colour),
@@ -38,6 +39,32 @@ pub fn draw(canvas: &mut Canvas<'_>, pane: Pane, x: i32, y: i32, colour: Rgba) {
         Pane::Displays => displays(canvas, x, y, colour),
         Pane::Network => network(canvas, x, y, colour),
         Pane::About => about(canvas, x, y, colour),
+    }
+}
+
+/// A painter's palette: a rounded shape with three wells of colour.
+///
+/// Three filled dots read as paint at this size where a brush does
+/// not — a brush at seventeen pixels is a line with a smudge on it.
+fn themes(canvas: &mut Canvas<'_>, x: i32, y: i32, colour: Rgba) {
+    let side = SIZE - 2;
+    canvas.rounded_rect_stroke(
+        rect(x + 1, y + 1, side, side),
+        (side / 3).max(3),
+        Corners::ALL,
+        1.4,
+        colour,
+    );
+    // Three wells, set off-centre so they read as arranged rather
+    // than as a grid.
+    let dot = (SIZE as f32 / 9.0).max(1.4);
+    for (across, down) in [(0.30, 0.34), (0.64, 0.30), (0.42, 0.66)] {
+        canvas.fill_circle(
+            x as f32 + SIZE as f32 * across,
+            y as f32 + SIZE as f32 * down,
+            dot,
+            colour,
+        );
     }
 }
 
@@ -228,6 +255,95 @@ mod tests {
     }
 }
 
+/// A palette, small: the same shape as the sidebar icon.
+fn palette(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    let side = b.side - 3;
+    canvas.rounded_rect_stroke(
+        rect(b.x + 1, b.y + 2, side, side),
+        (side / 3).max(2),
+        Corners::ALL,
+        1.3,
+        colour,
+    );
+    let dot = (b.side as f32 / 11.0).max(1.2);
+    for (across, down) in [(0.32, 0.40), (0.62, 0.36), (0.44, 0.68)] {
+        canvas.fill_circle(
+            b.x as f32 + b.side as f32 * across,
+            b.y as f32 + b.side as f32 * down,
+            dot,
+            colour,
+        );
+    }
+}
+
+/// An arrow into a tray: something coming from elsewhere onto this
+/// machine.
+fn download(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    let middle = b.x as f32 + b.side as f32 / 2.0;
+    let top = b.y as f32 + 2.0;
+    let stem = b.y as f32 + b.side as f32 * 0.58;
+    canvas.stroke_line(middle, top, middle, stem, 1.4, colour);
+    // The head, as two strokes meeting at the point.
+    let spread = b.side as f32 * 0.22;
+    canvas.stroke_line(middle - spread, stem - spread, middle, stem, 1.4, colour);
+    canvas.stroke_line(middle + spread, stem - spread, middle, stem, 1.4, colour);
+    // And the tray it lands in.
+    let base = b.y + b.side - 2;
+    canvas.stroke_line(
+        b.x as f32 + 2.0,
+        base as f32,
+        b.x as f32 + b.side as f32 - 2.0,
+        base as f32,
+        1.4,
+        colour,
+    );
+}
+
+/// Two letters at different sizes: text, and the size of it.
+fn letter(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    // A small A and a large A, drawn as strokes rather than set in
+    // the font: at sixteen pixels a glyph would be a smudge.
+    let base = b.y as f32 + b.side as f32 - 2.5;
+    for (left, height, weight) in [
+        (b.x as f32 + 1.5, b.side as f32 * 0.42, 1.2_f32),
+        (b.x as f32 + b.side as f32 * 0.52, b.side as f32 * 0.74, 1.4),
+    ] {
+        let width = height * 0.62;
+        let apex = left + width / 2.0;
+        canvas.stroke_line(left, base, apex, base - height, weight, colour);
+        canvas.stroke_line(apex, base - height, left + width, base, weight, colour);
+        // The crossbar.
+        canvas.stroke_line(
+            left + width * 0.22,
+            base - height * 0.32,
+            left + width * 0.78,
+            base - height * 0.32,
+            weight,
+            colour,
+        );
+    }
+}
+
+/// A magnifying glass.
+fn magnifier(canvas: &mut Canvas<'_>, b: Box_, colour: Rgba) {
+    let radius = b.side as f32 * 0.30;
+    let centre = (
+        b.x as f32 + b.side as f32 * 0.42,
+        b.y as f32 + b.side as f32 * 0.42,
+    );
+    canvas.stroke_circle(centre.0, centre.1, radius, 1.4, colour);
+    // The handle, running out from the rim at forty-five degrees.
+    let out = radius * 0.72;
+    canvas.stroke_line(
+        centre.0 + out,
+        centre.1 + out,
+        b.x as f32 + b.side as f32 - 2.0,
+        b.y as f32 + b.side as f32 - 2.0,
+        1.5,
+        colour,
+    );
+}
+
 /// Which mark goes beside a row.
 ///
 /// Grouped by what the setting *is about* rather than by what kind of
@@ -268,6 +384,18 @@ pub fn row(canvas: &mut Canvas<'_>, id: &Id, x: i32, y: i32, colour: Rgba) {
         Id::ShortcutCancel => cross(canvas, b, colour),
         Id::ShortcutTarget => play(canvas, b, colour),
         Id::ShortcutCommand => prompt(canvas, b, colour),
+        Id::ThemeManaging | Id::ThemeKind => palette(canvas, b, colour),
+        Id::ThemeChosen => contrast(canvas, b, colour),
+        Id::ThemeCursorSize => arrow(canvas, b, colour),
+        Id::ThemeFontSize => letter(canvas, b, colour),
+        Id::ThemeInstallPath | Id::ThemeInstall | Id::ThemeDownload => {
+            download(canvas, b, colour)
+        }
+        Id::ThemeRemove => cross(canvas, b, colour),
+        Id::ThemeBrowse => signal(canvas, b, colour),
+        Id::ThemeSearchText | Id::ThemeSearch | Id::ThemeResult => {
+            magnifier(canvas, b, colour)
+        }
         Id::Note => {}
     }
 }

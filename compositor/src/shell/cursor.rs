@@ -638,7 +638,11 @@ impl crate::state::BitUiState {
     /// does nothing at all when nothing changed.
     pub fn refresh_cursor(&mut self) {
         let state = CursorState {
-            height: self.config.appearance.cursor_height.clamp(8, 128) as u32,
+            height: self
+                .config
+                .themes
+                .cursor_height(self.config.appearance.cursor_height)
+                .clamp(8, 128) as u32,
             dark: self.config.appearance.invert_cursor,
             shape: self.cursor_shape(),
         };

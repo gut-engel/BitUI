@@ -703,6 +703,50 @@ fn paint_text(
 
 #[cfg(test)]
 mod tests {
+    /// No themes installed, for the tests that do not care.
+    static EMPTY_THEMES: std::sync::LazyLock<ui::ThemeState> =
+        std::sync::LazyLock::new(ui::ThemeState::default);
+
+    /// The Themes page with everything on it, and with names longer
+    /// than anything real.
+    ///
+    /// The default state of that page hides most of it: nothing is
+    /// installed, nothing has been searched for, and no result is
+    /// showing. Checking only that state would leave the rows that
+    /// carry a theme's name — the long ones, the ones that clip —
+    /// never drawn by a test at all.
+    fn crowded_themes() -> ui::ThemeState {
+        let long = "WhiteSur-dark-nord-solid-alternative-circle-icon-theme-2024";
+        ui::ThemeState {
+            kind: 0,
+            installed: [
+                vec![long.to_owned(), "Adwaita".to_owned()],
+                vec![long.to_owned()],
+                vec![long.to_owned()],
+                vec!["A Font Family With A Very Long Name Indeed".to_owned()],
+            ],
+            path: "/home/someone/Downloads/a-very-long-archive-name-indeed.tar.xz".to_owned(),
+            search: "a long search for something specific".to_owned(),
+            results: vec![crate::store::Listing {
+                id: "1".to_owned(),
+                name: long.to_owned(),
+                author: "somebody-with-a-long-name".to_owned(),
+                downloads: 1_838_613,
+                score: 92,
+                files: vec![crate::store::Download {
+                    name: "01-WhiteSur-a-long-file-name.tar.xz".to_owned(),
+                    url: "https://example/x".to_owned(),
+                    kilobytes: 5429,
+                    md5: None,
+                }],
+            }],
+            result: 0,
+            busy: false,
+            notice: "Installed WhiteSur-dark, and a long sentence about it besides."
+                .to_owned(),
+        }
+    }
+
     /// A catalogue with nothing in it, for the tests that do not care
     /// what is installed.
     fn empty() -> ui::Catalogue<'static> {
@@ -712,6 +756,7 @@ mod tests {
             apps: &[],
             draft: None,
             text_focus: None,
+            themes: &EMPTY_THEMES,
         }
     }
 
@@ -722,6 +767,7 @@ mod tests {
             apps: &[],
             draft: None,
             text_focus: None,
+            themes: &EMPTY_THEMES,
         }
     }
 
@@ -768,6 +814,7 @@ mod tests {
                     apps: &apps,
                     draft: None,
             text_focus: None,
+            themes: &EMPTY_THEMES,
         };
                 let rows = rows(&settings, pane, &catalogue);
                 let layout = layout(ui_size(w, h), &rows, 0);
@@ -791,6 +838,46 @@ mod tests {
                     h,
                 );
             }
+
+            // The Themes page again with everything showing: the
+            // default state of it hides most of the rows, so a
+            // review of that picture reviews almost nothing.
+            let crowded = crowded_themes();
+            let browsing = Settings {
+                browse_online: true,
+                icon_theme: crowded.installed[0][0].clone(),
+                ..settings.clone()
+            };
+            let catalogue = ui::Catalogue {
+                screens: &[],
+                pictures: &pictures,
+                apps: &apps,
+                draft: None,
+                text_focus: None,
+                themes: &crowded,
+            };
+            let rows = rows(&browsing, Pane::Themes, &catalogue);
+            let tall = 900;
+            let layout = layout(ui_size(w, tall), &rows, 0);
+            let mut data = canvas_of(w, tall);
+            let mut canvas = Canvas::new(&mut data, w, tall).expect("a canvas");
+            paint(
+                &mut canvas,
+                &mut fonts,
+                &Palette::for_dark(dark),
+                Pane::Themes,
+                &rows,
+                &layout,
+                None,
+                None,
+            );
+            let shade = if dark { "dark" } else { "light" };
+            bitui_draw::canvas::dump_reference_image(
+                &format!("settings-themes-full-{shade}"),
+                &data,
+                w,
+                tall,
+            );
         }
     }
 
@@ -839,9 +926,38 @@ mod tests {
             apps: &apps,
             draft: None,
             text_focus: None,
+            themes: &EMPTY_THEMES,
         };
         for pane in Pane::ALL {
             cases.push((pane, ui::rows(&settings, pane, &catalogue)));
+        }
+
+        // And the Themes page with every row it can show, including
+        // the ones that only appear once something is installed or a
+        // search has returned.
+        let crowded = crowded_themes();
+        let browsing = Settings {
+            browse_online: true,
+            icon_theme: crowded.installed[0][0].clone(),
+            ..Settings::default()
+        };
+        for kind in 0..4 {
+            let state = ui::ThemeState {
+                kind,
+                ..crowded.clone()
+            };
+            let catalogue = ui::Catalogue {
+                screens: &screens,
+                pictures: &pictures,
+                apps: &apps,
+                draft: None,
+                text_focus: None,
+                themes: &state,
+            };
+            cases.push((
+                Pane::Themes,
+                ui::rows(&browsing, Pane::Themes, &catalogue),
+            ));
         }
 
         for (pane, rows) in &cases {
