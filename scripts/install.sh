@@ -568,6 +568,15 @@ for group in input video; do
   fi
 done
 
+# Somewhere for Mesa to keep the login screen's compiled shaders.
+# greetd's user has no home, so Mesa tried to create //.cache, was
+# refused, turned the cache off, and recompiled every shader on
+# every start — printing the refusal onto the login screen while it
+# did. Persistent rather than under /run, so this happens once on
+# this machine instead of once a boot.
+run_system install -d -o "$GREETER_USER" -g "$GREETER_USER" -m 0700 /var/cache/bitui
+note "made /var/cache/bitui for the login screen's shader cache"
+
 say "Checking that BitUI can start before making it the login screen"
 if ! run_as_greeter "$BINDIR/bitui-compositor" --check; then
   echo

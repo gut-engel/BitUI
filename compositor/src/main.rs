@@ -37,6 +37,9 @@ fn main() -> Result<()> {
     // logger is.
     let greeter = std::env::args().any(|arg| arg == "--greeter");
 
+    // Before anything touches EGL, which is where Mesa reads this.
+    settle_shader_cache();
+
     // Smithay logs the full GL and EGL extension lists at info, which is
     // hundreds of lines of noise on every start, so those modules are turned
     // down by default. `BITUI_LOG` overrides the whole filter.
@@ -302,4 +305,190 @@ fn preflight() -> std::result::Result<Vec<String>, String> {
     }
 
     Ok(notes)
+}
+
+/// Where Mesa should keep its compiled shaders.
+///
+/// Returns `None` when the environment is already fine and nothing
+/// should be changed.
+///
+/// Mesa keeps compiled shaders under `$XDG_CACHE_HOME`, or `$HOME/.cache`
+/// when that is unset. greetd gives its user no home — `HOME` is unset or
+/// `/` — so Mesa tried to create `//.cache`, was refused, and turned the
+/// cache off, recompiling every shader on every start of the login
+/// screen. It also said so on the screen it was drawing.
+///
+/// Pure, and takes the environment as arguments, so the decision can be
+/// tested without a machine that has the problem.
+fn shader_cache_dir(
+    mesa_dir: Option<&str>,
+    cache_home: Option<&str>,
+    home: Option<&str>,
+    runtime_dir: Option<&str>,
+    shared: &std::path::Path,
+    writable: &dyn Fn(&std::path::Path) -> bool,
+) -> Option<std::path::PathBuf> {
+    let set = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+    };
+
+    // Somebody has already said where it goes. Their choice, not ours.
+    if set(mesa_dir).is_some() || set(cache_home).is_some() {
+        return None;
+    }
+
+    // An ordinary account: Mesa's own default is right, and writing to a
+    // shared directory instead would be worse.
+    if let Some(home) = set(home) {
+        if home != std::path::Path::new("/") && writable(&home) {
+            return None;
+        }
+    }
+
+    // No usable home. Somewhere that survives a reboot first, so the
+    // shaders are compiled once on this machine rather than once per
+    // boot; the runtime directory is a tmpfs and only saves repeats
+    // within one session.
+    if writable(shared) {
+        return Some(shared.to_path_buf());
+    }
+    if let Some(runtime) = set(runtime_dir) {
+        if writable(&runtime) {
+            return Some(runtime.join("bitui-shader-cache"));
+        }
+    }
+    None
+}
+
+/// Apply `shader_cache_dir` to this process.
+fn settle_shader_cache() {
+    let writable = |path: &std::path::Path| {
+        // Writable *by this process*, which is the only question that
+        // matters and the one a permissions bit cannot answer on its own.
+        let probe = path.join(".bitui-write-test");
+        match std::fs::File::create(&probe) {
+            Ok(_) => {
+                let _ = std::fs::remove_file(&probe);
+                true
+            }
+            Err(_) => false,
+        }
+    };
+
+    let shared = std::path::Path::new(SHARED_SHADER_CACHE);
+    let chosen = shader_cache_dir(
+        std::env::var("MESA_SHADER_CACHE_DIR").ok().as_deref(),
+        std::env::var("XDG_CACHE_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+        std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
+        shared,
+        &writable,
+    );
+    let Some(directory) = chosen else { return };
+    if std::fs::create_dir_all(&directory).is_err() {
+        return;
+    }
+    std::env::set_var("XDG_CACHE_HOME", &directory);
+}
+
+/// A cache the login screen can write to, made by the installer.
+const SHARED_SHADER_CACHE: &str = "/var/cache/bitui";
+
+#[cfg(test)]
+mod shader_cache {
+    use super::shader_cache_dir;
+    use std::path::{Path, PathBuf};
+
+    const SHARED: &str = "/var/cache/bitui";
+
+    fn anywhere(_: &Path) -> bool {
+        true
+    }
+    fn nowhere(_: &Path) -> bool {
+        false
+    }
+
+    #[test]
+    fn an_ordinary_account_is_left_alone() {
+        assert_eq!(
+            shader_cache_dir(
+                None,
+                None,
+                Some("/home/someone"),
+                Some("/run/user/1000"),
+                Path::new(SHARED),
+                &anywhere
+            ),
+            None,
+            "Mesa's default is $HOME/.cache and there is nothing wrong with it"
+        );
+    }
+
+    #[test]
+    fn a_choice_already_made_is_not_overruled() {
+        for (mesa, cache) in [(Some("/somewhere"), None), (None, Some("/elsewhere"))] {
+            assert_eq!(
+                shader_cache_dir(mesa, cache, None, None, Path::new(SHARED), &anywhere),
+                None,
+                "whoever set it meant it"
+            );
+        }
+    }
+
+    #[test]
+    fn the_login_screen_gets_somewhere_that_survives_a_reboot() {
+        // greetd's user: HOME unset, or set to a root nobody may write.
+        for home in [None, Some("/"), Some("")] {
+            assert_eq!(
+                shader_cache_dir(
+                    None,
+                    None,
+                    home,
+                    Some("/run/user/968"),
+                    Path::new(SHARED),
+                    &anywhere
+                ),
+                Some(PathBuf::from(SHARED)),
+                "a persistent cache beats a tmpfs one: shaders should be \
+                 compiled once on this machine, not once a boot"
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_shared_cache_it_falls_back_to_the_session() {
+        let only_runtime = |path: &Path| path.starts_with("/run/user");
+        assert_eq!(
+            shader_cache_dir(
+                None,
+                None,
+                Some("/"),
+                Some("/run/user/968"),
+                Path::new(SHARED),
+                &only_runtime
+            ),
+            Some(PathBuf::from("/run/user/968/bitui-shader-cache")),
+            "better than no cache at all, and it still saves every restart \
+             within the session"
+        );
+    }
+
+    #[test]
+    fn a_home_that_cannot_be_written_is_not_used() {
+        assert_eq!(
+            shader_cache_dir(
+                None,
+                None,
+                Some("/home/locked"),
+                None,
+                Path::new(SHARED),
+                &nowhere
+            ),
+            None,
+            "nowhere is writable, so there is nothing honest to suggest"
+        );
+    }
 }
