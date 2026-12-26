@@ -244,6 +244,12 @@ pub fn run(event_loop: &mut EventLoop<'static, BitUiState>, state: &mut BitUiSta
         .min()
         .unwrap_or_else(|| refresh_interval(60_000));
 
+    tracing::info!(
+        interval_ms = frame_interval.as_millis() as u64,
+        fps = format!("{:.1}", 1.0 / frame_interval.as_secs_f64()),
+        "pacing frames"
+    );
+
     let gpu = Rc::new(RefCell::new(gpu));
 
     // Input, before the first frame: a compositor that draws before it can be
@@ -665,9 +671,26 @@ fn sample_edges<F, E>(
 /// millihertz as hertz and the compositor renders one frame a minute, which
 /// looks precisely like a compositor that has hung.
 fn refresh_interval(refresh_mhz: i32) -> Duration {
-    let mhz = refresh_mhz.max(1) as u64;
+    // Clamped to a rate a display could actually have, because the
+    // number comes from the hardware and the hardware sometimes
+    // declines to say. A mode with no pixel clock used to come out of
+    // `mode_refresh_mhz` as 0, and `max(1)` turned one millihertz into
+    // a frame interval of a thousand seconds: a compositor that
+    // repaints once every seventeen minutes looks exactly like one
+    // whose input has died.
+    let mhz = refresh_mhz.clamp(MIN_REFRESH_MHZ, MAX_REFRESH_MHZ) as u64;
     Duration::from_nanos(1_000_000_000_000 / mhz)
 }
+
+/// The slowest refresh BitUI will pace itself to: 10 Hz.
+///
+/// Not a rate any monitor runs at — it is the floor for a *nonsense*
+/// rate. Ten frames a second is poor and perfectly usable; a thousand
+/// seconds a frame is a hang.
+const MIN_REFRESH_MHZ: i32 = 10_000;
+
+/// And the fastest: 1000 Hz. Above this the number is wrong, not fast.
+const MAX_REFRESH_MHZ: i32 = 1_000_000;
 
 /// A connected display and how to drive it.
 #[derive(Debug, Clone)]
@@ -840,11 +863,30 @@ fn mode_refresh_mhz(mode: &smithay::reexports::drm::control::Mode) -> i32 {
     let (_, _, htotal) = mode.hsync();
     let (_, _, vtotal) = mode.vsync();
     let pixels = htotal as u64 * vtotal as u64;
-    if pixels == 0 {
-        return mode.vrefresh() as i32 * 1000;
-    }
     // The clock is in kHz, so this is clock * 1e6 / (htotal * vtotal) mHz.
-    (mode.clock() as u64 * 1_000_000 / pixels) as i32
+    let from_clock = if pixels == 0 {
+        0
+    } else {
+        (mode.clock() as u64 * 1_000_000 / pixels) as i32
+    };
+    if (MIN_REFRESH_MHZ..=MAX_REFRESH_MHZ).contains(&from_clock) {
+        return from_clock;
+    }
+    // No usable clock. A dumb framebuffer often has none: it is not
+    // driving a real timing generator, so there is nothing to divide.
+    // Fall back to what the kernel rounded off, and to 60 Hz when even
+    // that is missing, rather than to a number that stops the desktop.
+    let from_vrefresh = mode.vrefresh() as i32 * 1000;
+    if (MIN_REFRESH_MHZ..=MAX_REFRESH_MHZ).contains(&from_vrefresh) {
+        return from_vrefresh;
+    }
+    tracing::warn!(
+        mode = %mode.name().to_string_lossy(),
+        clock = mode.clock(),
+        vrefresh = mode.vrefresh(),
+        "this display reports no usable refresh rate; pacing to 60 Hz"
+    );
+    60_000
 }
 
 /// Open the GPU to drive, and take the display away from whatever had it.
@@ -1053,10 +1095,34 @@ mod tests {
         assert!(refresh_interval(144_000) < sixty, "144Hz is faster than 60");
     }
 
+    /// The original of this test asserted only that the interval was
+    /// greater than zero, which a thousand seconds satisfies. The
+    /// assertion is now about being *usable*, not merely non-zero.
     #[test]
-    fn a_nonsensical_refresh_rate_does_not_divide_by_zero() {
-        assert!(refresh_interval(0) > Duration::ZERO);
-        assert!(refresh_interval(-1) > Duration::ZERO);
+    fn a_nonsensical_refresh_rate_becomes_a_usable_one() {
+        for nonsense in [0, -1, i32::MIN, 1, 999, i32::MAX] {
+            let interval = refresh_interval(nonsense);
+            assert!(
+                interval <= Duration::from_millis(100),
+                "{nonsense} mHz gave {interval:?}, which is slower than 10 fps"
+            );
+            assert!(
+                interval >= Duration::from_millis(1),
+                "{nonsense} mHz gave {interval:?}, which is faster than 1000 fps"
+            );
+        }
+    }
+
+    /// A real rate is still used exactly as given.
+    #[test]
+    fn a_sensible_refresh_rate_is_left_alone() {
+        let sixty = refresh_interval(60_000);
+        assert!((sixty.as_secs_f64() - 1.0 / 60.0).abs() < 0.0005);
+        let one_forty_four = refresh_interval(144_000);
+        assert!((one_forty_four.as_secs_f64() - 1.0 / 144.0).abs() < 0.0005);
+        // And the slowest real display anybody runs: 24 Hz cinema mode.
+        let twenty_four = refresh_interval(24_000);
+        assert!((twenty_four.as_secs_f64() - 1.0 / 24.0).abs() < 0.001);
     }
 
     #[test]

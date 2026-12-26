@@ -236,6 +236,14 @@ if (( UNINSTALL )); then
     note "removing $WALLDIR"
     run_root rm -rf "$WALLDIR"
   fi
+  if [[ -e "$BINDIR/bitui-update" ]]; then
+    note "removing $BINDIR/bitui-update"
+    run_root rm -f "$BINDIR/bitui-update"
+  fi
+  if [[ -d "$PREFIX/share/bitui" ]]; then
+    note "removing $PREFIX/share/bitui"
+    run_root rm -rf "$PREFIX/share/bitui"
+  fi
   if [[ -f /etc/pam.d/bitui ]]; then
     note "removing /etc/pam.d/bitui"
     run_system rm -f /etc/pam.d/bitui
@@ -427,6 +435,36 @@ done
 if command -v update-desktop-database >/dev/null 2>&1; then
   run_root update-desktop-database "$APPDIR" 2>/dev/null || true
 fi
+
+# --- the updater ----------------------------------------------------------
+#
+# `bitui-update` is the whole of the update story: it fast-forwards the
+# checkout BitUI was built from, rebuilds and reinstalls. The checkout's
+# path is baked in here because this is the only moment anybody knows
+# it; the installed copy of the script is the fallback for when that
+# checkout has been moved or deleted.
+run_root install -d "$PREFIX/share/bitui"
+note "$PREFIX/share/bitui/update.sh"
+run_root install -m 0755 scripts/update.sh "$PREFIX/share/bitui/update.sh"
+
+update_file=$(mktemp)
+trap 'rm -f "$session_file" "$update_file"' EXIT
+cat >"$update_file" <<UPDATER
+#!/usr/bin/env bash
+# Written by BitUI's installer. Do not edit: reinstalling overwrites it.
+#
+# Updates BitUI from the checkout it was installed from, falling back to
+# the copy of the script installed beside it when that checkout is gone.
+set -euo pipefail
+source_dir="$PWD"
+if [[ -d "\$source_dir/.git" && -f "\$source_dir/scripts/update.sh" ]]; then
+  exec bash "\$source_dir/scripts/update.sh" --prefix "$PREFIX" "\$@"
+fi
+echo "  the checkout at \$source_dir is gone; updating a fresh clone instead" >&2
+exec bash "$PREFIX/share/bitui/update.sh" --prefix "$PREFIX" "\$@"
+UPDATER
+note "$BINDIR/bitui-update"
+run_root install -m 0755 "$update_file" "$BINDIR/bitui-update"
 
 # BitUI's own wallpapers. Skipped without complaint when the directory
 # is not there: a source checkout that has not rendered them should
