@@ -71,7 +71,22 @@ fn shown_output(wanted: usize) -> usize {
 
 pub fn run(event_loop: &mut EventLoop<'static, BitUiState>, state: &mut BitUiState) -> Result<()> {
     let (mut graphics, mut winit_events) =
-        winit::init::<GlesRenderer>().map_err(|e| anyhow!("winit backend init failed: {e}"))?;
+        winit::init::<GlesRenderer>().map_err(|e| {
+            // The message smithay gives here is "Failed to initialize
+            // an event loop", which says nothing about the actual
+            // problem: this backend is a window, and there is no
+            // session to put a window in. Somebody reading it on a
+            // black screen after their machine stopped booting to a
+            // desktop deserves better than that.
+            anyhow!(
+                "the nested backend needs an existing Wayland or X11 session to \
+                 open a window inside, and there is none here ({e}).\n\
+                 \n\
+                 If this is a TTY or a login screen, BitUI should be running \
+                 straight on the hardware instead. That is the default now; \
+                 BITUI_BACKEND=drm forces it."
+            )
+        })?;
 
     // BitUI draws its own pointer, so the host's must go: otherwise two
     // pointers follow the mouse around the nested window.

@@ -12,8 +12,6 @@
 set -euo pipefail
 
 PREFIX="${PREFIX:-/usr/local}"
-BINDIR="$PREFIX/bin"
-SESSIONDIR="$PREFIX/share/wayland-sessions"
 DO_GREETER=0
 UNINSTALL=0
 ASSUME_YES=0
@@ -29,7 +27,7 @@ BINARIES=(bitui-compositor bitui-settings bitui-terminal bitui-files bitui-greet
 # be the one thing on the machine that could not be launched the
 # normal way.
 APPLICATIONS=(org.bitui.Settings org.bitui.Terminal org.bitui.Files)
-APPDIR="$PREFIX/share/applications"
+
 
 usage() {
   cat <<'USAGE'
@@ -54,7 +52,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --greeter) DO_GREETER=1 ;;
     --uninstall) UNINSTALL=1 ;;
-    --prefix) PREFIX="$2"; BINDIR="$PREFIX/bin"; SESSIONDIR="$PREFIX/share/wayland-sessions"; shift ;;
+    --prefix) PREFIX="$2"; shift ;;
     --skip-tests) SKIP_TESTS=1 ;;
     --start) START_GREETER=1 ;;
     --yes|-y) ASSUME_YES=1 ;;
@@ -128,6 +126,23 @@ run_as_greeter_can_read() {
   [[ "${mode:7:3}" == *r* ]]
 }
 
+# Run something as the user greetd will run the greeter as.
+#
+# WAYLAND_DISPLAY and DISPLAY are cleared deliberately: the point is
+# to ask whether BitUI could start the way greetd will start it,
+# from a bare TTY, not the way it starts inside whatever session is
+# running the installer.
+run_as_greeter() {
+  local user="${BITUI_GREETER_USER:-greeter}"
+  if [[ $EUID -eq 0 ]]; then
+    setpriv --reuid "$user" --regid "$user" --clear-groups \
+      env -u WAYLAND_DISPLAY -u DISPLAY "$@" 2>/dev/null \
+      || sudo -u "$user" env -u WAYLAND_DISPLAY -u DISPLAY "$@"
+  else
+    sudo -u "$user" env -u WAYLAND_DISPLAY -u DISPLAY "$@"
+  fi
+}
+
 # Everything that writes outside the build tree goes through this, so the
 # whole script can be read for what it touches.
 run_root() {
@@ -137,6 +152,32 @@ run_root() {
     sudo "$@"
   fi
 }
+
+# For things that are always outside $PREFIX: /etc, systemd units.
+#
+# `run_root` asks whether $PREFIX needs root, which is the right
+# question for $PREFIX and the wrong one for /etc. Installing into a
+# directory you own took the no-sudo branch and then tried to write
+# /etc/pam.d/bitui as yourself, which fails — so a --prefix install
+# could not set up the lock screen at all.
+run_system() {
+  if [[ $EUID -eq 0 ]]; then
+    "$@"
+  else
+    sudo "$@"
+  fi
+}
+
+# Everything under $PREFIX, worked out here rather than beside the
+# default at the top. They used to be set up there and patched again
+# inside --prefix, and the third one added later was not patched:
+# `--prefix /tmp/x` then installed the binaries where it was asked
+# and the desktop entries into /usr/local, which failed on a machine
+# where that needs root. One place to change, so there is no second
+# place to forget.
+BINDIR="$PREFIX/bin"
+SESSIONDIR="$PREFIX/share/wayland-sessions"
+APPDIR="$PREFIX/share/applications"
 
 if (( UNINSTALL )); then
   say "Removing BitUI from $PREFIX"
@@ -161,7 +202,7 @@ if (( UNINSTALL )); then
   fi
   if [[ -f /etc/pam.d/bitui ]]; then
     note "removing /etc/pam.d/bitui"
-    run_root rm -f /etc/pam.d/bitui
+    run_system rm -f /etc/pam.d/bitui
   fi
   warn "greetd's own config is left alone: check /etc/greetd/config.toml"
   warn "if you pointed it at BitUI, or you will have no login screen."
@@ -206,6 +247,19 @@ for lib in "${!NEEDED_LIBS[@]}"; do
     warn "missing $lib (${NEEDED_LIBS[$lib]})"
   fi
 done
+
+# A font. BitUI draws every character itself and cannot start
+# without one, and a minimal Arch install ships none — which is how
+# a machine ended up with a login screen that would not come up.
+# Checked here, before the build, so --skip-tests cannot step past
+# it: skipping the tests is reasonable, and it must not also skip
+# finding out that the desktop cannot run.
+if ! fc-match sans >/dev/null 2>&1 \
+  && ! find /usr/share/fonts /usr/local/share/fonts -name '*.ttf' -o \
+          -name '*.otf' 2>/dev/null | grep -q .; then
+  missing_pkgs+=(ttf-dejavu)
+  warn "no font is installed; BitUI draws its own text and needs one"
+fi
 
 if ! command -v cargo >/dev/null; then
   missing_pkgs+=(rust)
@@ -333,8 +387,8 @@ elif [[ -f /etc/pam.d/system-auth ]]; then
 auth     include   system-auth
 account  include   system-auth
 PAM
-  run_root install -d /etc/pam.d
-  run_root install -m 0644 "$pam_file" /etc/pam.d/bitui
+  run_system install -d /etc/pam.d
+  run_system install -m 0644 "$pam_file" /etc/pam.d/bitui
   rm -f "$pam_file"
   note "wrote /etc/pam.d/bitui"
 elif [[ -f /etc/pam.d/common-auth ]]; then
@@ -344,8 +398,8 @@ elif [[ -f /etc/pam.d/common-auth ]]; then
 auth     include   common-auth
 account  include   common-account
 PAM
-  run_root install -d /etc/pam.d
-  run_root install -m 0644 "$pam_file" /etc/pam.d/bitui
+  run_system install -d /etc/pam.d
+  run_system install -m 0644 "$pam_file" /etc/pam.d/bitui
   rm -f "$pam_file"
   note "wrote /etc/pam.d/bitui"
 else
@@ -433,7 +487,7 @@ fi
 if [[ -f /etc/greetd/config.toml ]]; then
   backup="/etc/greetd/config.toml.before-bitui.$(date +%Y%m%d%H%M%S)"
   note "backing up the existing config to $backup"
-  run_root cp /etc/greetd/config.toml "$backup"
+  run_system cp /etc/greetd/config.toml "$backup"
 fi
 
 greeter_config=$(mktemp)
@@ -449,8 +503,8 @@ vt = 1
 command = "$BINDIR/bitui-compositor --greeter"
 user = "greeter"
 CONFIG
-run_root install -d /etc/greetd
-run_root install -m 0644 "$greeter_config" /etc/greetd/config.toml
+run_system install -d /etc/greetd
+run_system install -m 0644 "$greeter_config" /etc/greetd/config.toml
 rm -f "$greeter_config"
 note "wrote /etc/greetd/config.toml"
 
@@ -458,10 +512,25 @@ note "wrote /etc/greetd/config.toml"
 for other in gdm sddm lightdm lxdm; do
   if systemctl is-enabled "$other" >/dev/null 2>&1; then
     note "disabling $other, which would otherwise fight greetd for the screen"
-    run_root systemctl disable "$other"
+    run_system systemctl disable "$other"
   fi
 done
-run_root systemctl enable greetd
+# Ask the compositor whether it could actually start, before making
+# it the only way into the machine. This is the check that was
+# missing: greetd was enabled, the compositor could not find a font,
+# and the first anybody knew of it was a black screen after a
+# reboot. Run as the greeter's own user, because that is who will
+# run it for real.
+say "Checking that BitUI can start before making it the login screen"
+if ! run_as_greeter "$BINDIR/bitui-compositor" --check; then
+  echo
+  warn "BitUI cannot start on this machine, so greetd has NOT been enabled."
+  warn "Your current login is untouched. Fix what it reported above and"
+  warn "run this again with --greeter."
+  exit 1
+fi
+
+run_system systemctl enable greetd
 
 echo
 say "The login screen is set up"
@@ -497,7 +566,7 @@ note "starting greetd"
 # Detached, because this script is about to be killed by what it is
 # starting: systemd would otherwise report a failure that is really just
 # the terminal going away.
-run_root systemctl start greetd &
+run_system systemctl start greetd &
 disown 2>/dev/null || true
 sleep 2
 note "greetd started. If you are reading this, the session did not change"

@@ -56,6 +56,37 @@ smithay::backend::allocator=warn";
     // toolkit's idea of it.
     let greeter = std::env::args().any(|arg| arg == "--greeter");
 
+    // `--check` answers "would this start?" and exits. The installer
+    // runs it before enabling greetd, because enabling a login
+    // manager that cannot start is how a machine ends up with no way
+    // to log in — which is exactly what happened: the compositor
+    // needed a font the machine did not have, and the first anyone
+    // knew of it was a black screen after a reboot.
+    if std::env::args().any(|arg| arg == "--check") {
+        return match preflight() {
+            Ok(notes) => {
+                for note in notes {
+                    println!("ok: {note}");
+                }
+                println!("BitUI can start on this machine.");
+                Ok(())
+            }
+            Err(trouble) => {
+                eprintln!("BitUI cannot start on this machine:");
+                eprintln!("  {trouble}");
+                std::process::exit(1);
+            }
+        };
+    }
+
+    // The session this process was started from, read before
+    // anything else runs. Which backend to use depends on whether
+    // there is one, and the compositor goes on to create a display
+    // of its own — so this has to be the first thing asked, while
+    // the answer is still about the host.
+    let host_wayland = std::env::var("WAYLAND_DISPLAY").ok();
+    let host_x11 = std::env::var("DISPLAY").ok();
+
     let mut event_loop: EventLoop<BitUiState> =
         EventLoop::try_new().context("failed to create event loop")?;
     let display: Display<BitUiState> =
@@ -140,13 +171,84 @@ smithay::backend::allocator=warn";
     // Children that should talk to BitUI get the variable set on their own
     // Command (see `BitUiState::socket_name`), never process-wide.
 
-    // Select backend: DRM/KMS for bare metal, nested for development
-    let backend = std::env::var("BITUI_BACKEND").unwrap_or_else(|_| "nested".to_string());
-    match backend.as_str() {
-        "drm" => backend::drm::run(&mut event_loop, &mut state)?,
-        _ => backend::nested::run(&mut event_loop, &mut state)?,
+    // DRM on bare metal, nested inside an existing session. Worked
+    // out from the host display captured at startup, never from the
+    // environment as it stands now: by this point the compositor has
+    // a socket of its own, and reading WAYLAND_DISPLAY here would
+    // eventually mean reading its own.
+    let choice = backend::choose(
+        std::env::var("BITUI_BACKEND").ok().as_deref(),
+        host_wayland.as_deref(),
+        host_x11.as_deref(),
+    );
+    tracing::info!(?choice, "backend chosen");
+    match choice {
+        backend::Choice::Drm => backend::drm::run(&mut event_loop, &mut state)?,
+        backend::Choice::Nested => backend::nested::run(&mut event_loop, &mut state)?,
     }
 
     tracing::info!("BitUI compositor exiting");
     Ok(())
+}
+
+/// Whether this machine has what the compositor needs to draw.
+///
+/// Deliberately cheap and side-effect free: it opens no device and
+/// takes over no screen, so it can be run from an installer or over
+/// SSH. It checks the things whose absence stops the compositor
+/// dead rather than degrading it.
+fn preflight() -> std::result::Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+
+    // A font. Without one nothing can be drawn at all, and a
+    // minimal Arch install ships none: this is the one that bit.
+    match bitui_draw::text::Font::discover(None) {
+        Some(font) => notes.push(format!("font: {}", font.path().display())),
+        None => {
+            return Err(
+                "no font was found. BitUI draws its own text and cannot start \
+                 without one.\n  Install any family, for example:\n    \
+                 Arch:   sudo pacman -S ttf-dejavu\n    \
+                 Debian: sudo apt install fonts-dejavu-core"
+                    .to_owned(),
+            )
+        }
+    }
+
+    // Somewhere to render. Nested inside a session is fine; from a
+    // TTY it needs a DRM device, and a machine with none is a
+    // machine with no graphics.
+    let host = std::env::var("WAYLAND_DISPLAY")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            std::env::var("DISPLAY")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        });
+    match host {
+        Some(display) => notes.push(format!("display: nesting inside {display}")),
+        None => {
+            let cards: Vec<String> = std::fs::read_dir("/dev/dri")
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter_map(|entry| entry.file_name().into_string().ok())
+                        .filter(|name| name.starts_with("card"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if cards.is_empty() {
+                return Err(
+                    "no display to nest inside and no DRM device in /dev/dri, so \
+                     there is nowhere to draw.\n  If this is a virtual machine, \
+                     give it a virtio-gpu or QXL display."
+                        .to_owned(),
+                );
+            }
+            notes.push(format!("display: DRM, {}", cards.join(", ")));
+        }
+    }
+
+    Ok(notes)
 }

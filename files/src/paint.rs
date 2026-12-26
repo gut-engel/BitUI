@@ -831,8 +831,24 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{Duration, UNIX_EPOCH};
 
-    fn plain_font() -> Font {
-        Font::discover(None).expect("a font on the system")
+    /// A font, if this machine has one.
+    ///
+    /// `None` rather than a panic: a minimal Arch install ships no
+    /// fonts at all, and these tests panicking there told somebody
+    /// their build was broken when it was not. They skipped the
+    /// tests to get past it, which skipped the rest of the suite
+    /// too — so the real problem was not found until the desktop
+    /// would not start. A test that cannot run should say so and
+    /// step aside, loudly enough to read.
+    fn plain_font() -> Option<Font> {
+        let font = Font::discover(None);
+        if font.is_none() {
+            eprintln!(
+                "skipping: no font found on this machine. BitUI needs one \
+                 to draw anything; install ttf-dejavu or any other family."
+            );
+        }
+        font
     }
 
     fn entries(names: &[&str]) -> Vec<Entry> {
@@ -890,15 +906,21 @@ mod tests {
     }
 
     /// Paint a whole window with sensible contents.
-    fn window(width: i32, height: i32, view: View, names: &[&str], selected: &[usize]) -> Shot {
+    fn window(
+        width: i32,
+        height: i32,
+        view: View,
+        names: &[&str],
+        selected: &[usize],
+    ) -> Option<Shot> {
         let places = places();
         let items = entries(names);
         let crumbs = crate::history::crumbs(std::path::Path::new("/home/someone/Documents"));
-        let mut font = plain_font();
+        let mut font = plain_font()?;
         // A bold face if the system has one, and the same face
         // again if it does not: the headings are then simply not
         // bold, rather than missing.
-        let mut bold = Font::discover_strong(None).unwrap_or_else(plain_font);
+        let mut bold = Font::discover_strong(None).or_else(|| Font::discover(None))?;
         let widths: Vec<i32> = crumbs
             .iter()
             .map(|(name, _)| font.measure(name, 13.0))
@@ -953,16 +975,16 @@ mod tests {
             };
             draw(&mut canvas, &mut tools, &scene, Palette::for_dark(true));
         }
-        Shot {
+        Some(Shot {
             data,
             width,
             height,
-        }
+        })
     }
 
     #[test]
     fn a_window_paints_every_pixel_it_is_given() {
-        let shot = window(900, 600, View::List, &["a.txt", "b.png"], &[]);
+        let Some(shot) = window(900, 600, View::List, &["a.txt", "b.png"], &[]) else { return };
         // No transparent gap anywhere: a hole would show the
         // desktop through the window.
         let clear = shot
@@ -979,13 +1001,13 @@ mod tests {
         // minimum, so painting it into a small buffer must clip
         // rather than run off the end — which would panic or
         // corrupt memory if any primitive wrote out of bounds.
-        let _ = window(ui::MIN_WIDTH, ui::MIN_HEIGHT, View::List, &["a.txt"], &[]);
-        let _ = window(ui::MIN_WIDTH, ui::MIN_HEIGHT, View::Icons, &["a.txt"], &[]);
+        let Some(_) = window(ui::MIN_WIDTH, ui::MIN_HEIGHT, View::List, &["a.txt"], &[]) else { return };
+        let Some(_) = window(ui::MIN_WIDTH, ui::MIN_HEIGHT, View::Icons, &["a.txt"], &[]) else { return };
     }
 
     #[test]
     fn text_is_cut_to_fit_rather_than_overflowing() {
-        let mut font = plain_font();
+        let Some(mut font) = plain_font() else { return };
         let long = "an extremely long file name that will not fit anywhere at all.txt";
         for room in [10, 40, 90, 200] {
             let shown = fit(&mut font, long, 12.0, room);
@@ -1003,7 +1025,7 @@ mod tests {
 
     #[test]
     fn a_name_being_typed_shows_its_end_not_its_beginning() {
-        let mut font = plain_font();
+        let Some(mut font) = plain_font() else { return };
         let typed = "a very long name the person is still typing";
         let shown = fit_end(&mut font, typed, 12.0, 60);
         assert!(font.measure(&shown, 12.0) <= 60);
@@ -1015,7 +1037,7 @@ mod tests {
 
     #[test]
     fn a_name_in_icon_view_wraps_to_two_lines_at_most() {
-        let mut font = plain_font();
+        let Some(mut font) = plain_font() else { return };
         let lines = wrap_two(&mut font, "a-very-long-single-word-filename.txt", 11.5, 94);
         assert!(lines.len() <= 2, "{lines:?}");
         for line in &lines {
@@ -1030,7 +1052,7 @@ mod tests {
 
     #[test]
     fn a_selected_row_is_drawn_in_the_accent() {
-        let shot = window(900, 600, View::List, &["a.txt", "b.txt", "c.txt"], &[1]);
+        let Some(shot) = window(900, 600, View::List, &["a.txt", "b.txt", "c.txt"], &[1]) else { return };
         let places_ = places();
         let items = entries(&["a.txt", "b.txt", "c.txt"]);
         let layout = ui::layout(900, 600, &places_, &[50], items.len(), View::List, 0, false);
@@ -1054,7 +1076,7 @@ mod tests {
 
     #[test]
     fn an_empty_folder_says_so() {
-        let shot = window(900, 600, View::List, &[], &[]);
+        let Some(shot) = window(900, 600, View::List, &[], &[]) else { return };
         // Something is drawn in the middle of the content area
         // that is not the background.
         let background = Palette::for_dark(true).content;
@@ -1098,8 +1120,11 @@ mod tests {
             let places_ = places();
             let items = entries(&names);
             let crumbs = crate::history::crumbs(std::path::Path::new("/home/someone/Documents"));
-            let mut font = plain_font();
-            let mut bold = Font::discover_strong(None).unwrap_or_else(plain_font);
+            let Some(mut font) = plain_font() else { return };
+            let Some(mut bold) = Font::discover_strong(None).or_else(|| Font::discover(None))
+            else {
+                return;
+            };
             let widths: Vec<i32> = crumbs
                 .iter()
                 .map(|(name, _)| font.measure(name, 13.0))
@@ -1162,7 +1187,7 @@ mod tests {
                 "notes.txt",
                 "run",
             ];
-            let shot = window(900, 520, view, &names, &[2]);
+            let Some(shot) = window(900, 520, view, &names, &[2]) else { return };
             bitui_draw::canvas::dump_reference_image(
                 name,
                 &shot.data,

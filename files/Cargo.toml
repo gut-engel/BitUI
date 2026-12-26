@@ -15,14 +15,5 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# Icon themes ship SVG almost exclusively now, so using the icon pack
-# a person has installed means rendering SVG.
-#
-# Default features are off on purpose: the full set pulls in a font
-# database and a system-font scanner for SVG `<text>`, which icon
-# artwork does not use and which would cost more than the rest of this
-# application put together.
-["raster-images"]
-
 [dev-dependencies]
 bitui-draw = { path = "../draw", features = ["testing", "images", "icons"] }
