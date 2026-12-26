@@ -20,7 +20,16 @@ ASSUME_YES=0
 SKIP_TESTS=0
 START_GREETER=0
 
-BINARIES=(bitui-compositor bitui-settings bitui-terminal bitui-greeter)
+BINARIES=(bitui-compositor bitui-settings bitui-terminal bitui-files bitui-greeter)
+
+# BitUI's own applications, as desktop entries. Without these the
+# launcher and the Dock do not know they exist: both read .desktop
+# files, which is where that information lives on Linux, and a
+# desktop that kept its own private list of its own programs would
+# be the one thing on the machine that could not be launched the
+# normal way.
+APPLICATIONS=(org.bitui.Settings org.bitui.Terminal org.bitui.Files)
+APPDIR="$PREFIX/share/applications"
 
 usage() {
   cat <<'USAGE'
@@ -92,6 +101,33 @@ needs_root() {
   [[ ! -w "$dir" ]]
 }
 
+# Whether the greeter's user could read a file. Checked with `sudo -u`
+# rather than by reading the mode bits, because the answer depends on
+# every directory above it too: a 0755 binary inside a 0700 home is
+# not readable, and that is exactly the case worth catching.
+run_as_greeter_can_read() {
+  local path="$1"
+  # No sudo, no way to ask — and no way to have installed system-wide
+  # either, so the question does not arise.
+  command -v sudo >/dev/null 2>&1 || return 0
+  sudo -n -u "${BITUI_GREETER_USER:-greeter}" test -r "$path" 2>/dev/null && return 0
+  # `sudo -n` fails when it would need a password rather than because
+  # the file is unreadable. Fall back to walking the path: readable by
+  # others at every level, or it is not readable by the greeter.
+  local dir
+  dir=$(dirname "$path")
+  while [[ "$dir" != "/" ]]; do
+    [[ -r "$dir" ]] || return 1
+    local mode
+    mode=$(stat -c '%A' "$dir" 2>/dev/null) || return 0
+    [[ "${mode:7:3}" == *r* && "${mode:7:3}" == *x* ]] || return 1
+    dir=$(dirname "$dir")
+  done
+  local mode
+  mode=$(stat -c '%A' "$path" 2>/dev/null) || return 0
+  [[ "${mode:7:3}" == *r* ]]
+}
+
 # Everything that writes outside the build tree goes through this, so the
 # whole script can be read for what it touches.
 run_root() {
@@ -113,6 +149,15 @@ if (( UNINSTALL )); then
   if [[ -e "$SESSIONDIR/bitui.desktop" ]]; then
     note "removing $SESSIONDIR/bitui.desktop"
     run_root rm -f "$SESSIONDIR/bitui.desktop"
+  fi
+  for app in "${APPLICATIONS[@]}"; do
+    if [[ -e "$APPDIR/$app.desktop" ]]; then
+      note "removing $APPDIR/$app.desktop"
+      run_root rm -f "$APPDIR/$app.desktop"
+    fi
+  done
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    run_root update-desktop-database "$APPDIR" 2>/dev/null || true
   fi
   if [[ -f /etc/pam.d/bitui ]]; then
     note "removing /etc/pam.d/bitui"
@@ -218,7 +263,7 @@ fi
 # --- install --------------------------------------------------------------
 
 say "Installing into $PREFIX"
-run_root install -d "$BINDIR" "$SESSIONDIR"
+run_root install -d "$BINDIR" "$SESSIONDIR" "$APPDIR"
 for binary in "${BINARIES[@]}"; do
   if [[ ! -f "target/release/$binary" ]]; then
     echo "target/release/$binary was not built" >&2
@@ -240,6 +285,25 @@ DesktopNames=BitUI
 DESKTOP
 note "$SESSIONDIR/bitui.desktop"
 run_root install -m 0644 "$session_file" "$SESSIONDIR/bitui.desktop"
+
+# BitUI's own applications. The entries name `bitui-settings` and
+# friends without a path, so they are found on PATH: an entry
+# naming $BINDIR would stop working the moment somebody installed
+# somewhere else, and PATH is what every other application's entry
+# relies on.
+for app in "${APPLICATIONS[@]}"; do
+  entry="data/applications/$app.desktop"
+  if [[ ! -f "$entry" ]]; then
+    warn "$entry is missing from the source tree; skipping"
+    continue
+  fi
+  note "$APPDIR/$app.desktop"
+  run_root install -m 0644 "$entry" "$APPDIR/$app.desktop"
+done
+# So the entries are visible to everything else without a logout.
+if command -v update-desktop-database >/dev/null 2>&1; then
+  run_root update-desktop-database "$APPDIR" 2>/dev/null || true
+fi
 
 say "Installed"
 note "Log out and pick BitUI from your login screen's session list."
@@ -320,6 +384,48 @@ fi
 if ! confirm "Point greetd at BitUI's login screen?"; then
   note "Left alone."
   exit 0
+fi
+
+# --- the two ways this leaves a machine with no graphical login ----------
+#
+# Both are checked before anything is enabled, because the failure
+# shows up at the next boot — by which time the way to fix it is a
+# TTY, and the person is looking at a black screen wondering what
+# happened.
+
+# 1. greetd runs the greeter as another user. If that user does not
+#    exist, greetd starts, fails, and nothing comes up. Arch's
+#    package creates it; a greetd built from source does not.
+GREETER_USER="${BITUI_GREETER_USER:-greeter}"
+if ! id -u "$GREETER_USER" >/dev/null 2>&1; then
+  warn "there is no '$GREETER_USER' user for greetd to run the greeter as."
+  note "greetd would start at boot, fail, and leave you with no login"
+  note "screen. Create it first:"
+  note "    sudo useradd -r -M -G video -s /usr/bin/nologin $GREETER_USER"
+  note "then run this again with --greeter."
+  exit 1
+fi
+
+# 2. The greeter runs as that user and has to be able to read the
+#    compositor. Installing into a home directory and then pointing
+#    greetd at it is the quiet version of this: $BINDIR is 0700 on
+#    most systems, so the binary is there and unreadable.
+if ! run_as_greeter_can_read "$BINDIR/bitui-compositor"; then
+  warn "'$GREETER_USER' cannot read $BINDIR/bitui-compositor."
+  note "greetd runs the greeter as that user, so it would fail at boot."
+  note "This is what happens when BitUI is installed under a home"
+  note "directory. Install it somewhere every user can reach:"
+  note "    sudo scripts/install.sh --prefix /usr/local --greeter"
+  exit 1
+fi
+
+# 3. And there has to be a unit to enable at all.
+if ! systemctl list-unit-files greetd.service >/dev/null 2>&1 \
+  || ! systemctl cat greetd.service >/dev/null 2>&1; then
+  warn "greetd is installed but has no systemd unit, so nothing would"
+  warn "start it at boot. Install greetd through your package manager"
+  warn "rather than by hand, or write the unit yourself."
+  exit 1
 fi
 
 # Keep whatever is there now. This is the file that decides whether the

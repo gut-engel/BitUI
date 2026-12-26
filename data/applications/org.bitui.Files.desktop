@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+GenericName=File Manager
+Comment=Browse and organise your files
+Icon=system-file-manager
+# %f, not %U: it takes a plain path as its first argument and does
+# not parse file:// URIs.
+Exec=bitui-files %f
+Terminal=false
+Categories=System;FileTools;FileManager;
+Keywords=folder;directory;browser;explorer;
+StartupWMClass=org.bitui.Files
+StartupNotify=true
+# So "open the containing folder" from another application comes
+# here, and so a folder opens in Files when it is double-clicked.
+MimeType=inode/directory;

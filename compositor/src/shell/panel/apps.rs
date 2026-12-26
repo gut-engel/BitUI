@@ -724,3 +724,111 @@ Exec=ghostty --new-window
         assert_eq!(scale(&rgba, 2, 2, 2).pixels, rgba);
     }
 }
+
+#[cfg(test)]
+mod shipped_entries {
+    use super::*;
+
+    /// The desktop entries BitUI installs for its own applications.
+    ///
+    /// Read from the source tree and put through the same parser
+    /// the launcher uses. Without entries that this accepts, BitUI's
+    /// own programs are the only ones on the machine that cannot be
+    /// started from the launcher — and nothing else in the test
+    /// suite would notice, because the parser would simply return
+    /// `None` and the Dock would show one fewer tile.
+    fn shipped() -> Vec<(String, String)> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("the workspace root")
+            .join("data/applications");
+        let mut found = Vec::new();
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            return found;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            let id = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or_default()
+                .to_owned();
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                found.push((id, text));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn every_entry_bitui_ships_is_one_the_launcher_can_read() {
+        let shipped = shipped();
+        assert_eq!(
+            shipped.len(),
+            3,
+            "expected Settings, Terminal and Files; found {:?}",
+            shipped.iter().map(|(id, _)| id).collect::<Vec<_>>()
+        );
+        for (id, text) in &shipped {
+            let app = parse(text, id).unwrap_or_else(|| panic!("{id} did not parse"));
+            assert!(!app.name.is_empty(), "{id} has no name");
+            assert!(!app.command.is_empty(), "{id} has no command");
+            // Named without a path, so it is found on PATH wherever
+            // the person installed it.
+            assert!(
+                !app.command.starts_with('/'),
+                "{id} names an absolute path: {}",
+                app.command
+            );
+            assert!(
+                app.command.starts_with("bitui-"),
+                "{id} runs {:?}, which is not one of BitUI's",
+                app.command
+            );
+            // An icon from the theme, so it looks like the rest of
+            // the desktop rather than like the one application that
+            // ignored your icon pack.
+            let icon = app.icon.as_deref().unwrap_or_default();
+            assert!(!icon.is_empty(), "{id} has no icon");
+            assert!(
+                !icon.starts_with('/'),
+                "{id} points at a file instead of naming a theme icon: {icon}"
+            );
+            // And the window it opens has to be matched back to it,
+            // or the Dock draws a second tile beside the first.
+            assert_eq!(
+                app.wm_class.as_deref(),
+                Some(id.as_str()),
+                "{id}'s StartupWMClass does not match its own id"
+            );
+            assert!(!app.terminal, "{id} should not ask for a terminal");
+        }
+    }
+
+    /// The app ids the entries claim must be the ones the windows
+    /// actually report, or the Dock cannot match them.
+    #[test]
+    fn the_entries_name_the_app_ids_the_programs_really_use() {
+        let ids: Vec<String> = shipped().into_iter().map(|(id, _)| id).collect();
+        for wanted in ["org.bitui.Settings", "org.bitui.Terminal", "org.bitui.Files"] {
+            assert!(ids.iter().any(|id| id == wanted), "{wanted} is not shipped");
+        }
+    }
+
+    /// Field codes are taken out before the command is run.
+    #[test]
+    fn the_file_managers_field_code_does_not_reach_the_command_line() {
+        let (_, text) = shipped()
+            .into_iter()
+            .find(|(id, _)| id == "org.bitui.Files")
+            .expect("the Files entry");
+        let app = parse(&text, "org.bitui.Files").expect("it parses");
+        // `%f` is for the launcher to fill in, not something to
+        // hand to the program as a literal argument.
+        assert_eq!(app.command, "bitui-files");
+    }
+}

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal
+GenericName=Terminal Emulator
+Comment=Run commands
+Icon=utilities-terminal
+Exec=bitui-terminal
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;console;
+StartupWMClass=org.bitui.Terminal
+StartupNotify=true

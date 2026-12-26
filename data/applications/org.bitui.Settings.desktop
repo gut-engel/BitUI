@@ -1,0 +1,19 @@
+[Desktop Entry]
+Type=Application
+Name=Settings
+GenericName=Desktop Settings
+Comment=Change how BitUI looks and behaves
+# A theme icon name, not a file BitUI ships. BitUI has no icon theme
+# of its own, so its applications take their icons from whichever
+# one you have installed, the same as everything else on the
+# desktop. Every theme has these three.
+Icon=preferences-system
+Exec=bitui-settings
+Terminal=false
+Categories=Settings;DesktopSettings;
+Keywords=preferences;configuration;theme;wallpaper;display;
+# What the window calls itself, so the Dock can tell that the window
+# that just opened belongs to this entry rather than drawing a
+# second, lettered tile beside it.
+StartupWMClass=org.bitui.Settings
+StartupNotify=true
