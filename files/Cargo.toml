@@ -1,0 +1,37 @@
+[package]
+name = "bitui-files"
+version = "0.1.0"
+edition = "2021"
+description = "BitUI's file manager"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+bitui-draw = { path = "../draw", features = ["images"] }
+smithay-client-toolkit = "0.21"
+xkbcommon = "0.8"
+wayland-client = "0.31"
+smithay = { version = "0.7", default-features = false }
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Icon themes ship SVG almost exclusively now, so using the icon pack
+# a person has installed means rendering SVG.
+#
+# Default features are off on purpose: the full set pulls in a font
+# database and a system-font scanner for SVG `<text>`, which icon
+# artwork does not use and which would cost more than the rest of this
+# application put together.
+[dependencies.resvg]
+version = "0.45"
+default-features = false
+# Some themes embed a bitmap inside an SVG — WhiteSur does for a few
+# of its application icons — and without this they render as a hole.
+# The decoder is the `image` crate, which is already here for
+# wallpapers, so it costs nothing new. `text` stays off: it would
+# pull in a font database to render SVG `<text>`, which icon artwork
+# does not use.
+features = ["raster-images"]
+
+[dev-dependencies]
+bitui-draw = { path = "../draw", features = ["testing", "images"] }

@@ -4,7 +4,7 @@
 # directory, so a probe build does not recompile Smithay from scratch.
 [workspace]
 resolver = "2"
-members = ["compositor", "draw", "greeter", "settings", "terminal", "tools/probe"]
+members = ["compositor", "draw", "files", "greeter", "settings", "terminal", "tools/probe"]
 
 [profile.release]
 lto = "fat"
