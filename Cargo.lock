@@ -314,6 +314,7 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "image",
+ "resvg",
  "smithay",
  "tracing",
 ]
@@ -324,7 +325,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bitui-draw",
- "resvg",
  "smithay",
  "smithay-client-toolkit 0.21.1",
  "tracing",

@@ -30,6 +30,8 @@ testing = []
 # links this crate too and has no use for a JPEG decoder, and the feature
 # is the difference between a small dependency tree and a large one.
 images = ["dep:image"]
+# Icons from the system's icon theme, which means an SVG renderer.
+icons = ["images", "dep:resvg"]
 
 [dependencies]
 # Only `smithay::utils` — the geometry types both ends already speak. No
@@ -46,3 +48,9 @@ version = "0.25"
 optional = true
 default-features = false
 features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"]
+
+[dependencies.resvg]
+version = "0.45"
+default-features = false
+features = ["raster-images"]
+optional = true

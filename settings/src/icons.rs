@@ -424,6 +424,7 @@ pub fn row(canvas: &mut Canvas<'_>, id: &Id, x: i32, y: i32, colour: Rgba) {
         Id::ShortcutCommand => prompt(canvas, b, colour),
         Id::ThemeManaging | Id::ThemeKind => palette(canvas, b, colour),
         Id::ThemeChosen => contrast(canvas, b, colour),
+        Id::ThemeSample => {}
         Id::ThemeCursorSize => arrow(canvas, b, colour),
         Id::ThemeFontSize => letter(canvas, b, colour),
         Id::ThemeInstallPath | Id::ThemeInstall | Id::ThemeDownload => {

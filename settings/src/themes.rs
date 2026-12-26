@@ -126,9 +126,12 @@ pub fn looks_like(kind: Kind, inside: &[String]) -> bool {
         // a cursor theme has one too.
         Kind::Icons => {
             has("index.theme")
-                && inside
-                    .iter()
-                    .any(|entry| entry == "scalable" || entry == "symbolic" || is_size_folder(entry))
+                && inside.iter().any(|entry| {
+                    entry == "scalable"
+                        || entry == "symbolic"
+                        || is_size_folder(entry)
+                        || is_context_folder(entry)
+                })
         }
         // A cursor theme is a directory with `cursors` in it. That
         // is the whole of the specification.
@@ -163,6 +166,40 @@ pub fn is_size_folder(name: &str) -> bool {
         && !height.is_empty()
         && width.chars().all(|c| c.is_ascii_digit())
         && height.chars().all(|c| c.is_ascii_digit())
+}
+
+/// The context directories the icon specification names.
+///
+/// A theme may be laid out by size (`48x48/apps`) or by context
+/// (`apps/48`), and plenty of the best ones — WhiteSur among them —
+/// use the second. Looking only for a size folder rejected those
+/// outright: the theme worked, its icons drew, and the page said it
+/// was not installed.
+const CONTEXTS: &[&str] = &[
+    "actions",
+    "animations",
+    "apps",
+    "categories",
+    "devices",
+    "emblems",
+    "emotes",
+    "filesystems",
+    "intl",
+    "mimetypes",
+    "mimes",
+    "places",
+    "status",
+    "stock",
+    "panel",
+    "ui",
+    "legacy",
+];
+
+/// Whether a directory name is one of those, with or without the
+/// `@2x` a high-resolution variant carries.
+pub fn is_context_folder(name: &str) -> bool {
+    let base = name.split('@').next().unwrap_or(name);
+    CONTEXTS.contains(&base)
 }
 
 /// Whether a filename is a font this desktop can use.
@@ -442,6 +479,37 @@ mod tests {
         for name in ["index.theme", "scalable", "cursors", "x", "ax16", "16x"] {
             assert!(!is_size_folder(name), "{name} is not a size");
         }
+    }
+
+    #[test]
+    fn a_theme_laid_out_by_context_is_installed_just_as_much_as_one_by_size() {
+        // WhiteSur's real shape, which the first version of this
+        // rejected: no top-level size folder, no `scalable`, just
+        // the contexts with sizes nested inside them.
+        let whitesur = names(&[
+            "index.theme",
+            "actions",
+            "actions@2x",
+            "apps",
+            "categories",
+            "devices",
+            "mimes",
+            "places",
+            "icon-theme.cache",
+        ]);
+        assert!(looks_like(Kind::Icons, &whitesur));
+        // And one laid out by size still counts.
+        assert!(looks_like(
+            Kind::Icons,
+            &names(&["index.theme", "48x48", "scalable"])
+        ));
+        // A cursor theme still does not: `cursors` is not a context.
+        assert!(!looks_like(Kind::Icons, &names(&["index.theme", "cursors"])));
+        // Nor does a directory that merely has an index.theme.
+        assert!(!looks_like(
+            Kind::Icons,
+            &names(&["index.theme", "README.md"])
+        ));
     }
 
     #[test]
@@ -740,5 +808,58 @@ Noto Sans,Noto Sans Bold
         assert!(installed(Kind::Cursors, &search).is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod against_what_is_installed {
+    use super::*;
+
+    /// Whatever this machine actually has.
+    ///
+    /// Not a fixture: the rule being tested is "does this look like
+    /// a theme", and the only honest check is to point it at real
+    /// themes. Skips on a machine with none rather than failing,
+    /// because a build server has no icon themes and that is not a
+    /// bug in BitUI.
+    #[test]
+    fn every_theme_the_system_has_is_recognised_as_one() {
+        let search = search_paths(Kind::Icons);
+        let found = installed(Kind::Icons, &search);
+        // Count the directories that hold an index.theme, which is
+        // the weakest possible definition of a theme.
+        let mut candidates = 0;
+        let mut missed = Vec::new();
+        for base in &search {
+            let Ok(entries) = std::fs::read_dir(base) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() || !path.join("index.theme").is_file() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                // A cursor-only theme is not an icon theme, and
+                // `default` is a link to whichever one is in use.
+                if name == "default" || !path.join("cursors").is_dir() {
+                    candidates += 1;
+                    if !found.iter().any(|held| held == name) && name != "default" {
+                        missed.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        if candidates == 0 {
+            eprintln!("no icon themes installed; skipping");
+            return;
+        }
+        assert!(
+            missed.is_empty(),
+            "these are installed icon themes and were not recognised: {missed:?}"
+        );
+        assert!(!found.is_empty());
     }
 }

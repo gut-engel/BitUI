@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use bitui_draw::canvas::{Canvas, Rgba};
+use crate::canvas::{Canvas, Rgba};
 use smithay::utils::{Logical, Point};
 
 /// One icon, rendered at one size.
@@ -129,7 +129,7 @@ fn render_svg(path: &Path, side: i32) -> Option<Icon> {
 fn render_raster(path: &Path, side: i32) -> Option<Icon> {
     use smithay::utils::{Rectangle, Size};
 
-    let picture = bitui_draw::picture::load(path, Size::from((side, side))).ok()?;
+    let picture = crate::picture::load(path, Size::from((side, side))).ok()?;
     let size = picture.size();
     if size.w <= 0 || size.h <= 0 {
         return None;
@@ -150,7 +150,7 @@ fn render_raster(path: &Path, side: i32) -> Option<Icon> {
     let mut data = vec![0u8; (side * side * 4) as usize];
     {
         let mut canvas = Canvas::new(&mut data, side, side)?;
-        bitui_draw::picture::draw(&mut canvas, &picture, source, dest);
+        crate::picture::draw(&mut canvas, &picture, source, dest);
     }
 
     // The canvas holds premultiplied BGRA; `Icon` holds straight
@@ -170,7 +170,7 @@ fn render_raster(path: &Path, side: i32) -> Option<Icon> {
 
 /// Icons already rendered, by name and size.
 pub struct Cache {
-    themes: crate::theme::Themes,
+    themes: crate::icons::theme::Themes,
     /// `None` records that nothing was found, so a name that is not
     /// in the theme is looked for once and not once a frame.
     done: HashMap<(String, i32), Option<Icon>>,
@@ -180,7 +180,7 @@ pub struct Cache {
 
 impl Cache {
     pub fn new(wanted: Option<&str>) -> Self {
-        let themes = crate::theme::Themes::new(wanted, crate::theme::search_paths());
+        let themes = crate::icons::theme::Themes::new(wanted, crate::icons::theme::search_paths());
         Cache {
             themes,
             done: HashMap::new(),
@@ -191,7 +191,7 @@ impl Cache {
     /// For tests: a cache over a theme in a given place.
     pub fn with_search(wanted: Option<&str>, search: Vec<PathBuf>) -> Self {
         Cache {
-            themes: crate::theme::Themes::new(wanted, search),
+            themes: crate::icons::theme::Themes::new(wanted, search),
             done: HashMap::new(),
             enabled: true,
         }

@@ -143,7 +143,7 @@ fn entry_icon(
     item: &Entry,
     colour: Rgba,
 ) {
-    let names = crate::theme::names_for(item.kind, &item.extension(), item.is_dir);
+    let names = crate::iconnames::names_for(item.kind, &item.extension(), item.is_dir);
     if let Some(icon) = tools.icons.get(&names, side) {
         icon.draw(canvas, at);
         if item.is_link {
@@ -162,7 +162,7 @@ fn place_icon(
     place: &Place,
     colour: Rgba,
 ) {
-    let names = crate::theme::names_for_place(place.sort);
+    let names = crate::iconnames::names_for_place(place.sort);
     if let Some(icon) = tools.icons.get(&names, side) {
         icon.draw(canvas, at);
         return;

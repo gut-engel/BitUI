@@ -12,6 +12,9 @@
 //! Both BitUI processes draw with this: the compositor, and Settings. That
 //! is the point of it being a crate rather than a module.
 
+#[cfg(feature = "icons")]
+pub mod icons;
+
 pub mod canvas;
 pub mod picture;
 pub mod text;

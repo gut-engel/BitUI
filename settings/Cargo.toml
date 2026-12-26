@@ -6,7 +6,7 @@ description = "BitUI's settings application"
 license = "GPL-3.0-or-later"
 
 [dependencies]
-bitui-draw = { path = "../draw", features = ["images"] }
+bitui-draw = { path = "../draw", features = ["images", "icons"] }
 smithay-client-toolkit = "0.21"
 xkbcommon = "0.8"
 wayland-client = "0.31"
@@ -31,4 +31,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # `#[cfg(test)]` is set only for the crate being tested, never for its
 # dependencies, so the canvas's own test helpers are behind a feature
 # instead. The compositor does the same thing for the same reason.
-bitui-draw = { path = "../draw", features = ["testing", "images"] }
+bitui-draw = { path = "../draw", features = ["testing", "images", "icons"] }

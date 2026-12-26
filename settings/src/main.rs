@@ -128,6 +128,7 @@ fn main() -> anyhow::Result<()> {
         themes: ui::ThemeState::default(),
         thumbs: Vec::new(),
         folder_draft: String::new(),
+        samples: (String::new(), Vec::new()),
     };
 
     // What themes are installed, read once at startup for the same
@@ -137,6 +138,7 @@ fn main() -> anyhow::Result<()> {
     // And the thumbnails for the gallery, from whatever folders
     // the config names.
     app.rescan_pictures();
+    app.refresh_samples();
 
     // Decoded before the first frame, so the Wallpaper page shows the
     // picture the moment it is opened rather than a beat later.
@@ -301,6 +303,10 @@ struct App {
     thumbs: Vec<Option<bitui_draw::picture::Picture>>,
     /// The folder being typed on the Wallpaper page.
     folder_draft: String,
+    /// Sample icons from the chosen icon or cursor theme, and which
+    /// theme they came from, so they are rendered once rather than
+    /// on every frame.
+    samples: (String, Vec<bitui_draw::icons::Icon>),
 }
 
 impl App {
@@ -461,6 +467,7 @@ impl App {
                     self.themes.result = 0;
                     self.themes.notice.clear();
                 }
+                self.refresh_samples();
                 Some((true, false))
             }
             // Stepping through what is installed, and choosing it.
@@ -472,6 +479,7 @@ impl App {
                 let chosen = installed[index.min(installed.len() - 1)].clone();
                 self.set_theme(self.themes.kind(), chosen);
                 self.apply_themes();
+                self.refresh_samples();
                 Some((true, true))
             }
             ui::Id::ThemeRemove => {
@@ -543,6 +551,61 @@ impl App {
             Kind::Style => self.settings.style_theme = name,
             Kind::Fonts => self.settings.interface_font = name,
         }
+    }
+
+    /// Render a few icons from whatever theme is chosen.
+    ///
+    /// Six is enough to recognise a theme by — a folder, some
+    /// documents, a picture, a program — and few enough that
+    /// switching between themes with the stepper stays instant.
+    /// Rendered once per theme, not per frame: these are SVGs.
+    fn refresh_samples(&mut self) {
+        use crate::themes::Kind;
+        let kind = self.themes.kind();
+        let name = match kind {
+            Kind::Icons => self.settings.icon_theme.clone(),
+            Kind::Cursors => self.settings.cursor_theme.clone(),
+            _ => String::new(),
+        };
+        // A key that changes with the kind too, so stepping from an
+        // icon theme to a cursor theme of the same name redraws.
+        let key = format!("{kind:?}:{name}");
+        if self.samples.0 == key {
+            return;
+        }
+        if name.is_empty() {
+            self.samples = (key, Vec::new());
+            return;
+        }
+
+        let wanted: &[&[&str]] = match kind {
+            // The icons somebody would look for to judge a theme:
+            // the folder first, because that is the one they will
+            // see most.
+            Kind::Icons => &[
+                &["folder", "inode-directory"],
+                &["text-x-generic", "text-plain"],
+                &["image-x-generic", "image"],
+                &["audio-x-generic", "audio"],
+                &["application-pdf", "x-office-document"],
+                &["utilities-terminal", "terminal"],
+            ],
+            // A cursor theme's pictures are in `cursors/`, not in
+            // the icon directories, so the theme search will not
+            // find them. Shown as the theme's own icon instead,
+            // which is what it has.
+            Kind::Cursors => &[&["cursors"]],
+            _ => &[],
+        };
+
+        let mut cache = bitui_draw::icons::Cache::new(Some(name.as_str()));
+        let mut icons = Vec::new();
+        for names in wanted {
+            if let Some(icon) = cache.get(names, ui::SAMPLE_SIDE) {
+                icons.push(icon.clone());
+            }
+        }
+        self.samples = (key, icons);
     }
 
     /// Read what is installed, for every kind.
@@ -1044,6 +1107,7 @@ impl App {
                     // opened, not after a restart.
                     if *pane == Pane::Themes {
                         self.rescan_themes();
+                        self.refresh_samples();
                         self.text_focus = None;
                     }
                 }
@@ -1125,6 +1189,7 @@ impl App {
         ));
         let preview = self.preview.as_ref().map(|(_, picture)| picture);
         let thumbs = &self.thumbs;
+        let samples = &self.samples.1;
         let names = gallery_names(&self.pictures);
         let pane = self.pane;
         let hovered = self.hovered.clone();
@@ -1165,6 +1230,7 @@ impl App {
                 preview,
                 thumbs,
                 &names,
+                samples,
             );
         }
 

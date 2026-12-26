@@ -146,6 +146,8 @@ pub fn paint(
     thumbs: &[Option<Picture>],
     // What to write under each tile, cell zero first.
     gallery_names: &[String],
+    // Sample icons from the chosen icon theme, already rendered.
+    samples: &[bitui_draw::icons::Icon],
 ) {
     let width = canvas.width();
     let height = canvas.height();
@@ -163,7 +165,7 @@ pub fn paint(
     // so it is drawn after the rows would be clipped — which is why the
     // rows are drawn first and the heading's band is repainted over them.
     paint_rows(
-        canvas, fonts, palette, rows, layout, hovered, preview, thumbs, gallery_names,
+        canvas, fonts, palette, rows, layout, hovered, preview, thumbs, gallery_names, samples,
     );
 
     canvas.fill_rect(
@@ -250,6 +252,7 @@ fn paint_rows(
     preview: Option<&Picture>,
     thumbs: &[Option<Picture>],
     gallery_names: &[String],
+    samples: &[bitui_draw::icons::Icon],
 ) {
     for (row, laid) in rows.iter().zip(&layout.rows) {
         let bounds = laid.row;
@@ -375,6 +378,7 @@ fn paint_rows(
                 matches!(hovered, Some(ui::Hit::Segment(id, _)) if *id == row.id),
             ),
             Control::Preview => paint_preview(canvas, fonts, palette, laid.control, preview),
+            Control::Sample => paint_sample(canvas, fonts, palette, laid.control, samples),
             Control::Gallery { chosen, .. } => paint_gallery(
                 canvas,
                 fonts,
@@ -678,6 +682,39 @@ fn paint_gallery(
     }
 }
 
+/// A row of real icons from the chosen theme.
+///
+/// Nothing to click: this is what the theme looks like, which is
+/// the one thing its name cannot tell you.
+fn paint_sample(
+    canvas: &mut Canvas<'_>,
+    fonts: &mut Fonts,
+    palette: &Palette,
+    bounds: Rectangle<i32, Logical>,
+    samples: &[bitui_draw::icons::Icon],
+) {
+    if samples.is_empty() {
+        let text = "No pictures came back from that theme.";
+        fonts.regular.draw(
+            canvas,
+            bounds.loc.x,
+            bounds.loc.y + ui::SAMPLE_SIDE / 2,
+            text,
+            DETAIL,
+            palette.dim,
+        );
+        return;
+    }
+    let mut x = bounds.loc.x;
+    for icon in samples {
+        if x + ui::SAMPLE_SIDE > bounds.loc.x + bounds.size.w {
+            break;
+        }
+        icon.draw(canvas, (x, bounds.loc.y).into());
+        x += ui::SAMPLE_SIDE + ui::SAMPLE_GAP;
+    }
+}
+
 fn paint_preview(
     canvas: &mut Canvas<'_>,
     fonts: &mut Fonts,
@@ -933,6 +970,7 @@ mod tests {
                     None,
                     &[],
                     &[],
+                    &[],
                 );
                 let shade = if dark { "dark" } else { "light" };
                 bitui_draw::canvas::dump_reference_image(
@@ -978,6 +1016,7 @@ mod tests {
                 None,
             &[],
             &[],
+                &[],
             );
             let shade = if dark { "dark" } else { "light" };
             bitui_draw::canvas::dump_reference_image(
@@ -1088,6 +1127,7 @@ mod tests {
             None,
         &[],
         &[],
+            &[],
         );
 
         for laid in &layout.rows {
@@ -1182,6 +1222,7 @@ mod tests {
             None,
         &[],
         &[],
+            &[],
         );
         for y in (0..h).step_by(13) {
             for x in (0..w).step_by(17) {
@@ -1258,6 +1299,7 @@ mod tests {
                     &layout,
                                         None,
                                         None,
+                    &[],
                     &[],
                     &[],
                 );

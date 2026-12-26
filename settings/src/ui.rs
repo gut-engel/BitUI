@@ -199,6 +199,8 @@ pub enum Id {
     ThemeKind,
     /// The theme chosen for the kind on show.
     ThemeChosen,
+    /// What the chosen theme looks like.
+    ThemeSample,
     /// Remove the chosen theme, if it was installed here.
     ThemeRemove,
     ThemeCursorSize,
@@ -267,6 +269,12 @@ pub enum Control {
     /// A picture of what is currently chosen. Tall, and the painter
     /// fills it; nothing to click.
     Preview,
+    /// A strip of sample icons from an icon theme.
+    ///
+    /// An icon theme is a set of pictures, and a page that offers
+    /// you one by name and shows you nothing is a page that makes
+    /// you install it to find out what it looks like.
+    Sample,
     /// A grid of pictures to choose from.
     ///
     /// A stepper through two hundred wallpapers means clicking an
@@ -643,6 +651,23 @@ pub fn rows(settings: &Settings, pane: Pane, catalogue: &Catalogue<'_>) -> Vec<R
                     count: installed.len(),
                 },
             });
+
+            // What it actually looks like. Only for the kinds that
+            // are pictures: a font is shown by the text on the page
+            // and a GTK theme cannot be previewed without running a
+            // GTK application.
+            if matches!(
+                kind,
+                crate::themes::Kind::Icons | crate::themes::Kind::Cursors
+            ) && !current.is_empty()
+            {
+                rows.push(Row {
+                    id: Id::ThemeSample,
+                    label: String::new(),
+                    detail: String::new(),
+                    control: Control::Sample,
+                });
+            }
 
             match kind {
                 crate::themes::Kind::Cursors => rows.push(Row::slider(
@@ -1341,6 +1366,11 @@ pub const SEGMENT_HEIGHT: i32 = 26;
 /// swatch, and 16:9 at the width the content area usually has.
 pub const PREVIEW_HEIGHT: i32 = 200;
 /// Each arrow of a stepper.
+/// How large a sample icon is drawn on the Themes page.
+pub const SAMPLE_SIDE: i32 = 44;
+/// The gap between them.
+pub const SAMPLE_GAP: i32 = 12;
+
 /// A thumbnail in the gallery, and the gap between them.
 pub const TILE_W: i32 = 104;
 pub const TILE_H: i32 = 68;
@@ -1376,6 +1406,9 @@ fn row_height(row: &Row, inner_width: i32) -> i32 {
     }
     if let Control::Gallery { rows, .. } = row.control {
         return 12 + rows as i32 * (TILE_H + TILE_LABEL + TILE_GAP);
+    }
+    if matches!(row.control, Control::Sample) {
+        return SAMPLE_SIDE + 22;
     }
     let detailed = !row.detail.is_empty();
     if stacks(&row.control, inner_width) {
@@ -1476,7 +1509,7 @@ fn control_width(control: &Control) -> i32 {
         Control::Stepper { .. } => STEP_WIDTH * 2 + STEP_LABEL_WIDTH,
         Control::Text { .. } => TEXT_WIDTH,
         Control::Button { .. } => REMOVE_WIDTH,
-        Control::Preview | Control::Gallery { .. } | Control::None => 0,
+        Control::Preview | Control::Gallery { .. } | Control::Sample | Control::None => 0,
     }
 }
 
@@ -1489,7 +1522,10 @@ fn control_width(control: &Control) -> i32 {
 /// underneath them: "Show the Dock" with "All Displays" written
 /// across it. Below a floor the two stop sharing a line.
 fn stacks(control: &Control, inner_width: i32) -> bool {
-    if matches!(control, Control::Preview | Control::Gallery { .. } | Control::None) {
+    if matches!(
+        control,
+        Control::Preview | Control::Gallery { .. } | Control::Sample | Control::None
+    ) {
         return false;
     }
     control_width(control) + LABEL_GAP + MIN_LABEL_ROOM > inner_width
@@ -1649,6 +1685,13 @@ fn control_layout(
                 Vec::new(),
             )
         }
+        Control::Sample => {
+            // A strip across the row, under the label.
+            (
+                rect(row.loc.x, row.loc.y + 8, row.size.w, SAMPLE_SIDE),
+                Vec::new(),
+            )
+        }
         Control::Gallery { count, rows, .. } => {
             let box_rect = rect(row.loc.x, row.loc.y + 6, row.size.w, (row.size.h - 12).max(1));
             let across = tiles_across(row.size.w);
@@ -1736,7 +1779,7 @@ pub fn hit(layout: &Layout, rows: &[Row], point: Point) -> Option<Hit> {
                     return Some(Hit::Segment(row.id.clone(), index));
                 }
             }
-            Control::Preview => {}
+            Control::Preview | Control::Sample => {}
             // A tile is a choice: cell zero is the gradient and the
             // rest are the pictures, in the order the catalogue
             // holds them.
